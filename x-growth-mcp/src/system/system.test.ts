@@ -1422,3 +1422,169 @@ describe('Phase D: 48h Phoenix Closed-Loop Optimizer & Watchlist Auto-Tuning', (
     }
   });
 });
+
+describe('Interactive Command Center Dashboard & API', () => {
+  it('enforces auth, issues HttpOnly session cookies, and executes full Command Center actions', async () => {
+    const store = new GrowthStore(':memory:');
+    const httpServer = createXGrowthHttpServer({
+      apiKey: 'cmd-secret-key',
+      deps: { store, getApifyToken: () => 'test-apify' },
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Browser Accept: text/html gets sleek login page; API clients get 401
+      const htmlLogin = await fetch(`${base}/dashboard`, { headers: { Accept: 'text/html' } });
+      assert.equal(htmlLogin.status, 200);
+      assert.ok((await htmlLogin.text()).includes('Unlock Command Center'));
+
+      const unauthApi = await fetch(`${base}/api/dashboard/state`);
+      assert.equal(unauthApi.status, 401);
+
+      // 2. Wrong key rejected; valid key returns HttpOnly session cookie
+      const badLogin = await fetch(`${base}/api/dashboard/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'wrong' }),
+      });
+      assert.equal(badLogin.status, 401);
+
+      const okLogin = await fetch(`${base}/api/dashboard/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'cmd-secret-key' }),
+      });
+      assert.equal(okLogin.status, 200);
+      const setCookie = okLogin.headers.get('set-cookie') ?? '';
+      assert.ok(setCookie.includes('xgrowth_dash_session='));
+      assert.ok(setCookie.includes('HttpOnly'));
+      const cookiePair = setCookie.split(';')[0]!;
+
+      const authHeaders = {
+        Cookie: cookiePair,
+        'Content-Type': 'application/json',
+      };
+
+      // 3. Initial state hydrated with accounts & server metadata
+      const stateRes = await fetch(`${base}/api/dashboard/state`, { headers: { Cookie: cookiePair } });
+      assert.equal(stateRes.status, 200);
+      const state = (await stateRes.json()) as {
+        ok: boolean;
+        server: { tools: number; notificationsPaused: boolean };
+        accounts: Array<{ handle: string }>;
+      };
+      assert.equal(state.ok, true);
+      assert.equal(state.server.tools, 28);
+      assert.equal(state.accounts.length, 2);
+
+      // 4. Pause toggle
+      const pauseRes = await fetch(`${base}/api/dashboard/actions/pause`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ paused: true }),
+      });
+      assert.equal(((await pauseRes.json()) as { notificationsPaused: boolean }).notificationsPaused, true);
+      assert.equal(store.isNotificationsPaused(), true);
+
+      // 5. Create campaign + add custom post + approve
+      const campRes = await fetch(`${base}/api/dashboard/campaigns/create`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ startDate: '2026-12-15' }),
+      });
+      const campData = (await campRes.json()) as { ok: boolean; campaign: { id: string }; postsCount: number };
+      assert.equal(campData.ok, true);
+      assert.equal(campData.postsCount, 30);
+
+      const addPostRes = await fetch(`${base}/api/dashboard/campaigns/add-post`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          campaignId: campData.campaign.id,
+          handle: 'setova_xyz',
+          title: 'Dashboard launch post',
+          content: 'Setova lets you track crypto and tokenized stocks in one smart wallet without giving up custody.',
+          contentPillar: 'product_demo',
+          status: 'draft',
+        }),
+      });
+      const addPostData = (await addPostRes.json()) as { ok: boolean; post: { id: string; status: string } };
+      assert.equal(addPostData.ok, true);
+      assert.equal(addPostData.post.status, 'draft');
+
+      // 6. CRM upsert + watchlist add
+      const crmRes = await fetch(`${base}/api/dashboard/crm/upsert`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ handle: '@vitalik_test', warmthTier: 'vip', notes: 'Protocol builder' }),
+      });
+      assert.equal(((await crmRes.json()) as { person: { warmthTier: string } }).person.warmthTier, 'vip');
+
+      const wlRes = await fetch(`${base}/api/dashboard/crm/watchlist`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ accountHandle: 'samywalters', targetHandle: 'vitalik_test', action: 'add' }),
+      });
+      const wlData = (await wlRes.json()) as { watchlist: string[] };
+      assert.ok(wlData.watchlist.includes('vitalik_test'));
+
+      // 7. Seed a conversation -> approve & queue dispatch -> cancel dispatch
+      const acct = store.getAccountByHandle('samywalters')!;
+      const conv = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '999888777',
+        authorHandle: 'vitalik_test',
+        originalPostUrl: 'https://x.com/vitalik_test/status/999888777',
+        originalPostText: 'Smart wallet session keys need strict per-tx spend limits.',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 88,
+      }).record;
+      store.upsertReplySuggestion({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        suggestedText: 'Exact reason we enforce spend bounds onchain via a Kernel hook instead of trusting offchain prompts.',
+        alternativeSuggestions: [],
+      });
+
+      const queueRes = await fetch(`${base}/api/dashboard/conversations/queue-dispatch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ conversationId: conv.id }),
+      });
+      const queueData = (await queueRes.json()) as { ok: boolean; dispatchItem: { id: string; status: string } };
+      assert.equal(queueData.ok, true);
+      assert.equal(queueData.dispatchItem.status, 'queued');
+
+      const cancelRes = await fetch(`${base}/api/dashboard/dispatch/cancel`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: queueData.dispatchItem.id }),
+      });
+      assert.equal(((await cancelRes.json()) as { cancelled: number }).cancelled, 1);
+
+      // 8. Record 48h Phoenix outcome
+      const fbRes = await fetch(`${base}/api/dashboard/optimizer/record-outcome`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          handle: 'setova_xyz',
+          sourceType: 'campaign_post',
+          sourceId: addPostData.post.id,
+          bookmarks: 8,
+          replies: 4,
+          quotes: 2,
+          impressions: 2400,
+        }),
+      });
+      const fbData = (await fbRes.json()) as { ok: boolean; record: { phoenixScore: number } };
+      assert.equal(fbData.ok, true);
+      assert.ok(fbData.record.phoenixScore > 100);
+    } finally {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      store.close();
+    }
+  });
+});

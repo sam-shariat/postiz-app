@@ -1373,6 +1373,33 @@ export class GrowthStore {
     };
   }
 
+  listRecentNotifications(limit = 25): Array<
+    NotificationRecord & { authorHandle: string; accountHandle: string; originalPostUrl: string }
+  > {
+    const capped = Math.min(100, Math.max(1, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT n.*, c.author_handle, c.original_post_url, sa.handle AS account_handle
+         FROM notifications n
+         JOIN conversations c ON c.id = n.conversation_id
+         JOIN social_accounts sa ON sa.id = c.social_account_id
+         ORDER BY n.sent_at DESC
+         LIMIT ?`,
+      )
+      .all(capped) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      telegramMessageId: row.telegram_message_id ? String(row.telegram_message_id) : null,
+      notificationType: String(row.notification_type),
+      status: row.status as NotificationRecord['status'],
+      sentAt: String(row.sent_at),
+      authorHandle: String(row.author_handle),
+      accountHandle: `@${String(row.account_handle)}`,
+      originalPostUrl: String(row.original_post_url),
+    }));
+  }
+
   // ---- Engagement Metrics ----
 
   recordEngagementMetric(input: {
@@ -1510,6 +1537,20 @@ export class GrowthStore {
         errorMessage.slice(0, 400),
         failures,
       );
+  }
+
+  listCursors(): SyncCursorRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sync_cursors ORDER BY cursor_key ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      cursorKey: String(row.cursor_key),
+      lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+      lastSeenId: row.last_seen_id ? String(row.last_seen_id) : null,
+      lastSuccessAt: row.last_success_at ? String(row.last_success_at) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      consecutiveFailures: Number(row.consecutive_failures) || 0,
+    }));
   }
 
   // ---------------------------------------------------------------------------

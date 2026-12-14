@@ -3,7 +3,13 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { loadLocalDotEnvIfNeeded } from '../config.js';
-import { renderAnalyticsDashboardHtml } from '../system/analytics.js';
+import {
+  buildDashboardStatePayload,
+  buildSessionCookieHeader,
+  handleDashboardApiRequest,
+  isDashboardRequestAuthorized,
+} from '../system/dashboard-api.js';
+import { renderDashboardAppHtml, renderDashboardLoginHtml } from '../system/dashboard-ui.js';
 import { startGrowthScheduler } from '../system/scheduler.js';
 import {
   createDefaultDeps,
@@ -133,20 +139,45 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
       return;
     }
 
-    if (urlPath === '/dashboard' && method === 'GET') {
-      if (!allowUnauth) {
-        const authHeader = req.headers.authorization ?? '';
-        const bearerToken = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? '';
-        const queryKey = parsedUrl.searchParams.get('key')?.trim() ?? '';
-        const token = bearerToken || queryKey;
-        if (!configuredApiKey || !token || !constantTimeEquals(token, configuredApiKey)) {
-          sendJson(res, 401, { error: 'Unauthorized: pass Bearer token or ?key=<X_GROWTH_MCP_API_KEY>.' });
+    if (urlPath.startsWith('/api/dashboard')) {
+      await handleDashboardApiRequest({
+        req,
+        res,
+        parsedUrl,
+        method,
+        deps: sharedDeps,
+        configuredApiKey,
+        allowUnauth,
+        readBody: () => readJsonBody(req),
+      });
+      return;
+    }
+
+    if ((urlPath === '/dashboard' || urlPath === '/dashboard/' || urlPath === '/') && method === 'GET') {
+      const auth = isDashboardRequestAuthorized(req, parsedUrl, configuredApiKey, allowUnauth);
+      if (!auth.authorized) {
+        const accept = String(req.headers.accept ?? '');
+        if (accept.includes('text/html')) {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(renderDashboardLoginHtml());
           return;
         }
+        sendJson(res, 401, { error: 'Unauthorized: pass Bearer token, session cookie, or ?key=<X_GROWTH_MCP_API_KEY>.' });
+        return;
       }
-      const html = renderAnalyticsDashboardHtml(sharedDeps.store!);
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(html);
+      const headers: Record<string, string> = {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      };
+      if (auth.viaQueryKey && configuredApiKey) {
+        headers['Set-Cookie'] = buildSessionCookieHeader(req, configuredApiKey);
+      }
+      const initialState = sharedDeps.store ? buildDashboardStatePayload(sharedDeps) : null;
+      res.writeHead(200, headers);
+      res.end(renderDashboardAppHtml(initialState));
       return;
     }
 

@@ -1,0 +1,1424 @@
+import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
+import { describe, it } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { XTweet } from '../apify.js';
+import { callRoutedLlmJson } from '../draft.js';
+import { createXGrowthHttpServer } from '../mcp/http.js';
+import { createXGrowthMcpServer } from '../mcp/server.js';
+import { buildAnalyticsReport } from './analytics.js';
+import {
+  createThirtyDayCampaign,
+  scheduleApprovedPostsInPostiz,
+  syncPostizIntegrations,
+  updateAndAuditCampaignPost,
+} from './campaign.js';
+import {
+  assertSafePublicUrl,
+  decideEngagementAction,
+  extractExternalUrlsFromTweet,
+  fetchLinkedContext,
+} from './context-reader.js';
+import {
+  computeCrmPriorityBoost,
+  detectSuspectedBot,
+  gradeReplyGroxStyle,
+  isPersonOnCooldown,
+  shouldContinueThread,
+} from './crm.js';
+import { DEFAULT_RANKING_WEIGHTS, GrowthStore } from './db.js';
+import {
+  approveAndQueueDispatch,
+  computeHumanSendTime,
+  processDueDispatches,
+} from './dispatcher.js';
+import {
+  applyWatchlistOptimization,
+  buildClosedLoopOptimizationReport,
+  recordFeedbackOutcome,
+} from './optimizer.js';
+import {
+  classifyInboundInteraction,
+  discoverOutboundOpportunities,
+  extractPostArgument,
+  generateThreeReplyOptions,
+  scanInboundInteractions,
+  scoreOutboundCandidate,
+  validateReplySpecificity,
+} from './engagement.js';
+import { PostizClient } from './postiz.js';
+import type { XDataProvider } from './provider.js';
+import { runInboundSchedulerTick, runOutboundSchedulerTick } from './scheduler.js';
+import { buildConversationTelegramCard, GrowthTelegramBot } from './telegram-bot.js';
+
+function makeTweet(overrides: Partial<XTweet> & { id: string; text: string }): XTweet {
+  return {
+    id: overrides.id,
+    url: overrides.url ?? `https://x.com/${overrides.authorHandle ?? 'builder1'}/status/${overrides.id}`,
+    text: overrides.text,
+    createdAt: overrides.createdAt ?? 'Fri Dec 06 14:00:00 +0000 2026',
+    createdAtMs: overrides.createdAtMs ?? Date.parse('2026-12-06T14:00:00Z'),
+    authorHandle: overrides.authorHandle ?? 'builder1',
+    authorName: overrides.authorName ?? 'Builder One',
+    authorFollowers: overrides.authorFollowers ?? 18_500,
+    likes: overrides.likes ?? 28,
+    replies: overrides.replies ?? 9,
+    reposts: overrides.reposts ?? 4,
+    quotes: overrides.quotes ?? 2,
+    bookmarks: overrides.bookmarks ?? 11,
+    views: overrides.views ?? 1_800,
+    isReply: overrides.isReply ?? false,
+    isRetweet: overrides.isRetweet ?? false,
+    isQuote: overrides.isQuote ?? false,
+    quotedText: overrides.quotedText ?? null,
+    quotedAuthor: overrides.quotedAuthor ?? null,
+  };
+}
+
+describe('Phase 1 & 2: Persistent profiles, 30-day campaign, and unmodified Postiz API bridge', () => {
+  it('seeds separate @samywalters (personal) and @setova_xyz (brand) profiles and builds exact 30-day campaign with Dec 25 post', () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const accounts = store.listAccounts();
+      assert.equal(accounts.length, 2);
+      const personal = store.getAccountByHandle('@samywalters')!;
+      const brand = store.getAccountByHandle('@setova_xyz')!;
+      assert.equal(personal.accountType, 'personal');
+      assert.equal(brand.accountType, 'brand');
+      assert.notDeepEqual(personal.voiceProfile.tone, brand.voiceProfile.tone);
+
+      const { campaign, posts } = createThirtyDayCampaign(store, {
+        startDate: '2026-12-06',
+        defaultPublishHourUtc: 14,
+      });
+      assert.equal(campaign.startDate, '2026-12-06');
+      assert.equal(campaign.endDate, '2027-01-04');
+      assert.equal(posts.length, 30);
+
+      // Verify exact pillar distribution from Handoff §3
+      const counts = new Map<string, number>();
+      for (const p of posts) counts.set(p.contentPillar, (counts.get(p.contentPillar) ?? 0) + 1);
+      assert.equal(counts.get('defi_education'), 9);
+      assert.equal(counts.get('product_demo'), 8);
+      assert.equal(counts.get('opinion_contrarian'), 6);
+      assert.equal(counts.get('market_commentary'), 5);
+      assert.equal(counts.get('founder_update'), 1);
+      assert.equal(counts.get('christmas'), 1);
+
+      // Personal 60-65% (18/30 = 60%), Brand 35-40% (12/30 = 40%)
+      const personalPosts = posts.filter((p) => p.accountType === 'personal');
+      const brandPosts = posts.filter((p) => p.accountType === 'brand');
+      assert.equal(personalPosts.length, 18);
+      assert.equal(brandPosts.length, 12);
+
+      // Christmas post pinned strictly to Dec 25!
+      const xmas = posts.find((p) => p.contentPillar === 'christmas')!;
+      assert.equal(xmas.scheduledAt?.slice(0, 10), '2026-12-25');
+      assert.equal(xmas.accountHandle, '@setova_xyz');
+
+      // Market commentary posts remain flexible (not pre-scheduled weeks ahead)
+      for (const m of posts.filter((p) => p.contentPillar === 'market_commentary')) {
+        assert.equal(m.flexibleTiming, true);
+        assert.equal(m.scheduledAt, null);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('syncs Postiz integrations and schedules only audited approved posts via /public/v1/posts', async () => {
+    const store = new GrowthStore(':memory:');
+    const apiCalls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      apiCalls.push({ method, url, body });
+
+      if (url.endsWith('/integrations')) {
+        return new Response(
+          JSON.stringify([
+            { id: 'int_sam', name: 'Sam', identifier: 'x', profile: 'samywalters' },
+            { id: 'int_setova', name: 'Setova', identifier: 'x', profile: 'setova_xyz' },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/posts') && method === 'POST') {
+        return new Response(JSON.stringify([{ postId: 'pz_post_123' }]), { status: 201 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    try {
+      const postiz = new PostizClient({
+        baseUrl: 'http://postiz:5000',
+        apiKey: 'pz_test_key',
+        fetchImpl: mockFetch,
+      });
+
+      const sync = await syncPostizIntegrations(store, postiz);
+      assert.equal(sync.matched.length, 2);
+      assert.equal(store.getAccountByHandle('setova_xyz')?.connectedIntegrationId, 'int_setova');
+
+      const { campaign, posts } = createThirtyDayCampaign(store, { startDate: '2026-12-06' });
+      const goodPost = posts[0]!;
+      const badPost = posts[1]!;
+
+      // Good audited post (<=12 words on line 1)
+      const updGood = updateAndAuditCampaignPost(store, goodPost.id, {
+        content: 'Use your crypto wallet inside ChatGPT with Setova MCP.\n\nAI prepares the review. Only your wallet signs the trade.',
+        status: 'approved',
+      });
+      assert.equal(updGood.audit?.status, 'PASS');
+
+      // Bad post with link in tweet 1 (should be refused before hitting Postiz!)
+      const updBad = updateAndAuditCampaignPost(store, badPost.id, {
+        content: 'Check out https://app.setova.xyz right now! Thoughts?',
+        status: 'approved',
+      });
+      assert.equal(updBad.audit?.status, 'FAIL');
+
+      const sched = await scheduleApprovedPostsInPostiz(store, postiz, {
+        campaignId: campaign.id,
+        mode: 'schedule',
+      });
+      assert.equal(sched.scheduled.length, 1);
+      assert.equal(sched.scheduled[0]?.postizPostId, 'pz_post_123');
+      assert.equal(sched.skipped.length, 1);
+      assert.ok(sched.skipped[0]?.reason.includes('Failed pre-publish audit'));
+      assert.equal(store.getCampaignPost(goodPost.id)?.status, 'scheduled');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase 3 & 4: Outbound 100-post queue ranker & checkpointed inbound monitor', () => {
+  it('ranks outbound candidates with 5-signal weights, deduplicates across runs, and generates 3 distinct reply styles', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date('2026-12-06T15:00:00Z');
+    const goodTweet = makeTweet({
+      id: '3000000000001',
+      authorHandle: 'defi_builder',
+      authorFollowers: 24_000,
+      text: 'How are teams handling non-custodial wallet permissions for AI agents in DeFi portfolios? Handing an LLM a hot key feels crazy.',
+      createdAtMs: now.getTime() - 45 * 60_000,
+      likes: 45,
+      replies: 18,
+      bookmarks: 22,
+    });
+    const spamTweet = makeTweet({
+      id: '3000000000002',
+      authorHandle: 'spambot',
+      text: 'Drop your wallet address for free airdrop whitelist spot!',
+      createdAtMs: now.getTime() - 10 * 60_000,
+    });
+
+    const mockProvider: XDataProvider = {
+      name: 'mock',
+      searchTweets: async () => [goodTweet, spamTweet],
+      fetchTweetsByIds: async () => [],
+      fetchUserRecentPosts: async () => [],
+      fetchInboundInteractions: async () => [],
+    };
+
+    try {
+      const personal = store.getAccountByHandle('samywalters')!;
+      const scored = scoreOutboundCandidate(goodTweet, personal, DEFAULT_RANKING_WEIGHTS, now.getTime());
+      assert.ok(scored.totalScore >= 60);
+      assert.ok(scored.breakdown.freshness === 100);
+
+      const run1 = await discoverOutboundOpportunities({
+        store,
+        provider: mockProvider,
+        accountHandle: 'samywalters',
+        targetAddCount: 10,
+        now,
+      });
+      assert.equal(run1.insertedCount, 1);
+      assert.equal(run1.added[0]?.suggestion?.alternativeSuggestions.length, 3);
+      assert.deepEqual(
+        run1.added[0]?.suggestion?.alternativeSuggestions.map((o) => o.style),
+        ['insightful', 'opinionated', 'conversational'],
+      );
+
+      // Re-run with same tweet -> strictly deduplicated!
+      const run2 = await discoverOutboundOpportunities({
+        store,
+        provider: mockProvider,
+        accountHandle: 'samywalters',
+        targetAddCount: 10,
+        now,
+      });
+      assert.equal(run2.insertedCount, 0);
+      assert.equal(run2.duplicateCount, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('classifies inbound interactions, preserves cursor on failure, and skips spam automatically', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date('2026-12-06T15:00:00Z');
+    const supportTweet = makeTweet({
+      id: '4000000000001',
+      authorHandle: 'realuser',
+      text: '@setova_xyz my smart wallet connection is stuck on Base review, can you help?',
+      isReply: true,
+    });
+    const spamTweet = makeTweet({
+      id: '4000000000002',
+      authorHandle: 'scammer',
+      text: '@samywalters claim now 100x gem airdrop!',
+      isReply: true,
+    });
+
+    assert.equal(classifyInboundInteraction(supportTweet).category, 'support_request');
+    assert.equal(classifyInboundInteraction(supportTweet).priority, 'high');
+    assert.equal(classifyInboundInteraction(spamTweet).category, 'spam');
+
+    // Failure must NOT advance cursor and must track consecutiveFailures
+    const failingProvider: XDataProvider = {
+      name: 'failing',
+      searchTweets: async () => [],
+      fetchTweetsByIds: async () => [],
+      fetchUserRecentPosts: async () => [],
+      fetchInboundInteractions: async () => {
+        throw new Error('503 Upstream Apify temporary outage');
+      },
+    };
+
+    try {
+      await assert.rejects(
+        () => scanInboundInteractions({ store, provider: failingProvider, now }),
+        /cursor NOT advanced/,
+      );
+      const failedCursor = store.getCursor('inbound:samywalters,setova_xyz');
+      assert.equal(failedCursor?.lastSeenAt, null);
+      assert.equal(failedCursor?.consecutiveFailures, 1);
+
+      const okProvider: XDataProvider = {
+        name: 'ok',
+        searchTweets: async () => [],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async () => [],
+        fetchInboundInteractions: async () => [supportTweet, spamTweet],
+      };
+
+      const scan = await scanInboundInteractions({ store, provider: okProvider, now });
+      assert.equal(scan.newCount, 2);
+      assert.equal(scan.highPriorityCount, 1);
+
+      const pending = store.listConversations({
+        conversationType: ['inbound_reply', 'inbound_mention'],
+        status: ['new'],
+      });
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0]?.inboundCategory, 'support_request');
+      assert.equal(pending[0]?.accountHandle, '@setova_xyz');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase 5 & 6: Interactive Telegram bot, Analytics Dashboard, and full MCP OS tools', () => {
+  it('handles Telegram commands, auth lock, pause/resume, inline callbacks, and alert deduplication', async () => {
+    const store = new GrowthStore(':memory:');
+    const sentCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = url.split('/').pop() ?? '';
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      sentCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), { status: 200 });
+    };
+
+    try {
+      const bot = new GrowthTelegramBot({
+        botToken: 'test-bot-token',
+        authorizedChatId: '12345',
+        store,
+        fetchImpl: mockFetch,
+      });
+
+      // Unauthorized user gets ignored
+      assert.equal(await bot.handleCommand('/stats', '99999'), null);
+
+      // Pause & resume commands
+      const pausedReply = await bot.handleCommand('/pause', '12345');
+      assert.ok(pausedReply?.includes('paused'));
+      assert.equal(store.isNotificationsPaused(), true);
+
+      const acct = store.getAccountByHandle('samywalters')!;
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '5000000000001',
+        authorHandle: 'founderx',
+        originalPostUrl: 'https://x.com/founderx/status/5000000000001',
+        originalPostText: 'What wallet UX still feels broken in 2026?',
+        conversationType: 'outbound',
+        relevanceScore: 88,
+      });
+      store.upsertReplySuggestion({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        suggestedText: 'bridging before you can even test a $5 swap.',
+        alternativeSuggestions: [],
+      });
+      const fullConv = store.getConversation(conv.id)!;
+
+      // Alert blocked while paused
+      const blocked = await bot.sendConversationAlert(fullConv, 'outbound_opportunity');
+      assert.equal(blocked.sent, false);
+
+      // Resume -> first alert succeeds, second is deduplicated!
+      await bot.handleCommand('/resume', '12345');
+      const first = await bot.sendConversationAlert(fullConv, 'outbound_opportunity');
+      assert.equal(first.sent, true);
+      const dup = await bot.sendConversationAlert(fullConv, 'outbound_opportunity');
+      assert.equal(dup.sent, false);
+
+      // Inline callback: Copy -> sends clean text, Mark Published -> updates analytics
+      const copyRes = await bot.handleCallback('cb1', `copy:${conv.id}`, '12345');
+      assert.equal(copyRes.handled, true);
+      const pubRes = await bot.handleCallback('cb2', `pub:${conv.id}`, '12345');
+      assert.equal(pubRes.handled, true);
+      assert.equal(store.getConversation(conv.id)?.status, 'published');
+
+      const report = buildAnalyticsReport(store);
+      assert.equal(report.totals.manualRepliesSent, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('exposes the full Social Growth OS over MCP and serves authenticated /dashboard HTML', async () => {
+    const store = new GrowthStore(':memory:');
+    const server = createXGrowthMcpServer({
+      store,
+      getApifyToken: () => 'test-apify',
+    });
+
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'os-test', version: '1.0.0' });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      const profiles = await client.callTool({ name: 'x_profile_list', arguments: {} });
+      assert.equal((profiles.structuredContent as { accounts: unknown[] }).accounts.length, 2);
+
+      const created = await client.callTool({
+        name: 'x_campaign_create',
+        arguments: { start_date: '2026-12-06' },
+      });
+      assert.equal((created.structuredContent as { postCount: number }).postCount, 30);
+
+      const dash = await client.callTool({
+        name: 'x_analytics_dashboard',
+        arguments: {
+          record_snapshot: {
+            handle: '@setova_xyz',
+            post_id: '2127052951634186669',
+            impressions: 560,
+            bookmarks: 14,
+            replies: 6,
+            likes: 18,
+          },
+        },
+      });
+      const report = dash.structuredContent as { totals: { totalBookmarks: number } };
+      assert.equal(report.totals.totalBookmarks, 14);
+
+      // Verify /dashboard HTTP auth + HTML output
+      const httpServer = createXGrowthHttpServer({
+        apiKey: 'dash-secret',
+        deps: { store, getApifyToken: () => 'test-apify' },
+      });
+      await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+      const { port } = httpServer.address() as AddressInfo;
+      try {
+        const unauth = await fetch(`http://127.0.0.1:${port}/dashboard`);
+        assert.equal(unauth.status, 401);
+        const okDash = await fetch(`http://127.0.0.1:${port}/dashboard?key=dash-secret`);
+        assert.equal(okDash.status, 200);
+        const html = await okDash.text();
+        assert.ok(html.includes('Setova Social Growth OS'));
+        assert.ok(html.includes('@samywalters'));
+        assert.ok(html.includes('@setova_xyz'));
+      } finally {
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      }
+    } finally {
+      await client.close();
+      await server.close();
+      store.close();
+    }
+  });
+});
+
+describe('Reply specificity gate, strict inbound relevance filter, and manual Telegram approval cards', () => {
+  it('rejects generic paste-anywhere replies and retries/grounds replies in the post argument', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const account = store.getAccountByHandle('samywalters')!;
+      const tweet = makeTweet({
+        id: '6000000000001',
+        authorHandle: 'infra_dev',
+        text: 'Comparing ZeroDev session keys vs raw EOA approvals for recurring USDC buys on Base: revoking scoped spend limits feels way safer than infinite allowances.',
+      });
+
+      const arg = extractPostArgument(tweet.text);
+      assert.ok(arg.entities.length > 0);
+      assert.ok(arg.contentTerms.some((t) => t.includes('session') || t.includes('zerodev') || t.includes('allowances')));
+
+      // Generic paste-anywhere replies MUST be rejected
+      const generic1 = validateReplySpecificity(
+        'Great point! Most teams try to fix this with more dashboards when the real bottleneck is trust.',
+        tweet.text,
+      );
+      assert.equal(generic1.ok, false);
+
+      const generic2 = validateReplySpecificity(
+        'Totally agree, UX matters way more than extra steps in crypto right now.',
+        tweet.text,
+      );
+      assert.equal(generic2.ok, false);
+
+      // Argument-grounded reply MUST pass
+      const specific = validateReplySpecificity(
+        'ZeroDev session keys beat infinite allowances because revoking a bounded spend limit does not expose the rest of the Base wallet.',
+        tweet.text,
+      );
+      assert.equal(specific.ok, true);
+      assert.ok(specific.overlapTerms.length >= 2);
+
+      // Mock Gemini: 1st call returns generic slop -> must trigger 1 retry -> 2nd call returns grounded replies
+      let geminiCalls = 0;
+      const options = await generateThreeReplyOptions({
+        tweet,
+        account,
+        topic: 'Wallet & self-custody',
+        geminiApiKey: 'mock-gemini-key',
+        geminiJson: async <T>() => {
+          geminiCalls += 1;
+          if (geminiCalls === 1) {
+            return {
+              options: [
+                { style: 'insightful', text: 'Great point! Keeping UX clean matters way more than extra steps.' },
+                { style: 'opinionated', text: '100% agree, most teams ignore trust until it is too late.' },
+                { style: 'conversational', text: 'Which part breaks first for your users today? Thoughts?' },
+              ],
+            } as T;
+          }
+          return {
+            options: [
+              {
+                style: 'insightful',
+                text: 'scoped spend limits on ZeroDev session keys cut the blast radius of recurring Base buys way below infinite allowances.',
+              },
+              {
+                style: 'opinionated',
+                text: 'raw EOA infinite allowances should never touch recurring USDC flows once session keys exist.',
+              },
+              {
+                style: 'conversational',
+                text: 'are you enforcing per-tx caps inside the ZeroDev hook or only an expiry window on Base?',
+              },
+            ],
+          } as T;
+        },
+      });
+
+      assert.equal(geminiCalls, 2);
+      assert.equal(options.length, 3);
+      for (const opt of options) {
+        assert.equal(validateReplySpecificity(opt.text, tweet.text).ok, true);
+      }
+
+      // Deterministic fallback (no Gemini key) must ALSO pass specificity validation!
+      const fallbackOpts = await generateThreeReplyOptions({
+        tweet,
+        account,
+        topic: 'Wallet & self-custody',
+      });
+      assert.equal(fallbackOpts.length, 3);
+      for (const opt of fallbackOpts) {
+        assert.equal(validateReplySpecificity(opt.text, tweet.text).ok, true);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('strictly distinguishes direct_reply, meaningful_mention, tag_only, spam, and unrelated_mention', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date('2026-12-06T16:00:00Z');
+
+    const directReply = makeTweet({
+      id: '7000000000001',
+      authorHandle: 'user_direct',
+      text: '@setova_xyz does AutoBuy on Base let me set a weekly USDC cap before signing?',
+      isReply: true,
+      inReplyToHandle: 'setova_xyz',
+    });
+    const meaningfulMention = makeTweet({
+      id: '7000000000002',
+      authorHandle: 'defi_writer',
+      text: 'Just tested @setova_xyz MCP inside ChatGPT for staging Base portfolio reviews without giving the model signing keys.',
+      isReply: false,
+    });
+    const tagOnlyShort = makeTweet({
+      id: '7000000000003',
+      authorHandle: 'tagger1',
+      text: 'cc @samywalters 👀',
+      isReply: false,
+    });
+    const tagOnlyMass = makeTweet({
+      id: '7000000000004',
+      authorHandle: 'mass_tagger',
+      text: '@a1 @b2 @c3 @d4 @samywalters check out this new alpha thread on everything!',
+      isReply: false,
+    });
+    const spamMention = makeTweet({
+      id: '7000000000005',
+      authorHandle: 'bot_spam',
+      text: '@setova_xyz DM me for promo and 100x gem whitelist spot!',
+      isReply: false,
+    });
+    const unrelatedMention = makeTweet({
+      id: '7000000000006',
+      authorHandle: 'contest_acc',
+      text: 'Big holiday giveaway! Retweet & follow @samywalters and tag 3 friends to enter!',
+      isReply: false,
+    });
+
+    assert.equal(classifyInboundInteraction(directReply).relevanceClass, 'direct_reply');
+    assert.equal(classifyInboundInteraction(directReply).shouldSuggestReply, true);
+
+    assert.equal(classifyInboundInteraction(meaningfulMention).relevanceClass, 'meaningful_mention');
+    assert.equal(classifyInboundInteraction(meaningfulMention).shouldSuggestReply, true);
+
+    assert.equal(classifyInboundInteraction(tagOnlyShort).relevanceClass, 'tag_only');
+    assert.equal(classifyInboundInteraction(tagOnlyShort).shouldSuggestReply, false);
+
+    assert.equal(classifyInboundInteraction(tagOnlyMass).relevanceClass, 'tag_only');
+    assert.equal(classifyInboundInteraction(tagOnlyMass).shouldSuggestReply, false);
+
+    assert.equal(classifyInboundInteraction(spamMention).relevanceClass, 'spam');
+    assert.equal(classifyInboundInteraction(spamMention).shouldSuggestReply, false);
+
+    assert.equal(classifyInboundInteraction(unrelatedMention).relevanceClass, 'unrelated_mention');
+    assert.equal(classifyInboundInteraction(unrelatedMention).shouldSuggestReply, false);
+
+    const provider: XDataProvider = {
+      name: 'mock',
+      searchTweets: async () => [],
+      fetchTweetsByIds: async () => [],
+      fetchUserRecentPosts: async () => [],
+      fetchInboundInteractions: async () => [
+        directReply,
+        meaningfulMention,
+        tagOnlyShort,
+        tagOnlyMass,
+        spamMention,
+        unrelatedMention,
+      ],
+    };
+
+    try {
+      const scan = await scanInboundInteractions({ store, provider, now });
+      assert.equal(scan.actionableCount, 2);
+      assert.equal(scan.filteredOutCount, 4);
+      assert.equal(scan.filteredCounts.direct_reply, 1);
+      assert.equal(scan.filteredCounts.meaningful_mention, 1);
+      assert.equal(scan.filteredCounts.tag_only, 2);
+      assert.equal(scan.filteredCounts.spam, 1);
+      assert.equal(scan.filteredCounts.unrelated_mention, 1);
+
+      const activeInbox = store.listConversations({
+        conversationType: ['inbound_reply', 'inbound_mention'],
+        status: ['new'],
+      });
+      assert.equal(activeInbox.length, 2);
+      assert.ok(activeInbox.every((c) => c.suggestion && c.suggestion.suggestedText.length > 0));
+
+      // Telegram approval card MUST include original post, author, clickable link, and suggested response
+      const card = buildConversationTelegramCard(activeInbox[0]!);
+      assert.ok(card.html.includes('<b>Author:</b>'));
+      assert.ok(card.html.includes('<b>Link:</b>'));
+      assert.ok(card.html.includes(activeInbox[0]!.originalPostUrl));
+      assert.ok(card.html.includes('<b>Original post:</b>'));
+      assert.ok(card.html.includes('<b>Suggested response:</b>'));
+      assert.ok(card.buttons.flat().some((b) => b.url === activeInbox[0]!.originalPostUrl));
+      assert.ok(card.buttons.flat().some((b) => b.callback_data?.startsWith('copy:')));
+      assert.ok(card.buttons.flat().some((b) => b.callback_data?.startsWith('pub:')));
+
+      // Filtered-out items must NEVER be sent as Telegram alerts
+      const skippedTag = scan.items.find((i) => i.inboundRelevance === 'tag_only')!;
+      const bot = new GrowthTelegramBot({
+        botToken: 'test-token',
+        authorizedChatId: '12345',
+        store,
+        fetchImpl: async () => {
+          throw new Error('Should never send Telegram alert for filtered tag_only item');
+        },
+      });
+      const alertRes = await bot.sendConversationAlert(skippedTag, 'inbound_alert');
+      assert.equal(alertRes.sent, false);
+      assert.ok(alertRes.skippedReason?.includes('tag_only'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('adds a new post via x_campaign_add_post and uploads/attaches media via x_postiz_upload_media (URL & base64)', async () => {
+    const store = new GrowthStore(':memory:');
+    const seenRequests: Array<{ method: string; url: string; contentType: string | null; body?: unknown }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      const contentType = headers.get('content-type');
+      let parsedBody: unknown;
+      if (typeof init?.body === 'string') {
+        parsedBody = JSON.parse(init.body);
+      } else if (init?.body instanceof FormData) {
+        parsedBody = { isFormData: true, hasFile: init.body.has('file') };
+      }
+      seenRequests.push({ method, url, contentType, body: parsedBody });
+
+      if (url.endsWith('/integrations')) {
+        return new Response(
+          JSON.stringify([{ id: 'int_setova', name: 'Setova', identifier: 'x', profile: 'setova_xyz' }]),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/upload-from-url')) {
+        return new Response(
+          JSON.stringify({
+            id: 'media_url_001',
+            name: 'demo.png',
+            path: 'https://postiz.ai-cdn.xyz/uploads/demo.png',
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith('/upload')) {
+        return new Response(
+          JSON.stringify({
+            id: 'media_b64_002',
+            name: 'clip.png',
+            path: 'https://postiz.ai-cdn.xyz/uploads/clip.png',
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith('/posts') && method === 'POST') {
+        return new Response(JSON.stringify([{ postId: 'pz_media_post_99' }]), { status: 201 });
+      }
+      return new Response('{}', { status: 200 });
+    };
+
+    const postiz = new PostizClient({
+      baseUrl: 'http://postiz:5000',
+      apiKey: 'pz_test_key',
+      fetchImpl: mockFetch,
+    });
+    const server = createXGrowthMcpServer({
+      store,
+      getApifyToken: () => 'test-apify',
+      getPostizClient: () => postiz,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'media-test', version: '1.0.0' });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      await client.callTool({ name: 'x_postiz_sync_integrations', arguments: {} });
+      await client.callTool({ name: 'x_campaign_create', arguments: { start_date: '2026-12-06' } });
+
+      // 1. Upload via URL first
+      const urlUpload = await client.callTool({
+        name: 'x_postiz_upload_media',
+        arguments: { url: 'https://example.com/demo.png' },
+      });
+      const urlMedia = (urlUpload.structuredContent as { media: { id: string; path: string } }).media;
+      assert.equal(urlMedia.id, 'media_url_001');
+      assert.equal(urlMedia.path, 'https://postiz.ai-cdn.xyz/uploads/demo.png');
+
+      // 2. Add a brand-new post directly to the active campaign (omitting campaign_id)
+      const added = await client.callTool({
+        name: 'x_campaign_add_post',
+        arguments: {
+          handle: '@setova_xyz',
+          title: 'Bonus Setova MCP video demo',
+          content: 'Connect your crypto wallet to ChatGPT with Setova MCP.\n\nAI stages the trade review. Only your wallet signs.',
+          content_pillar: 'product_demo',
+          scheduled_at: '2026-12-20T14:00:00.000Z',
+          media_urls: [urlMedia.path],
+          status: 'approved',
+        },
+      });
+      const addedPost = (added.structuredContent as { post: { id: string; dayNumber: number; mediaUrls: string[]; auditStatus: string } }).post;
+      assert.equal(addedPost.dayNumber, 31);
+      assert.equal(addedPost.auditStatus, 'PASS');
+      assert.deepEqual(addedPost.mediaUrls, [urlMedia.path]);
+
+      // 3. Upload a second image via base64 data URI and attach directly to that new post
+      const b64Upload = await client.callTool({
+        name: 'x_postiz_upload_media',
+        arguments: {
+          base64_data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          filename: 'clip.png',
+          attach_to_post_id: addedPost.id,
+        },
+      });
+      const attached = (b64Upload.structuredContent as { attachedPost: { mediaUrls: string[] } }).attachedPost;
+      assert.equal(attached.mediaUrls.length, 2);
+      assert.ok(seenRequests.some((r) => r.url.endsWith('/upload') && (r.body as { hasFile?: boolean })?.hasFile));
+
+      // 4. Schedule into Postiz -> verify BOTH cached Postiz media {id, path} are forwarded cleanly
+      const sched = await client.callTool({
+        name: 'x_campaign_schedule_postiz',
+        arguments: { post_ids: [addedPost.id], mode: 'schedule' },
+      });
+      const schedRes = sched.structuredContent as { scheduled: Array<{ postizPostId: string }> };
+      assert.equal(schedRes.scheduled.length, 1);
+      assert.equal(schedRes.scheduled[0]?.postizPostId, 'pz_media_post_99');
+
+      const postReq = seenRequests.find((r) => r.url.endsWith('/posts') && r.method === 'POST')!;
+      const postPayload = postReq.body as { posts: Array<{ value: Array<{ image: Array<{ id: string; path: string }> }> }> };
+      assert.deepEqual(postPayload.posts[0]?.value[0]?.image, [
+        { id: 'media_url_001', path: 'https://postiz.ai-cdn.xyz/uploads/demo.png' },
+        { id: 'media_b64_002', path: 'https://postiz.ai-cdn.xyz/uploads/clip.png' },
+      ]);
+
+      // 5. Signed/extensionless CDN URL -> automatically downloads, sniffs PNG magic bytes, and uploads via multipart /upload!
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+      );
+      const extlessClient = new PostizClient({
+        baseUrl: 'http://postiz:5000',
+        apiKey: 'pz_test_key',
+        fetchImpl: async (input, init) => {
+          const u = String(input);
+          if (u.startsWith('https://files.oaiusercontent.com/')) {
+            return new Response(pngBytes, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+          }
+          if (u.endsWith('/upload') && init?.body instanceof FormData) {
+            return new Response(
+              JSON.stringify({ id: 'media_signed_003', name: 'upload.png', path: 'https://postiz.ai-cdn.xyz/uploads/upload.png' }),
+              { status: 201 },
+            );
+          }
+          return new Response('unexpected', { status: 400 });
+        },
+      });
+      const signedUploaded = await extlessClient.uploadMediaFromUrl(
+        'https://files.oaiusercontent.com/file-abc123?se=2026-12-07',
+      );
+      assert.equal(signedUploaded.id, 'media_signed_003');
+      assert.equal(signedUploaded.path, 'https://postiz.ai-cdn.xyz/uploads/upload.png');
+    } finally {
+      await client.close();
+      await server.close();
+      store.close();
+    }
+  });
+
+  it('runs Docker background scheduler ticks with strict filtering and respects Telegram /pause', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date('2026-12-06T18:00:00Z');
+    const telegramPayloads: unknown[] = [];
+
+    const bot = new GrowthTelegramBot({
+      botToken: 'test-token',
+      authorizedChatId: '12345',
+      store,
+      fetchImpl: async (_url, init) => {
+        telegramPayloads.push(init?.body ? JSON.parse(String(init.body)) : {});
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 900 } }), { status: 200 });
+      },
+    });
+
+    const provider: XDataProvider = {
+      name: 'mock',
+      searchTweets: async () => [
+        makeTweet({
+          id: '8000000000001',
+          authorHandle: 'base_founder',
+          authorFollowers: 32_000,
+          text: 'How are wallets enforcing spend limits on ZeroDev session keys for recurring DeFi buys on Base?',
+          createdAtMs: now.getTime() - 30 * 60_000,
+          likes: 50,
+          replies: 16,
+          bookmarks: 25,
+        }),
+      ],
+      fetchTweetsByIds: async () => [],
+      fetchUserRecentPosts: async () => [],
+      fetchInboundInteractions: async () => [
+        makeTweet({
+          id: '8000000000002',
+          authorHandle: 'real_builder',
+          text: '@setova_xyz can I run AutoBuy on Solana tokenized stocks like NVDAx?',
+          isReply: true,
+          inReplyToHandle: 'setova_xyz',
+        }),
+        makeTweet({
+          id: '8000000000003',
+          authorHandle: 'spam_bot',
+          text: '@samywalters claim now 100x gem airdrop!',
+          isReply: false,
+        }),
+      ],
+    };
+
+    try {
+      const inTick = await runInboundSchedulerTick({
+        store,
+        provider,
+        getTelegramBot: () => bot,
+        getGeminiApiKey: () => '',
+        now: () => now,
+      });
+      assert.equal(inTick.actionable, 1);
+      assert.equal(inTick.filteredOut, 1);
+      assert.equal(inTick.alertsSent, 1);
+      assert.equal(telegramPayloads.length, 1);
+
+      // Pause notifications -> outbound tick still discovers & queues, but sends 0 Telegram alerts!
+      store.setNotificationsPaused(true);
+      const outTick = await runOutboundSchedulerTick({
+        store,
+        provider,
+        getTelegramBot: () => bot,
+        getGeminiApiKey: () => '',
+        now: () => now,
+      });
+      assert.equal(outTick.scanned, true);
+      assert.equal(outTick.added, 1);
+      assert.equal(outTick.alertsSent, 0);
+      assert.equal(telegramPayloads.length, 1);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase A: Relationship CRM, Multi-Turn Thread Engine, and Grox 0-3 Reply Grader', () => {
+  it('boosts mutual/warm relationships, enforces 48h cooldown, and clears cooldown when they reply back', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date('2026-12-14T18:00:00Z');
+    try {
+      const account = store.getAccountByHandle('samywalters')!;
+      const mutual = store.upsertPerson({
+        handle: '@jessepollak',
+        displayName: 'Jesse Pollak',
+        followers: 140_000,
+        isMutual: true,
+        topics: ['Base', 'wallet UX'],
+      });
+      assert.equal(mutual.warmthTier, 'mutual');
+      assert.equal(computeCrmPriorityBoost(mutual).bonusPoints, 10);
+
+      const tweet = makeTweet({
+        id: '9000000000001',
+        authorHandle: 'jessepollak',
+        authorFollowers: 140_000,
+        text: 'How should non-custodial smart wallets handle Base session keys without scary popups?',
+        createdAtMs: now.getTime() - 25 * 60_000,
+      });
+
+      const scoreWithoutCrm = scoreOutboundCandidate(tweet, account, DEFAULT_RANKING_WEIGHTS, now.getTime(), null);
+      const scoreWithCrm = scoreOutboundCandidate(tweet, account, DEFAULT_RANKING_WEIGHTS, now.getTime(), mutual);
+      assert.ok(scoreWithCrm.totalScore > scoreWithoutCrm.totalScore);
+      assert.ok(scoreWithCrm.whyRelevant.includes('mutual follow'));
+
+      // Sending an outbound reply puts the author on 48h cooldown
+      const afterSend = store.recordPersonInteraction({
+        handle: 'jessepollak',
+        direction: 'outbound_sent',
+        cooldownHours: 48,
+        now,
+      });
+      assert.equal(isPersonOnCooldown(afterSend, now.getTime() + 60_000), true);
+
+      // Outbound discovery must skip author while on 48h cooldown
+      const provider: XDataProvider = {
+        name: 'mock',
+        searchTweets: async () => [tweet],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async () => [],
+        fetchInboundInteractions: async () => [],
+      };
+      const blockedRun = await discoverOutboundOpportunities({
+        store,
+        provider,
+        accountHandle: 'samywalters',
+        now: new Date(now.getTime() + 2 * 3_600_000),
+      });
+      assert.equal(blockedRun.insertedCount, 0);
+      assert.equal(blockedRun.cooldownSkippedCount, 1);
+
+      // Inbound reply from them immediately clears cooldown and upgrades warmth!
+      const afterInbound = store.recordPersonInteraction({
+        handle: 'jessepollak',
+        direction: 'inbound_received',
+        now: new Date(now.getTime() + 3 * 3_600_000),
+      });
+      assert.equal(isPersonOnCooldown(afterInbound, now.getTime() + 4 * 3_600_000), false);
+      assert.equal(afterInbound.theirRepliesCount, 1);
+      assert.equal(afterInbound.replyBackRate, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('tracks multi-turn conversation history, halts bot loops & >3 turns, and grades replies on the Grox 0-3 rubric', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date('2026-12-14T19:00:00Z');
+    try {
+      // Grox 0-3 rubric checks
+      const tweetText =
+        'Comparing ZeroDev session keys vs raw EOA approvals for recurring USDC buys on Base: revoking scoped spend limits feels way safer.';
+      const g0 = gradeReplyGroxStyle({
+        replyText: 'Great point! 100% agree with this take.',
+        postText: tweetText,
+      });
+      assert.equal(g0.score, 0);
+
+      const g3 = gradeReplyGroxStyle({
+        replyText:
+          'ZeroDev session keys beat raw EOA allowances because revoking a scoped spend limit caps blast radius on Base.',
+        postText: tweetText,
+      });
+      assert.equal(g3.score, 3);
+
+      // Bot detection catches automated shill bots & identical loop replies
+      const botTweet = makeTweet({
+        id: '9100000000001',
+        authorHandle: 'alpha_signals_bot',
+        authorFollowers: 340,
+        text: '@setova_xyz great project sir kindly dm for promo!',
+        isReply: true,
+        inReplyToHandle: 'setova_xyz',
+      });
+      assert.equal(detectSuspectedBot(botTweet).isBot, true);
+
+      // Seed a multi-turn thread with 3 of our replies already sent -> turn 4 must be capped!
+      const acct = store.getAccountByHandle('setova_xyz')!;
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '9200000000001',
+        authorHandle: 'chatty_dev',
+        originalPostUrl: 'https://x.com/chatty_dev/status/9200000000001',
+        originalPostText: '@setova_xyz how do Base session keys handle weekly caps?',
+        conversationType: 'inbound_reply',
+        relevanceScore: 90,
+      });
+      store.appendConversationTurn({ conversationId: conv.id, threadRootPostId: '9200000000001', speaker: 'them', postId: '9200000000001', authorHandle: 'chatty_dev', text: 'turn 1' });
+      store.appendConversationTurn({ conversationId: conv.id, threadRootPostId: '9200000000001', speaker: 'us', authorHandle: 'setova_xyz', text: 'our turn 1' });
+      store.appendConversationTurn({ conversationId: conv.id, threadRootPostId: '9200000000001', speaker: 'them', postId: '9200000000002', authorHandle: 'chatty_dev', text: 'turn 2' });
+      store.appendConversationTurn({ conversationId: conv.id, threadRootPostId: '9200000000001', speaker: 'us', authorHandle: 'setova_xyz', text: 'our turn 2' });
+      store.appendConversationTurn({ conversationId: conv.id, threadRootPostId: '9200000000001', speaker: 'them', postId: '9200000000003', authorHandle: 'chatty_dev', text: 'turn 3' });
+      store.appendConversationTurn({ conversationId: conv.id, threadRootPostId: '9200000000001', speaker: 'us', authorHandle: 'setova_xyz', text: 'our turn 3' });
+
+      const prior = store.listConversationTurns({ conversationId: conv.id });
+      assert.equal(shouldContinueThread(prior, 3).allow, false);
+
+      // Inbound scan with bot + capped thread + fresh genuine reply -> only fresh genuine reply stays active
+      const freshReply = makeTweet({
+        id: '9200000000099',
+        authorHandle: 'new_builder',
+        text: '@setova_xyz does your Base AutoBuy hook enforce per-order USDC caps on-chain?',
+        isReply: true,
+        inReplyToHandle: 'setova_xyz',
+      });
+      const cappedReply = makeTweet({
+        id: '9200000000004',
+        authorHandle: 'chatty_dev',
+        text: '@setova_xyz one more question about Base session keys?',
+        isReply: true,
+        inReplyToHandle: 'setova_xyz',
+        inReplyToId: '9200000000001',
+      });
+
+      const scan = await scanInboundInteractions({
+        store,
+        provider: {
+          name: 'mock',
+          searchTweets: async () => [],
+          fetchTweetsByIds: async () => [],
+          fetchUserRecentPosts: async () => [],
+          fetchInboundInteractions: async () => [botTweet, cappedReply, freshReply],
+        },
+        now,
+      });
+      assert.equal(scan.actionableCount, 1);
+      assert.equal(scan.botFilteredCount, 1);
+      assert.equal(scan.threadCappedCount, 1);
+
+      // Verify MCP CRM + Thread History tools & Telegram /crm command
+      const server = createXGrowthMcpServer({ store, getApifyToken: () => 'test-apify' });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'crm-test', version: '1.0.0' });
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      try {
+        await client.callTool({
+          name: 'x_crm_upsert',
+          arguments: { handle: '@new_builder', is_mutual: true, notes: 'Interested in Base AutoBuy' },
+        });
+        const crmList = await client.callTool({
+          name: 'x_crm_list',
+          arguments: { mutual_only: true },
+        });
+        const crmData = crmList.structuredContent as { people: Array<{ handle: string; warmthTier: string }> };
+        assert.equal(crmData.people.length, 1);
+        assert.equal(crmData.people[0]?.handle, 'new_builder');
+        assert.equal(crmData.people[0]?.warmthTier, 'mutual');
+
+        const history = await client.callTool({
+          name: 'x_thread_history',
+          arguments: { conversation_id: conv.id },
+        });
+        assert.equal((history.structuredContent as { count: number }).count, 6);
+
+        const bot = new GrowthTelegramBot({
+          botToken: 'test-token',
+          authorizedChatId: '12345',
+          store,
+        });
+        const crmReply = await bot.handleCommand('/crm', '12345');
+        assert.ok(crmReply?.includes('@new_builder'));
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase B & C: Link Context Reader, Reply-vs-Quote Decision, Dual-Model Router, and Jittered Dispatch Queue', () => {
+  it('reads linked article context safely (SSRF-guarded), decides reply vs quote-tweet, and routes dual-model drafting with fallback', async () => {
+    // 1. URL extraction skips x.com & captures external blog/docs
+    const urls = extractExternalUrlsFromTweet(
+      'Just shipped ZeroDev session hooks: https://blog.example.com/session-keys and see https://x.com/foo/status/1',
+    );
+    assert.deepEqual(urls, ['https://blog.example.com/session-keys']);
+
+    // 2. SSRF guard blocks private/loopback hosts
+    assert.throws(() => assertSafePublicUrl('http://127.0.0.1:3000/admin'), /Blocked private/);
+    assert.throws(() => assertSafePublicUrl('http://169.254.169.254/latest/meta-data'), /Blocked private/);
+    assert.throws(() => assertSafePublicUrl('http://postiz.internal/secret'), /Blocked private/);
+
+    // 3. Linked HTML page extraction
+    const linked = await fetchLinkedContext('Read our benchmark: https://blog.example.com/session-keys', {
+      fetchImpl: async () =>
+        new Response(
+          '<html><head><title>Scoped Session Keys on Base</title><meta name="description" content="Per-order spend caps cut wallet blast radius by 98%."></head><body><script>bad()</script><article><p>Kernel v3 hooks validate spend caps on-chain before execution.</p></article></body></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+        ),
+    });
+    assert.ok(linked);
+    assert.equal(linked.title, 'Scoped Session Keys on Base');
+    assert.ok(linked.summaryText.includes('Kernel v3 hooks'));
+    assert.ok(!linked.summaryText.includes('bad()'));
+
+    // 4. Reply vs Quote-Tweet decisioning
+    const bigAnnouncement = makeTweet({
+      id: '9500000000001',
+      authorHandle: 'major_protocol',
+      authorFollowers: 85_000,
+      likes: 120,
+      bookmarks: 42,
+      text: 'Announcing our v3 architecture for 24/7 tokenized stocks on Solana vs traditional 23/5 venues.',
+    });
+    const qDecision = decideEngagementAction(bigAnnouncement, { totalScore: 84, topic: 'Tokenized stocks' }, null);
+    assert.equal(qDecision.action, 'quote_tweet');
+
+    const questionTweet = makeTweet({
+      id: '9500000000002',
+      authorHandle: 'founder_pal',
+      authorFollowers: 12_000,
+      likes: 14,
+      text: 'How are teams verifying slippage bounds before smart wallet signing?',
+    });
+    const rDecision = decideEngagementAction(questionTweet, { totalScore: 76, topic: 'Wallet & self-custody' }, null);
+    assert.equal(rDecision.action, 'reply');
+
+    // 5. Dual-model routing: tries OpenRouter first for role="draft", falls back cleanly to Gemini on error
+    const openRouterResult = await callRoutedLlmJson<{ ok: boolean }>({
+      role: 'draft',
+      prompt: 'return json',
+      openRouterApiKey: 'or-test',
+      draftModel: 'anthropic/claude-3.5-sonnet',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"ok":true}' } }] }),
+          { status: 200 },
+        ),
+    });
+    assert.equal(openRouterResult.ok, true);
+
+    const fallbackResult = await callRoutedLlmJson<{ via: string }>({
+      role: 'draft',
+      prompt: 'return json',
+      openRouterApiKey: 'or-test',
+      draftModel: 'anthropic/claude-3.5-sonnet',
+      geminiApiKey: 'gemini-test',
+      fetchImpl: async () => new Response('upstream error', { status: 503 }),
+      geminiJson: async <T>() => ({ via: 'gemini-fallback' }) as T,
+    });
+    assert.equal(fallbackResult.via, 'gemini-fallback');
+  });
+
+  it('enforces human jitter, awake-hours deferral, hourly caps, /pause kill switch, and official API dispatch in Phase C', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const safety = {
+        minJitterMinutes: 2,
+        maxJitterMinutes: 10,
+        activeHoursStart: 10,
+        activeHoursEnd: 23,
+        timezoneOffsetMinutes: 0, // UTC for deterministic assertions
+        maxRepliesPerHour: 1,
+        maxRepliesPerDay: 5,
+      };
+
+      // 1. Sleep-hour approval (02:00 UTC) MUST defer to 10:00 UTC + jitter!
+      const nightTime = new Date('2026-12-15T02:00:00.000Z');
+      const deferredSend = computeHumanSendTime(nightTime, safety, () => 0.5); // 6 min jitter
+      assert.equal(deferredSend.toISOString(), '2026-12-15T10:06:00.000Z');
+
+      // 2. Awake-hour approval (14:00 UTC) adds 6 min human jitter (never instant!)
+      const dayTime = new Date('2026-12-15T14:00:00.000Z');
+      const jitteredSend = computeHumanSendTime(dayTime, safety, () => 0.5);
+      assert.equal(jitteredSend.toISOString(), '2026-12-15T14:06:00.000Z');
+
+      // Setup connected account + 2 conversations (1 quote_tweet + 1 direct reply)
+      const acct = store.upsertAccount({
+        handle: 'samywalters',
+        connectedIntegrationId: 'int_sam_live',
+      });
+      const { record: convQuote } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '9600000000001',
+        authorHandle: 'big_founder',
+        originalPostUrl: 'https://x.com/big_founder/status/9600000000001',
+        originalPostText: 'Announcing 24/7 onchain equity trading on Base.',
+        conversationType: 'outbound',
+        recommendedAction: 'quote_tweet',
+        relevanceScore: 86,
+      });
+      store.upsertReplySuggestion({
+        conversationId: convQuote.id,
+        socialAccountId: acct.id,
+        suggestedText: '24/7 onchain equity venues only stick when custody stays in the user wallet.',
+        alternativeSuggestions: [
+          {
+            style: 'insightful',
+            text: '24/7 onchain equity venues only stick when custody stays in the user wallet.',
+            charCount: 76,
+            auditStatus: 'PASS',
+            groxScore: 3,
+          },
+        ],
+      });
+
+      const { record: convReply } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '9600000000002',
+        authorHandle: 'builder_two',
+        originalPostUrl: 'https://x.com/builder_two/status/9600000000002',
+        originalPostText: 'How do session keys cap USDC spend on Base?',
+        conversationType: 'inbound_reply',
+        recommendedAction: 'reply',
+        relevanceScore: 90,
+      });
+      store.upsertReplySuggestion({
+        conversationId: convReply.id,
+        socialAccountId: acct.id,
+        suggestedText: 'the on-chain spend hook checks both per-order and weekly USDC bounds before executing.',
+        alternativeSuggestions: [],
+      });
+
+      // Verify Telegram card shows Approve & Queue button when enabled
+      const card = buildConversationTelegramCard(store.getConversation(convQuote.id)!, {
+        autoDispatchEnabled: true,
+      });
+      assert.ok(card.html.includes('QUOTE-TWEET'));
+      assert.ok(card.buttons.flat().some((b) => b.callback_data === `send1:${convQuote.id}`));
+
+      // Queue both items via human approval
+      const q1 = approveAndQueueDispatch({
+        store,
+        conversationId: convQuote.id,
+        approvedBy: 'telegram',
+        safety,
+        now: dayTime,
+        randomFn: () => 0.5,
+      });
+      const q2 = approveAndQueueDispatch({
+        store,
+        conversationId: convReply.id,
+        approvedBy: 'mcp',
+        safety,
+        now: dayTime,
+        randomFn: () => 0.5,
+      });
+      assert.equal(q1.actionType, 'quote_tweet');
+      assert.equal(q2.actionType, 'reply');
+
+      // /pause kill switch MUST halt dispatching completely!
+      store.setNotificationsPaused(true);
+      const pausedRun = await processDueDispatches({
+        store,
+        getPostizClient: () => null,
+        safety,
+        now: new Date('2026-12-15T14:15:00.000Z'),
+      });
+      assert.equal(pausedRun.paused, true);
+      assert.equal(pausedRun.sent.length, 0);
+
+      // Resume -> 1st item (quote_tweet) dispatches via Postiz; 2nd item hits hourly cap (1/hr) and defers cleanly!
+      store.setNotificationsPaused(false);
+      const postizBodies: unknown[] = [];
+      const mockPostiz = new PostizClient({
+        baseUrl: 'http://postiz:5000',
+        apiKey: 'pz_test',
+        fetchImpl: async (_url, init) => {
+          postizBodies.push(init?.body ? JSON.parse(String(init.body)) : {});
+          return new Response(JSON.stringify([{ postId: 'pz_quote_777' }]), { status: 201 });
+        },
+      });
+      const run1 = await processDueDispatches({
+        store,
+        getPostizClient: () => mockPostiz,
+        safety,
+        now: new Date('2026-12-15T14:15:00.000Z'),
+      });
+      assert.equal(run1.sent.length, 1);
+      assert.equal(run1.sent[0]?.sentPostId, 'pz_quote_777');
+      assert.equal(run1.deferred.length, 1);
+      assert.ok(run1.deferred[0]?.reason.includes('Hourly cap'));
+      assert.equal(store.getConversation(convQuote.id)?.status, 'published');
+      assert.equal(postizBodies.length, 1);
+
+      // 2 hours later -> 2nd item (direct reply) dispatches cleanly via DirectReplySender!
+      const directSent: Array<{ targetPostId: string; text: string }> = [];
+      const run2 = await processDueDispatches({
+        store,
+        getPostizClient: () => mockPostiz,
+        directReplySender: {
+          sendReply: async ({ targetPostId, text }) => {
+            directSent.push({ targetPostId, text });
+            return { postId: 'x_reply_888' };
+          },
+        },
+        safety,
+        now: new Date('2026-12-15T16:00:00.000Z'),
+      });
+      assert.equal(run2.sent.length, 1);
+      assert.equal(run2.sent[0]?.sentPostId, 'x_reply_888');
+      assert.equal(directSent.length, 1);
+      assert.equal(directSent[0]?.targetPostId, '9600000000002');
+      assert.equal(store.getConversation(convReply.id)?.status, 'published');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase D: 48h Phoenix Closed-Loop Optimizer & Watchlist Auto-Tuning', () => {
+  it('ranks winning hooks/pillars by Phoenix score and promotes/retires watchlist accounts cleanly', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const { posts } = createThirtyDayCampaign(store, { startDate: '2026-12-15' });
+      const p1 = posts[0]!;
+      const p2 = posts[1]!;
+
+      // Record strong Phoenix outcome on p1 and modest outcome on p2
+      recordFeedbackOutcome(store, {
+        handle: p1.accountHandle,
+        sourceType: 'campaign_post',
+        sourceId: p1.id,
+        postId: '9700000000001',
+        hookCode: 'H01',
+        contentPillar: 'product_demo',
+        bookmarks: 24,
+        replies: 11,
+        quotes: 4,
+        impressions: 3200,
+      });
+      recordFeedbackOutcome(store, {
+        handle: p2.accountHandle,
+        sourceType: 'campaign_post',
+        sourceId: p2.id,
+        postId: '9700000000002',
+        hookCode: 'H09',
+        contentPillar: 'defi_education',
+        bookmarks: 2,
+        replies: 1,
+        quotes: 0,
+        impressions: 400,
+      });
+
+      // Seed CRM: one high-dialogue non-watchlist builder (promote) & one unresponsive watchlist handle (retire)
+      store.upsertPerson({
+        handle: 'engaged_founder',
+        followers: 22_000,
+        ourRepliesCount: 2,
+        theirRepliesCount: 2,
+      });
+      store.upsertPerson({
+        handle: 'davidtsocy', // present in DEFAULT_REPLY_LIST_HANDLES
+        ourRepliesCount: 6,
+        theirRepliesCount: 0,
+      });
+
+      const report = buildClosedLoopOptimizationReport(store);
+      assert.equal(report.totalSamples, 2);
+      assert.equal(report.topHooks[0]?.key, 'H01');
+      assert.ok(report.topHooks[0]!.avgPhoenixScore > report.topHooks[1]!.avgPhoenixScore);
+      assert.ok(report.watchlist.promoteCandidates.some((c) => c.handle === '@engaged_founder'));
+      assert.ok(report.watchlist.retireCandidates.some((c) => c.handle === '@davidtsocy'));
+
+      // Apply watchlist optimization on @samywalters
+      const tuned = applyWatchlistOptimization(store, 'samywalters');
+      assert.ok(tuned.promoted.includes('@engaged_founder'));
+      assert.ok(tuned.retired.includes('@davidtsocy'));
+      const updatedAcct = store.getAccountByHandle('samywalters')!;
+      assert.ok(updatedAcct.watchlist.includes('engaged_founder'));
+      assert.ok(!updatedAcct.watchlist.includes('davidtsocy'));
+
+      // Verify MCP x_phoenix_optimize & Telegram /optimize command
+      const server = createXGrowthMcpServer({ store, getApifyToken: () => 'test-apify' });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'opt-test', version: '1.0.0' });
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      try {
+        const res = await client.callTool({ name: 'x_phoenix_optimize', arguments: { action: 'report' } });
+        const sc = res.structuredContent as { totalSamples: number; topHooks: Array<{ key: string }> };
+        assert.equal(sc.totalSamples, 2);
+        assert.equal(sc.topHooks[0]?.key, 'H01');
+
+        const bot = new GrowthTelegramBot({ botToken: 'test-token', authorizedChatId: '12345', store });
+        const tgReply = await bot.handleCommand('/optimize', '12345');
+        assert.ok(tgReply?.includes('H01'));
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
+});

@@ -22,10 +22,22 @@ export class RefreshIntegrationService {
       integration.providerIdentifier
     );
 
-    const refresh = await this.refreshProcess(integration, socialProvider, cause);
+    const result = await this.refreshProcess(
+      integration,
+      socialProvider,
+      cause
+    );
 
-    if (!refresh) {
+    if (!result) {
       return false as const;
+    }
+
+    const { tokens: refresh, fromStore } = result;
+
+    // Tokens read from the stored channel are already there: writing them
+    // back could overwrite newer ones another flow stored meanwhile.
+    if (fromStore) {
+      return refresh;
     }
 
     await this._integrationService.createOrUpdateIntegration(
@@ -80,14 +92,83 @@ export class RefreshIntegrationService {
       });
   }
 
+  // A stored access token is only reused with this much time left: its stored
+  // expiration is computed after the provider answered, a little later than
+  // the real one, and the caller still has to use it (a post can upload a
+  // long video first). At most one extra refresh per token lifetime.
+  private static readonly STORED_TOKEN_MARGIN = 5 * 60_000;
+
+  private isStoredTokenValid(stored: Integration) {
+    return (
+      !!stored.tokenExpiration &&
+      stored.tokenExpiration.getTime() >
+        Date.now() + RefreshIntegrationService.STORED_TOKEN_MARGIN
+    );
+  }
+
+  private storedTokens(stored: Integration): AuthTokenDetails {
+    return {
+      id: stored.internalId,
+      name: stored.name,
+      username: stored.profile || '',
+      picture: stored.picture || '',
+      accessToken: stored.token,
+      refreshToken: stored.refreshToken!,
+      expiresIn: Math.floor(
+        (stored.tokenExpiration!.getTime() - Date.now()) / 1000
+      ),
+    };
+  }
+
+  // A workflow keeps the channel as it was when the post started. A provider
+  // whose refresh token is single-use (X) rejects that copy's refresh token
+  // once anything refreshed the channel since, so the stored tokens are used
+  // when they are newer: their access token while it is valid, otherwise
+  // their refresh token. Only for the same channel and login, never for one
+  // a reconnect moved or that is flagged, deleted or between steps.
+  private async newerStoredChannel(integration: Integration) {
+    // a failed read only skips this shortcut, the refresh runs as before
+    const stored = await this._integrationService
+      .getIntegrationById(integration.organizationId, integration.id)
+      .catch(() => undefined);
+
+    if (
+      !stored ||
+      stored.deletedAt ||
+      stored.refreshNeeded ||
+      stored.inBetweenSteps ||
+      stored.internalId !== integration.internalId ||
+      stored.providerIdentifier !== integration.providerIdentifier ||
+      stored.rootInternalId !== integration.rootInternalId ||
+      !stored.refreshToken ||
+      stored.refreshToken === integration.refreshToken
+    ) {
+      return undefined;
+    }
+
+    return stored;
+  }
+
   private async refreshProcess(
     integration: Integration,
     socialProvider: SocialProvider,
     cause = ''
-  ): Promise<AuthTokenDetails | false> {
+  ): Promise<{ tokens: AuthTokenDetails; fromStore: boolean } | false> {
+    const newer = await this.newerStoredChannel(integration);
+    if (
+      newer &&
+      newer.token !== integration.token &&
+      this.isStoredTokenValid(newer)
+    ) {
+      return { tokens: this.storedTokens(newer), fromStore: true };
+    }
+
+    // the tokens this refresh starts from
+    const current = newer || integration;
+
     let refreshError: any = undefined;
     const refresh: false | AuthTokenDetails = await socialProvider
-      .refreshToken(integration.refreshToken)
+      .refreshToken(current.refreshToken!)
       .catch((err) => {
         refreshError = err;
         return false as const;
@@ -115,22 +196,11 @@ export class RefreshIntegrationService {
           stored.internalId === integration.internalId &&
           stored.providerIdentifier === integration.providerIdentifier &&
           stored.refreshToken &&
-          stored.refreshToken !== integration.refreshToken &&
-          stored.token !== integration.token &&
-          stored.tokenExpiration &&
-          stored.tokenExpiration.getTime() > Date.now()
+          stored.refreshToken !== current.refreshToken &&
+          stored.token !== current.token &&
+          this.isStoredTokenValid(stored)
         ) {
-          return {
-            id: stored.internalId,
-            name: stored.name,
-            username: stored.profile || '',
-            picture: stored.picture || '',
-            accessToken: stored.token,
-            refreshToken: stored.refreshToken,
-            expiresIn: Math.floor(
-              (stored.tokenExpiration.getTime() - Date.now()) / 1000
-            ),
-          };
+          return { tokens: this.storedTokens(stored), fromStore: true };
         }
         if (attempt < 2) {
           await timer(1000 * (attempt + 1));
@@ -172,7 +242,7 @@ export class RefreshIntegrationService {
       !socialProvider.reConnect ||
       integration.rootInternalId === integration.internalId
     ) {
-      return refresh;
+      return { tokens: refresh, fromStore: false };
     }
 
     let reConnect;
@@ -191,8 +261,11 @@ export class RefreshIntegrationService {
     }
 
     return {
-      ...refresh,
-      ...reConnect,
+      tokens: {
+        ...refresh,
+        ...reConnect,
+      },
+      fromStore: false,
     };
   }
 }

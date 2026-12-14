@@ -1,0 +1,233 @@
+# Isolated local stack for Postiz + x-growth-mcp + optional Cloudflare Tunnel.
+# Uses its own private Docker network (`postiz-local-net`) and does NOT bind
+# Postgres (5432), Redis (6379), or Temporal (7233/8080) on the host, so it
+# never collides with Setova's local services.
+#
+# Quickstart:
+#   cp .env.local.example .env.local
+#   docker compose -f docker-compose.local.yaml --env-file .env.local up -d
+#
+# With named Cloudflare Tunnel (requires CLOUDFLARE_TUNNEL_TOKEN in .env.local):
+#   docker compose -f docker-compose.local.yaml --env-file .env.local --profile tunnel up -d
+
+name: postiz-social-hub
+
+services:
+  postiz:
+    image: setova-postiz:x-oauth2
+    build:
+      context: .
+      dockerfile: Dockerfile.x-oauth2
+    container_name: postiz-local-app
+    restart: unless-stopped
+    environment:
+      MAIN_URL: '${POSTIZ_PUBLIC_URL:-http://localhost:4007}'
+      FRONTEND_URL: '${POSTIZ_PUBLIC_URL:-http://localhost:4007}'
+      NEXT_PUBLIC_BACKEND_URL: '${POSTIZ_PUBLIC_URL:-http://localhost:4007}/api'
+      JWT_SECRET: '${POSTIZ_JWT_SECRET:?Set POSTIZ_JWT_SECRET in .env.local}'
+      DATABASE_URL: 'postgresql://postiz-user:postiz-password@postiz-postgres:5432/postiz-db-local'
+      REDIS_URL: 'redis://postiz-redis:6379'
+      BACKEND_INTERNAL_URL: 'http://localhost:3000'
+      TEMPORAL_ADDRESS: 'temporal:7233'
+      IS_GENERAL: 'true'
+      # Required for localhost HTTP and *.trycloudflare.com Quick Tunnels (browsers reject .trycloudflare.com cookies).
+      # Set POSTIZ_NOT_SECURED= (empty) when running on your own custom HTTPS domain.
+      NOT_SECURED: '${POSTIZ_NOT_SECURED:-true}'
+      DISABLE_REGISTRATION: '${POSTIZ_DISABLE_REGISTRATION:-false}'
+
+      # Local file storage for uploaded images/videos
+      STORAGE_PROVIDER: 'local'
+      UPLOAD_DIRECTORY: '/uploads'
+      NEXT_PUBLIC_UPLOAD_DIRECTORY: '/uploads'
+
+      # Social API credentials (fill in .env.local as you connect channels)
+      X_URL: ''
+      X_API_KEY: '${X_API_KEY:-}'
+      X_API_SECRET: '${X_API_SECRET:-}'
+      X_CLIENT_ID: '${X_CLIENT_ID:-}'
+      X_CLIENT_SECRET: '${X_CLIENT_SECRET:-}'
+      LINKEDIN_CLIENT_ID: '${LINKEDIN_CLIENT_ID:-}'
+      LINKEDIN_CLIENT_SECRET: '${LINKEDIN_CLIENT_SECRET:-}'
+      REDDIT_CLIENT_ID: '${REDDIT_CLIENT_ID:-}'
+      REDDIT_CLIENT_SECRET: '${REDDIT_CLIENT_SECRET:-}'
+      THREADS_APP_ID: '${THREADS_APP_ID:-}'
+      THREADS_APP_SECRET: '${THREADS_APP_SECRET:-}'
+      DISCORD_CLIENT_ID: '${DISCORD_CLIENT_ID:-}'
+      DISCORD_CLIENT_SECRET: '${DISCORD_CLIENT_SECRET:-}'
+      DISCORD_BOT_TOKEN_ID: '${DISCORD_BOT_TOKEN_ID:-}'
+      YOUTUBE_CLIENT_ID: '${YOUTUBE_CLIENT_ID:-}'
+      YOUTUBE_CLIENT_SECRET: '${YOUTUBE_CLIENT_SECRET:-}'
+      OPENAI_API_KEY: '${OPENAI_API_KEY:-}'
+      API_LIMIT: 60
+      NX_ADD_PLUGINS: 'false'
+    volumes:
+      - postiz-local-config:/config/
+      - postiz-local-uploads:/uploads/
+    ports:
+      - '${POSTIZ_HOST_PORT:-4007}:5000'
+    networks:
+      - postiz-local-net
+    depends_on:
+      postiz-postgres:
+        condition: service_healthy
+      postiz-redis:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+
+  x-growth-mcp:
+    build:
+      context: ./x-growth-mcp
+      dockerfile: Dockerfile
+    container_name: postiz-local-xgrowth-mcp
+    restart: unless-stopped
+    environment:
+      PORT: '3099'
+      X_GROWTH_MCP_HOST: '0.0.0.0'
+      X_GROWTH_DB_PATH: '/data/growth.db'
+      APIFY_TOKEN: '${APIFY_TOKEN:-}'
+      GEMINI_API_KEY: '${GEMINI_API_KEY:-}'
+      OPENROUTER_API_KEY: '${OPENROUTER_API_KEY:-}'
+      OPENROUTER_DRAFT_MODEL: '${OPENROUTER_DRAFT_MODEL:-}'
+      X_GROWTH_DRAFT_MODEL: '${X_GROWTH_DRAFT_MODEL:-}'
+      X_GROWTH_MCP_API_KEY: '${X_GROWTH_MCP_API_KEY:-}'
+      X_GROWTH_MCP_ALLOW_UNAUTH: '${X_GROWTH_MCP_ALLOW_UNAUTH:-0}'
+      X_MONITOR_HANDLES: '${X_MONITOR_HANDLES:-}'
+      X_OWN_HANDLES: '${X_OWN_HANDLES:-samywalters,setova_xyz}'
+      POSTIZ_API_URL: '${POSTIZ_API_URL:-http://postiz:5000/api/public/v1}'
+      POSTIZ_API_KEY: '${POSTIZ_API_KEY:-}'
+      AUTOPOST_TELEGRAM_BOT_TOKEN: '${AUTOPOST_TELEGRAM_BOT_TOKEN:-}'
+      TELEGRAM_BOT_TOKEN: '${TELEGRAM_BOT_TOKEN:-}'
+      PIMLICO_ALERT_TELEGRAM_CHAT_ID: '${PIMLICO_ALERT_TELEGRAM_CHAT_ID:-}'
+      TELEGRAM_BOT_POLLING: '${TELEGRAM_BOT_POLLING:-0}'
+      X_GROWTH_AUTO_SCHEDULER: '${X_GROWTH_AUTO_SCHEDULER:-1}'
+      INBOUND_SCAN_INTERVAL_MINUTES: '${INBOUND_SCAN_INTERVAL_MINUTES:-30}'
+      OUTBOUND_DISCOVER_INTERVAL_HOURS: '${OUTBOUND_DISCOVER_INTERVAL_HOURS:-6}'
+      X_AUTO_DISPATCH_APPROVED: '${X_AUTO_DISPATCH_APPROVED:-0}'
+      X_ACTIVE_HOURS_START: '${X_ACTIVE_HOURS_START:-10}'
+      X_ACTIVE_HOURS_END: '${X_ACTIVE_HOURS_END:-23}'
+      X_ACTIVE_TZ_OFFSET_MINUTES: '${X_ACTIVE_TZ_OFFSET_MINUTES:-210}'
+      X_MAX_REPLIES_PER_HOUR: '${X_MAX_REPLIES_PER_HOUR:-4}'
+      X_MAX_REPLIES_PER_DAY: '${X_MAX_REPLIES_PER_DAY:-20}'
+      X_USER_ACCESS_TOKEN_SAMYWALTERS: '${X_USER_ACCESS_TOKEN_SAMYWALTERS:-}'
+      X_USER_ACCESS_TOKEN_SETOVA_XYZ: '${X_USER_ACCESS_TOKEN_SETOVA_XYZ:-}'
+    volumes:
+      - postiz-local-xgrowth-data:/data
+    ports:
+      - '${X_GROWTH_MCP_HOST_PORT:-3099}:3099'
+    networks:
+      - postiz-local-net
+
+  # Optional: Named Cloudflare Tunnel (routes public HTTPS domains to
+  # http://postiz:5000 and http://x-growth-mcp:3099 inside Docker).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: postiz-local-cloudflared
+    profiles: ['tunnel']
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      - postiz-local-net
+    depends_on:
+      - postiz
+      - x-growth-mcp
+
+  # -----------------------
+  # Isolated Data & Temporal Stack (no host ports exposed)
+  # -----------------------
+  postiz-postgres:
+    image: postgres:17-alpine
+    container_name: postiz-local-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: postiz-password
+      POSTGRES_USER: postiz-user
+      POSTGRES_DB: postiz-db-local
+    volumes:
+      - postiz-local-pg:/var/lib/postgresql/data
+    networks:
+      - postiz-local-net
+    healthcheck:
+      test: pg_isready -U postiz-user -d postiz-db-local
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  postiz-redis:
+    image: redis:7.2-alpine
+    container_name: postiz-local-redis
+    restart: unless-stopped
+    volumes:
+      - postiz-local-redis:/data
+    networks:
+      - postiz-local-net
+    healthcheck:
+      test: redis-cli ping
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  temporal-elasticsearch:
+    image: elasticsearch:7.17.27
+    container_name: postiz-local-temporal-es
+    restart: unless-stopped
+    environment:
+      - cluster.routing.allocation.disk.threshold_enabled=true
+      - cluster.routing.allocation.disk.watermark.low=512mb
+      - cluster.routing.allocation.disk.watermark.high=256mb
+      - cluster.routing.allocation.disk.watermark.flood_stage=128mb
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms256m -Xmx256m
+      - xpack.security.enabled=false
+    volumes:
+      - postiz-local-temporal-es:/usr/share/elasticsearch/data
+    networks:
+      - postiz-local-net
+
+  temporal-postgresql:
+    image: postgres:16-alpine
+    container_name: postiz-local-temporal-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: temporal
+      POSTGRES_USER: temporal
+    volumes:
+      - postiz-local-temporal-pg:/var/lib/postgresql/data
+    networks:
+      - postiz-local-net
+
+  temporal:
+    image: temporalio/auto-setup:1.28.1
+    container_name: postiz-local-temporal
+    restart: unless-stopped
+    depends_on:
+      - temporal-postgresql
+      - temporal-elasticsearch
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=temporal-postgresql
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+      - ENABLE_ES=true
+      - ES_SEEDS=temporal-elasticsearch
+      - ES_VERSION=v7
+      - TEMPORAL_NAMESPACE=default
+    volumes:
+      - ./dynamicconfig:/etc/temporal/config/dynamicconfig
+    networks:
+      - postiz-local-net
+
+volumes:
+  postiz-local-pg:
+  postiz-local-redis:
+  postiz-local-config:
+  postiz-local-uploads:
+  postiz-local-temporal-es:
+  postiz-local-temporal-pg:
+  postiz-local-xgrowth-data:
+
+networks:
+  postiz-local-net:
+    driver: bridge

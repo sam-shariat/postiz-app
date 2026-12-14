@@ -1,0 +1,1388 @@
+import {
+  buildDynamicDebatesQuery,
+  buildReplyRadarQuery,
+  cleanXHandle,
+  rankScoreForTweet,
+  stripUrlsForLengthCheck,
+  type XTweet,
+} from '../apify.js';
+import { callGeminiJson, callRoutedLlmJson, sanitizeDraftText } from '../draft.js';
+import { auditXDraft } from '../mcp/audit.js';
+import {
+  decideEngagementAction,
+  fetchLinkedContext,
+  type LinkedPageContext,
+} from './context-reader.js';
+import type {
+  ConversationRecord,
+  ConversationTurnRecord,
+  GrowthStore,
+  InboundCategory,
+  InboundRelevanceClass,
+  PersonRecord,
+  RankingWeights,
+  ReplyOption,
+  SocialAccountRecord,
+  SuggestionStyle,
+} from './db.js';
+import {
+  computeCrmPriorityBoost,
+  DEFAULT_MAX_THREAD_TURNS,
+  detectSuspectedBot,
+  gradeReplyGroxStyle,
+  isPersonOnCooldown,
+  shouldContinueThread,
+} from './crm.js';
+import type { XDataProvider } from './provider.js';
+
+export const DEFAULT_OUTBOUND_TOPICS = [
+  'DeFi portfolio',
+  'onchain yield',
+  'tokenized stocks',
+  'self custody wallet',
+  'stablecoins',
+  'lending borrowing',
+  'portfolio automation',
+  'crypto UX',
+  'limit orders',
+  'Hyperliquid perps',
+  'AI wallet MCP',
+] as const;
+
+const TOPIC_KEYWORDS: Array<{ topic: string; patterns: RegExp[] }> = [
+  { topic: 'DeFi & yield', patterns: [/\b(defi|yield|lending|borrowing|apy|vault|aave|morpho|kamino|pendle)\b/i] },
+  { topic: 'Portfolio & automation', patterns: [/\b(portfolio|rebalanc|basket|index|dca|auto.?buy|allocation)\b/i] },
+  { topic: 'Tokenized stocks', patterns: [/\b(tokenized stock|xstocks|nvdax|antx|prestocks|24\/7|23\/5|onchain equity|onchain stock)\b/i] },
+  { topic: 'Wallet & self-custody', patterns: [/\b(self.?custody|smart wallet|session key|seed phrase|wallet ux|non.?custodial|bridg)\b/i] },
+  { topic: 'AI agents & MCP', patterns: [/\b(mcp|ai agent|chatgpt|claude|tool calling|autonomous|copilot)\b/i] },
+  { topic: 'Market structure & perps', patterns: [/\b(hyperliquid|perps|limit order|slippage|stablecoin|usdc|market structure|orderbook)\b/i] },
+  { topic: 'Builders & founders', patterns: [/\b(shipping|shipped|founder|builder|base|solana|onboarding|consumer crypto)\b/i] },
+];
+
+export interface ScoredCandidate {
+  tweet: XTweet;
+  totalScore: number; // 0..100
+  topic: string;
+  whyRelevant: string;
+  breakdown: {
+    topicRelevance: number;
+    conversationPotential: number;
+    freshness: number;
+    audienceRelevance: number;
+    engagementPotential: number;
+  };
+}
+
+function clamp01(n: number): number {
+  return Math.max(0, Math.min(1, n));
+}
+
+/**
+ * Deterministic 5-signal candidate ranker matching Handoff §4:
+ * Topic relevance (30%) + Conversation potential (25%) + Freshness (20%)
+ * + Audience relevance (15%) + Engagement potential (10%).
+ */
+export function scoreOutboundCandidate(
+  tweet: XTweet,
+  account: SocialAccountRecord,
+  weights: RankingWeights,
+  nowMs = Date.now(),
+  person?: PersonRecord | null,
+): ScoredCandidate {
+  const cleanText = stripUrlsForLengthCheck(tweet.text);
+  const lower = cleanText.toLowerCase();
+
+  // 1. Topic relevance (0..1)
+  let matchedTopic = 'Crypto & DeFi';
+  let topicHits = 0;
+  for (const group of TOPIC_KEYWORDS) {
+    if (group.patterns.some((p) => p.test(cleanText))) {
+      if (topicHits === 0) matchedTopic = group.topic;
+      topicHits += 1;
+    }
+  }
+  const preferredWords = account.voiceProfile.preferredTopics
+    .join(' ')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4);
+  const prefHits = preferredWords.filter((w) => lower.includes(w)).length;
+  const topicRelevance = clamp01(topicHits * 0.4 + Math.min(0.4, prefHits * 0.08));
+
+  // 2. Conversation potential (0..1) — questions, debates, non-broadcast length, active replies
+  const hasQuestion = cleanText.includes('?');
+  const isSubstantive = cleanText.length >= 70 && cleanText.length <= 600;
+  const replyRatio = tweet.likes > 0 ? tweet.replies / tweet.likes : tweet.replies > 0 ? 0.5 : 0;
+  const conversationPotential = clamp01(
+    (hasQuestion ? 0.38 : 0.12) +
+      (isSubstantive ? 0.28 : 0.08) +
+      Math.min(0.34, replyRatio * 1.4),
+  );
+
+  // 3. Freshness (0..1) — golden window <2h = 1.0, decays smoothly over 48h
+  const ageHours =
+    tweet.createdAtMs > 0 ? Math.max(0, (nowMs - tweet.createdAtMs) / 3_600_000) : 12;
+  const freshness =
+    ageHours <= 1 ? 1 : ageHours <= 6 ? 0.85 : ageHours <= 24 ? 0.6 : ageHours <= 48 ? 0.35 : 0.15;
+
+  // 4. Audience relevance (0..1) — sweet spot 1.5k..150k followers (actually replies back!)
+  // plus bonus if on the account's curated watchlist
+  const onWatchlist = account.watchlist.some(
+    (h) => h.toLowerCase() === tweet.authorHandle.toLowerCase(),
+  );
+  const f = tweet.authorFollowers;
+  let followerBandScore = 0.45;
+  if (f >= 1_500 && f <= 150_000) followerBandScore = 0.85;
+  else if (f > 150_000 && f <= 500_000) followerBandScore = 0.68;
+  else if (f > 500_000) followerBandScore = 0.50;
+  else if (f > 0 && f < 500) followerBandScore = 0.25;
+  const audienceRelevance = clamp01(followerBandScore + (onWatchlist ? 0.15 : 0));
+
+  // 5. Engagement potential (0..1) — Phoenix score log-normalized
+  const phoenix = rankScoreForTweet(tweet);
+  const engagementPotential = clamp01(Math.log10(phoenix + 1) / 3.5);
+
+  const weightSum =
+    weights.topicRelevance +
+    weights.conversationPotential +
+    weights.freshness +
+    weights.audienceRelevance +
+    weights.engagementPotential;
+  const norm = weightSum > 0 ? weightSum : 1;
+
+  const weighted =
+    (topicRelevance * weights.topicRelevance +
+      conversationPotential * weights.conversationPotential +
+      freshness * weights.freshness +
+      audienceRelevance * weights.audienceRelevance +
+      engagementPotential * weights.engagementPotential) /
+    norm;
+
+  const crmBoost = computeCrmPriorityBoost(person);
+  const baseScore = Math.round(weighted * 1000) / 10; // 0..100 with 1 decimal
+  const totalScore = Math.min(100, Math.round((baseScore + crmBoost.bonusPoints) * 10) / 10);
+
+  const reasons: string[] = [];
+  if (crmBoost.reason) reasons.push(crmBoost.reason);
+  if (onWatchlist) reasons.push('on watchlist');
+  if (topicHits > 0) reasons.push(`matches ${matchedTopic}`);
+  if (hasQuestion) reasons.push('direct question');
+  if (ageHours <= 6) reasons.push(`fresh (${Math.max(1, Math.round(ageHours))}h old)`);
+  if (f >= 1_500 && f <= 150_000) reasons.push('conversational audience size');
+
+  return {
+    tweet,
+    totalScore,
+    topic: matchedTopic,
+    whyRelevant: reasons.length > 0 ? reasons.join(', ') : `Relevant ${matchedTopic} conversation`,
+    breakdown: {
+      topicRelevance: Math.round(topicRelevance * 100),
+      conversationPotential: Math.round(conversationPotential * 100),
+      freshness: Math.round(freshness * 100),
+      audienceRelevance: Math.round(audienceRelevance * 100),
+      engagementPotential: Math.round(engagementPotential * 100),
+    },
+  };
+}
+
+function isLowQualityOutboundNoise(tweet: XTweet, ownHandlesLower: Set<string>): boolean {
+  if (tweet.isRetweet || tweet.isReply) return true;
+  if (ownHandlesLower.has(tweet.authorHandle.toLowerCase())) return true;
+  const clean = stripUrlsForLengthCheck(tweet.text);
+  if (clean.length < 30) return true;
+  if (/^(gm|gn|soon|lfg|wagmi|bullish|congrats)[.!?\s]*$/i.test(clean)) return true;
+  if (/\b(giveaway|airdrop|drop your (?:wallet|address)|rt.{0,20}win|whitelist spot)\b/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+export interface PostArgument {
+  coreClaim: string;
+  entities: string[];
+  question: string | null;
+  comparison: [string, string] | null;
+  stance: 'question' | 'critique' | 'comparison' | 'shipping' | 'claim';
+  anchorPhrase: string;
+  contentTerms: string[];
+}
+
+export interface ReplySpecificityResult {
+  ok: boolean;
+  reasons: string[];
+  overlapTerms: string[];
+}
+
+const GENERIC_REPLY_STOPWORDS = new Set([
+  'about', 'actually', 'after', 'again', 'agree', 'almost', 'already', 'also', 'always', 'another',
+  'around', 'because', 'before', 'being', 'between', 'build', 'builder', 'builders', 'building',
+  'built', 'cannot', 'could', 'crypto', 'defi', 'does', 'doing', 'dont', 'even', 'every', 'everyone',
+  'everything', 'feels', 'first', 'from', 'going', 'good', 'great', 'handling', 'have', 'here',
+  'into', 'just', 'keep', 'know', 'like', 'look', 'make', 'makes', 'making', 'many', 'market',
+  'markets', 'matter', 'matters', 'more', 'most', 'much', 'need', 'needs', 'never', 'next', 'nice',
+  'only', 'other', 'over', 'people', 'point', 'post', 'product', 'really', 'right', 'same', 'should',
+  'since', 'some', 'someone', 'something', 'start', 'still', 'such', 'sure', 'take', 'team', 'teams',
+  'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they', 'thing', 'things', 'think',
+  'this', 'those', 'though', 'through', 'time', 'today', 'true', 'under', 'user', 'users', 'very',
+  'want', 'web3', 'well', 'what', 'when', 'where', 'which', 'while', 'will', 'with', 'without',
+  'work', 'working', 'works', 'world', 'would', 'year', 'years', 'your', 'youre',
+]);
+
+const GENERIC_PASTE_ANYWHERE_PATTERNS: Array<{ reason: string; pattern: RegExp }> = [
+  { reason: 'generic agreement opener', pattern: /^(great point|100% agree|couldn'?t agree more|this is so true|so true|spot on|well said|love this take|facts|this right here|great thread|totally agree)\b/i },
+  { reason: 'paste-anywhere dashboard/bottleneck cliché', pattern: /\b(with more dashboards when the real bottleneck is trust|breaks first for your users today|clear signing previews and bounded permissions solve most|hiding chain plumbing while keeping every signing step|still feels unnecessarily manual)\b/i },
+  { reason: 'generic filler closer', pattern: /\b(thoughts\??|agree\??|what do you think\??|let'?s discuss|curious what others think)\s*$/i },
+  { reason: 'generic praise without argument', pattern: /^(interesting perspective|solid breakdown|important reminder|great insight|love seeing this|super bullish on this)[.!?\s]*$/i },
+];
+
+function stripMentionsAndUrls(text: string): string {
+  return stripUrlsForLengthCheck(text)
+    .replace(/(^|\s)@[a-zA-Z0-9_]{1,30}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeTerm(raw: string): string {
+  return raw.toLowerCase().replace(/^[^a-z0-9$]+|[^a-z0-9%]+$/g, '');
+}
+
+/**
+ * Extracts the concrete argument, entities, question, or comparison from a post
+ * so replies respond to what the author actually argued rather than a broad topic bucket.
+ */
+export function extractPostArgument(
+  tweetText: string,
+  parentPostText?: string | null,
+): PostArgument {
+  const cleaned = stripMentionsAndUrls(tweetText);
+  const combined = [cleaned, parentPostText ? stripMentionsAndUrls(parentPostText) : '']
+    .filter(Boolean)
+    .join(' ');
+
+  const sentences = cleaned
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 12);
+
+  const questionSentence = sentences.find((s) => s.includes('?')) ?? null;
+  const coreClaim =
+    sentences.find((s) => !s.includes('?') && s.length >= 25) ??
+    questionSentence ??
+    cleaned.slice(0, 180);
+
+  // Extract concrete entities: $TICKERS, metrics/numbers (e.g. 24/7, 4.2%, $50k),
+  // capitalized proper nouns/acronyms, and high-signal domain terms.
+  const entitySet = new Set<string>();
+  const tickerMatches = combined.match(/\$[A-Z]{2,10}\b/g) ?? [];
+  for (const t of tickerMatches) entitySet.add(t);
+
+  const metricMatches = combined.match(/\b\d+(?:\.\d+)?(?:%|x|k|m|b|\/\d+|\s*(?:bps|ms|sec|min|hr|days?))\b/gi) ?? [];
+  for (const m of metricMatches) entitySet.add(m.trim());
+
+  const phrasePatterns = [
+    /\b(?:session keys?|smart wallets?|seed phrases?|hot keys?|cold storage|hardware wallets?|non-custodial|self-custody|limit orders?|stop[- ]loss|take[- ]profit|tokenized stocks?|order ?books?|gas fees?|slippage|auto[- ]?buy|yield vaults?|funding rates?|liquidations?|cross[- ]chain|bridging|account abstraction|passkeys?|tool calling|mcp servers?)\b/gi,
+  ];
+  for (const pat of phrasePatterns) {
+    const hits = combined.match(pat) ?? [];
+    for (const h of hits) entitySet.add(h.trim());
+  }
+
+  const properMatches = combined.match(/\b(?:[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)*|[A-Z]{2,6})\b/g) ?? [];
+  for (const p of properMatches) {
+    const low = p.toLowerCase();
+    if (low.length < 3 || GENERIC_REPLY_STOPWORDS.has(low)) continue;
+    if (/^(how|why|what|when|most|the|this|that|there|here|every|some|many|just|still|don|can|not|all|but|and|for|you|our|new|big|real)$/.test(low)) {
+      continue;
+    }
+    entitySet.add(p);
+  }
+
+  const contentTerms: string[] = [];
+  const seenTerms = new Set<string>();
+  for (const raw of combined.split(/[\s,;:()"'“”‘’[\]{}!?/]+/)) {
+    const term = normalizeTerm(raw);
+    if (!term || term.length < 4) continue;
+    if (GENERIC_REPLY_STOPWORDS.has(term)) continue;
+    if (!seenTerms.has(term)) {
+      seenTerms.add(term);
+      contentTerms.push(term);
+    }
+  }
+  for (const e of entitySet) {
+    const norm = normalizeTerm(e);
+    if (norm && !seenTerms.has(norm)) {
+      seenTerms.add(norm);
+      contentTerms.unshift(norm);
+    }
+  }
+
+  const vsMatch = cleaned.match(
+    /\b([A-Za-z0-9$][A-Za-z0-9$./-]{1,20})\s+(?:vs\.?|versus|over|instead of)\s+([A-Za-z0-9$][A-Za-z0-9$./-]{1,20})\b/i,
+  );
+  const comparison: [string, string] | null = vsMatch
+    ? [vsMatch[1]!.trim(), vsMatch[2]!.trim()]
+    : null;
+
+  let stance: PostArgument['stance'] = 'claim';
+  if (questionSentence) stance = 'question';
+  else if (comparison) stance = 'comparison';
+  else if (/\b(broken|crazy|wrong|overrated|fails?|hate|problem|issue|stuck|friction|risky|terrible|sucks|mistake)\b/i.test(cleaned)) {
+    stance = 'critique';
+  } else if (/\b(shipped|launched|live now|released|just built|rolling out)\b/i.test(cleaned)) {
+    stance = 'shipping';
+  }
+
+  const entities = [...entitySet].slice(0, 6);
+  const anchorPhrase =
+    (comparison ? `${comparison[0]} vs ${comparison[1]}` : '') ||
+    entities.slice(0, 2).join(' and ') ||
+    contentTerms.slice(0, 2).join(' ') ||
+    coreClaim.slice(0, 48);
+
+  return {
+    coreClaim,
+    entities,
+    question: questionSentence,
+    comparison,
+    stance,
+    anchorPhrase,
+    contentTerms: contentTerms.slice(0, 20),
+  };
+}
+
+/**
+ * Rejects generic, paste-anywhere replies that could be dropped under almost any tweet.
+ * Enforces concrete lexical grounding in the target post's argument/entities plus audit rules.
+ */
+export function validateReplySpecificity(
+  replyText: string,
+  postText: string,
+  parentPostText?: string | null,
+): ReplySpecificityResult {
+  const cleaned = sanitizeDraftText(replyText);
+  const reasons: string[] = [];
+
+  if (!cleaned || cleaned.length < 20) {
+    reasons.push('reply is too short to add substance');
+  }
+  if (cleaned.length > 220) {
+    reasons.push(`reply exceeds 220-char reply target (${cleaned.length} chars)`);
+  }
+
+  const audit = auditXDraft(cleaned, 'standard');
+  if (audit.status === 'FAIL') {
+    reasons.push(`failed draft audit: ${audit.blockers.join('; ')}`);
+  }
+
+  for (const rule of GENERIC_PASTE_ANYWHERE_PATTERNS) {
+    if (rule.pattern.test(cleaned)) {
+      reasons.push(`matches generic paste-anywhere pattern (${rule.reason})`);
+    }
+  }
+
+  const arg = extractPostArgument(postText, parentPostText);
+  const replyLower = cleaned.toLowerCase();
+  const replyTokens = new Set(
+    replyLower
+      .split(/[\s,;:()"'“”‘’[\]{}!?/.]+/)
+      .map((t) => normalizeTerm(t))
+      .filter((t) => t.length >= 3),
+  );
+
+  const overlapTerms: string[] = [];
+  const seenOverlap = new Set<string>();
+
+  // Check concrete entities / multi-word phrases first
+  for (const ent of arg.entities) {
+    const low = ent.toLowerCase();
+    if (low.length >= 3 && replyLower.includes(low) && !seenOverlap.has(low)) {
+      seenOverlap.add(low);
+      overlapTerms.push(ent);
+    }
+  }
+  // Check distinctive content stems (first 5 chars match handles singular/plural & verb forms)
+  for (const term of arg.contentTerms) {
+    const stem = term.length >= 6 ? term.slice(0, 5) : term;
+    const hit =
+      replyTokens.has(term) ||
+      [...replyTokens].some((rt) => rt.length >= 4 && (rt.startsWith(stem) || term.startsWith(rt.slice(0, 5))));
+    if (hit && !seenOverlap.has(term)) {
+      seenOverlap.add(term);
+      overlapTerms.push(term);
+    }
+  }
+
+  if (arg.contentTerms.length > 0 && overlapTerms.length === 0) {
+    reasons.push(
+      `no concrete grounding in the post's specific argument (expected reference to terms like: ${arg.contentTerms.slice(0, 4).join(', ')})`,
+    );
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    overlapTerms,
+  };
+}
+
+function buildArgumentGroundedFallbackOptions(
+  tweet: XTweet,
+  account: SocialAccountRecord,
+  arg: PostArgument,
+): ReplyOption[] {
+  const isPersonal = account.accountType === 'personal';
+  const primaryEntity = arg.entities[0] ?? arg.contentTerms[0] ?? 'this flow';
+  const secondaryEntity = arg.entities[1] ?? arg.contentTerms[1] ?? null;
+  const pairLabel = secondaryEntity ? `${primaryEntity} and ${secondaryEntity}` : primaryEntity;
+
+  let rawOptions: Array<{ style: SuggestionStyle; text: string }>;
+
+  if (arg.comparison) {
+    const [a, b] = arg.comparison;
+    rawOptions = isPersonal
+      ? [
+          {
+            style: 'insightful',
+            text: `the tradeoff between ${a} and ${b} usually shows up once users repeat the flow daily, not on the first test tx.`,
+          },
+          {
+            style: 'opinionated',
+            text: `picking ${a} over ${b} makes sense until latency or signing friction forces users back to manual checks.`,
+          },
+          {
+            style: 'conversational',
+            text: `where did ${a} actually beat ${b} for you in live traffic, cost or reliability?`,
+          },
+        ]
+      : [
+          {
+            style: 'insightful',
+            text: `Comparing ${a} and ${b} comes down to execution predictability and what the user has to verify before signing.`,
+          },
+          {
+            style: 'opinionated',
+            text: `Between ${a} and ${b}, most teams underestimate how much drop-off comes from extra approval steps rather than raw fees.`,
+          },
+          {
+            style: 'conversational',
+            text: `In your setup, what made ${a} vs ${b} the deciding factor?`,
+          },
+        ];
+  } else if (arg.stance === 'question') {
+    rawOptions = isPersonal
+      ? [
+          {
+            style: 'insightful',
+            text: `on ${pairLabel}: scoping exact spend limits and letting the user wallet stay final signer removes most of the blast radius.`,
+          },
+          {
+            style: 'opinionated',
+            text: `honestly any ${primaryEntity} setup that needs unrestricted signing authority is dead on arrival for serious capital.`,
+          },
+          {
+            style: 'conversational',
+            text: `for ${primaryEntity}, are you trying to automate recurring actions or keep human confirmation per trade?`,
+          },
+        ]
+      : [
+          {
+            style: 'insightful',
+            text: `For ${pairLabel}, separating transaction preparation from final wallet signing keeps execution auditable without handing over custody.`,
+          },
+          {
+            style: 'opinionated',
+            text: `With ${primaryEntity}, bounded session permissions beat broad approvals every time when real balances are involved.`,
+          },
+          {
+            style: 'conversational',
+            text: `When evaluating ${primaryEntity}, are strict per-action bounds or speed of execution the bigger requirement for you?`,
+          },
+        ];
+  } else if (arg.stance === 'critique') {
+    rawOptions = isPersonal
+      ? [
+          {
+            style: 'insightful',
+            text: `your callout on ${pairLabel} hits the exact failure mode we saw: users tolerate complexity once, never twice.`,
+          },
+          {
+            style: 'opinionated',
+            text: `disagree slightly on blaming ${primaryEntity} alone; half the friction comes from apps hiding what fails until after signing.`,
+          },
+          {
+            style: 'conversational',
+            text: `on ${primaryEntity}, did the breakdown happen at setup or when trying to unwind/exit?`,
+          },
+        ]
+      : [
+          {
+            style: 'insightful',
+            text: `That friction around ${pairLabel} is why preflight checks before signing matter so much in production.`,
+          },
+          {
+            style: 'opinionated',
+            text: `Fixing ${primaryEntity} takes clearer pre-trade boundaries up front, not more warnings after something fails.`,
+          },
+          {
+            style: 'conversational',
+            text: `What was the exact point where ${primaryEntity} broke down in your workflow?`,
+          },
+        ];
+  } else {
+    rawOptions = isPersonal
+      ? [
+          {
+            style: 'insightful',
+            text: `solid point on ${pairLabel}. the edge case that usually bites later is state drift once volume scales past early testers.`,
+          },
+          {
+            style: 'opinionated',
+            text: `${primaryEntity} only sticks if the second session feels half as painful as the first; most teams optimize day one and ignore repeat use.`,
+          },
+          {
+            style: 'conversational',
+            text: `how are you measuring whether ${primaryEntity} actually improves retention vs one-off tries?`,
+          },
+        ]
+      : [
+          {
+            style: 'insightful',
+            text: `Focusing on ${pairLabel} directly addresses where most individual users hesitate before committing real funds.`,
+          },
+          {
+            style: 'opinionated',
+            text: `${primaryEntity} works best when the safety boundaries are deterministic rather than buried in docs.`,
+          },
+          {
+            style: 'conversational',
+            text: `Which constraint around ${primaryEntity} mattered most once real users started testing it?`,
+          },
+        ];
+  }
+
+  return rawOptions.map((o) => {
+    const cleaned = sanitizeDraftText(o.text);
+    const audit = auditXDraft(cleaned, 'standard');
+    return {
+      style: o.style,
+      text: cleaned,
+      charCount: audit.charCount,
+      auditStatus: audit.status,
+    };
+  });
+}
+
+export async function generateThreeReplyOptions(params: {
+  tweet: XTweet;
+  account: SocialAccountRecord;
+  topic: string;
+  parentPostText?: string | null;
+  inboundCategory?: InboundCategory | null;
+  threadHistory?: ConversationTurnRecord[];
+  person?: PersonRecord | null;
+  linkedContext?: LinkedPageContext | null;
+  geminiApiKey?: string;
+  openRouterApiKey?: string;
+  draftModel?: string;
+  geminiJson?: typeof callGeminiJson;
+}): Promise<ReplyOption[]> {
+  const combinedParentContext = [
+    params.parentPostText ?? '',
+    params.linkedContext?.summaryText ?? '',
+  ]
+    .filter(Boolean)
+    .join('\n') || null;
+  const arg = extractPostArgument(params.tweet.text, combinedParentContext);
+  const priorTurns = params.threadHistory ?? [];
+
+  const attachGroxGrade = (opt: ReplyOption): ReplyOption => {
+    const grade = gradeReplyGroxStyle({
+      replyText: opt.text,
+      postText: params.tweet.text,
+      parentPostText: combinedParentContext,
+      priorTurns,
+    });
+    return {
+      ...opt,
+      groxScore: grade.score,
+      groxReason: grade.reason,
+    };
+  };
+
+  const fallbackOptions = buildArgumentGroundedFallbackOptions(params.tweet, params.account, arg).map(
+    attachGroxGrade,
+  );
+  const apiKey = params.geminiApiKey?.trim() ?? '';
+  const openRouterKey = (params.openRouterApiKey ?? process.env.OPENROUTER_API_KEY ?? '').trim();
+  if (!apiKey && !openRouterKey) {
+    return fallbackOptions.sort((a, b) => (b.groxScore ?? 0) - (a.groxScore ?? 0));
+  }
+
+  const vp = params.account.voiceProfile;
+  const isSupport = params.inboundCategory === 'support_request';
+  const threadBlock =
+    priorTurns.length > 0
+      ? `\nMULTI-TURN CONVERSATION HISTORY (continue naturally — do NOT repeat what we already said):\n${priorTurns
+          .slice(-6)
+          .map((t) => `  Turn ${t.turnNumber} (${t.speaker === 'us' ? 'us' : `@${t.authorHandle}`}): "${t.text}"`)
+          .join('\n')}\n`
+      : '';
+  const crmBlock = params.person
+    ? `\nRELATIONSHIP CRM CONTEXT:\n- Warmth: ${params.person.warmthTier}${params.person.isMutual ? ' (mutual follow)' : ''}\n- Prior topics: ${params.person.topics.join(', ') || 'none'}${params.person.notes ? `\n- Notes: ${params.person.notes}` : ''}\n`
+    : '';
+  const linkedBlock = params.linkedContext
+    ? `\nLINKED ARTICLE / REPO CONTEXT (${params.linkedContext.finalUrl}):\n${params.linkedContext.summaryText}\n`
+    : '';
+
+  const buildPrompt = (retryFeedback?: string) =>
+    `
+You are drafting 3 distinct X reply suggestions for @${params.account.handle} (${params.account.accountType} account).
+
+ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
+- Role: ${vp.role}
+- Tone: ${vp.tone.join('; ')}
+- Vocabulary rules: ${vp.vocabularyRules.join('; ')}
+- Topics to avoid: ${vp.topicsToAvoid.join('; ')}
+- Verified product facts (NEVER invent capabilities, metrics, or promises beyond these):
+${vp.productKnowledge.map((f) => `  - ${f}`).join('\n')}
+${crmBlock}${threadBlock}${linkedBlock}
+${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
+TARGET POST BY @${params.tweet.authorHandle}:
+"${params.tweet.text}"
+
+EXTRACTED ARGUMENT TO RESPOND TO (do NOT reply only to the broad topic):
+- Core claim: ${arg.coreClaim}
+- Specific entities/claims/terms: ${arg.entities.length > 0 ? arg.entities.join(', ') : arg.contentTerms.slice(0, 6).join(', ')}
+- Specific question asked: ${arg.question ?? 'none'}
+- Stance: ${arg.stance}
+${isSupport ? '\nCRITICAL SUPPORT GUARDRAIL: This is a support request. Be helpful and concrete using ONLY verified product facts. Never fabricate features or promise unconfirmed timelines.\n' : ''}
+
+STRICT PASTE-ELSEWHERE & GROX QUALITY TEST (MANDATORY — must score >= 2/3):
+- Every reply MUST engage directly with the author's exact argument, claim, entity, number, or question above.
+- REJECT any reply that could be copy-pasted under almost any other post on the same topic.
+- Strictly <= 200 characters each, zero em dashes, zero hashtags, zero links, zero generic praise ("great point", "100% agree", "spot on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated numbers, zero fake personal experiences.
+${retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${retryFeedback}\n` : ''}
+
+Generate 3 distinct suggestions:
+1. "insightful": adds a sharp, concrete angle tied directly to their specific claim/entity.
+2. "opinionated": offers a thoughtful counterpoint or independent stance on their exact argument.
+3. "conversational": asks one targeted follow-up question that only makes sense for THIS post.
+
+Return STRICT JSON:
+{
+  "options": [
+    { "style": "insightful", "text": "..." },
+    { "style": "opinionated", "text": "..." },
+    { "style": "conversational", "text": "..." }
+  ]
+}
+`.trim();
+
+  const styles: SuggestionStyle[] = ['insightful', 'opinionated', 'conversational'];
+  const accepted = new Map<SuggestionStyle, ReplyOption>();
+
+  const parseAndValidate = (parsed: { options?: Array<{ style?: string; text?: string }> }) => {
+    const rejections: string[] = [];
+    styles.forEach((style, idx) => {
+      if (accepted.has(style)) return;
+      const hit = parsed.options?.find((o) => o.style === style) ?? parsed.options?.[idx];
+      const text = sanitizeDraftText(hit?.text ?? '');
+      if (!text) {
+        rejections.push(`${style}: empty text`);
+        return;
+      }
+      const spec = validateReplySpecificity(text, params.tweet.text, combinedParentContext);
+      const grade = gradeReplyGroxStyle({
+        replyText: text,
+        postText: params.tweet.text,
+        parentPostText: combinedParentContext,
+        priorTurns,
+        specificity: spec,
+      });
+      if (!spec.ok || grade.score < 2) {
+        rejections.push(`${style}: rejected (${grade.reason})`);
+        return;
+      }
+      const audit = auditXDraft(text, 'standard');
+      accepted.set(style, {
+        style,
+        text,
+        charCount: audit.charCount,
+        auditStatus: audit.status,
+        groxScore: grade.score,
+        groxReason: grade.reason,
+      });
+    });
+    return rejections;
+  };
+
+  const invokeDrafter = (promptText: string) =>
+    callRoutedLlmJson<{ options?: Array<{ style?: string; text?: string }> }>({
+      role: 'draft',
+      prompt: promptText,
+      geminiApiKey: apiKey,
+      openRouterApiKey: openRouterKey || undefined,
+      draftModel: params.draftModel,
+      geminiJson: params.geminiJson,
+    });
+
+  try {
+    const first = await invokeDrafter(buildPrompt());
+    const rejections = parseAndValidate(first);
+
+    // One targeted retry if any reply was rejected as generic or Grox < 2/3
+    if (accepted.size < styles.length && rejections.length > 0) {
+      const retry = await invokeDrafter(buildPrompt(rejections.join('\n')));
+      parseAndValidate(retry);
+    }
+  } catch {
+    // Graceful degradation: fill missing slots with argument-grounded fallback
+  }
+
+  return styles
+    .map((style, idx) => accepted.get(style) ?? fallbackOptions[idx]!)
+    .sort((a, b) => (b.groxScore ?? 0) - (a.groxScore ?? 0));
+}
+
+/**
+ * Discovers, ranks (5-signal configurable weights), deduplicates, and enqueues
+ * outbound reply opportunities toward the 100-conversation queue.
+ */
+export async function discoverOutboundOpportunities(params: {
+  store: GrowthStore;
+  provider: XDataProvider;
+  accountHandle: string;
+  topics?: string[];
+  targetAddCount?: number;
+  hoursBack?: number;
+  minScore?: number;
+  weights?: Partial<RankingWeights>;
+  useGemini?: boolean;
+  geminiApiKey?: string;
+  geminiJson?: typeof callGeminiJson;
+  fetchLinkedUrls?: boolean;
+  linkFetchImpl?: typeof fetch;
+  now?: Date;
+}): Promise<{
+  account: string;
+  scannedCount: number;
+  insertedCount: number;
+  duplicateCount: number;
+  cooldownSkippedCount: number;
+  botSkippedCount: number;
+  lowGroxSkippedCount: number;
+  queueTotalPending: number;
+  added: ConversationRecord[];
+}> {
+  const now = params.now ?? new Date();
+  const account =
+    params.store.getAccountByHandle(params.accountHandle) ??
+    params.store.upsertAccount({ handle: params.accountHandle, accountType: 'personal' });
+
+  const ownHandlesLower = new Set(params.store.listAccounts().map((a) => a.handle.toLowerCase()));
+  const weights: RankingWeights = { ...params.store.getRankingWeights(), ...(params.weights ?? {}) };
+  const hoursBack = Math.min(168, Math.max(6, params.hoursBack ?? 48));
+  const targetAdd = Math.min(35, Math.max(1, params.targetAddCount ?? 12));
+  const minScore = params.minScore ?? 45;
+
+  const sinceDate = new Date(now.getTime() - hoursBack * 3_600_000);
+  const cursorKey = `outbound:${account.handle.toLowerCase()}`;
+
+  const activeTopics =
+    params.topics && params.topics.length > 0 ? params.topics : [...DEFAULT_OUTBOUND_TOPICS].slice(0, 8);
+
+  const queries: string[] = [buildDynamicDebatesQuery(activeTopics, sinceDate, 12)];
+  if (account.watchlist.length > 0) {
+    queries.push(buildReplyRadarQuery(account.watchlist.slice(0, 12), sinceDate));
+  }
+
+  let rawTweets: XTweet[];
+  try {
+    const batches = await Promise.all(
+      queries.map((q) =>
+        params.provider.searchTweets({
+          searchTerms: [q],
+          queryType: 'Latest',
+          maxItems: 25,
+          timeoutSec: 45,
+        }),
+      ),
+    );
+    rawTweets = batches.flat();
+    params.store.markCursorSuccess(cursorKey, now.toISOString(), rawTweets[0]?.id ?? null);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    params.store.markCursorFailure(cursorKey, msg);
+    throw new Error(`Outbound discovery failed (cursor preserved): ${msg}`);
+  }
+
+  // Deduplicate within batch and filter noise, cooldowns, and suspected bots
+  const seenIds = new Set<string>();
+  const scored: Array<ScoredCandidate & { person: PersonRecord | null }> = [];
+  let cooldownSkippedCount = 0;
+  let botSkippedCount = 0;
+  for (const t of rawTweets) {
+    if (seenIds.has(t.id)) continue;
+    seenIds.add(t.id);
+    if (isLowQualityOutboundNoise(t, ownHandlesLower)) continue;
+    const botCheck = detectSuspectedBot(t);
+    if (botCheck.isBot) {
+      botSkippedCount += 1;
+      continue;
+    }
+    const person = params.store.getPerson(t.authorHandle);
+    if (isPersonOnCooldown(person, now.getTime())) {
+      cooldownSkippedCount += 1;
+      continue;
+    }
+    const candidate = scoreOutboundCandidate(t, account, weights, now.getTime(), person);
+    if (candidate.totalScore >= minScore) {
+      scored.push({ ...candidate, person });
+    }
+  }
+  scored.sort((a, b) => b.totalScore - a.totalScore);
+
+  const added: ConversationRecord[] = [];
+  let duplicateCount = 0;
+  let lowGroxSkippedCount = 0;
+
+  for (const cand of scored) {
+    if (added.length >= targetAdd) break;
+    const decision = decideEngagementAction(cand.tweet, cand, cand.person);
+    if (decision.action === 'skip') continue;
+
+    const { record, inserted } = params.store.upsertConversation({
+      socialAccountId: account.id,
+      sourcePostId: cand.tweet.id,
+      authorHandle: cand.tweet.authorHandle,
+      authorFollowers: cand.tweet.authorFollowers,
+      originalPostUrl: cand.tweet.url,
+      originalPostText: cand.tweet.text,
+      conversationType: 'outbound',
+      recommendedAction: decision.action,
+      priority: cand.totalScore >= 72 ? 'high' : 'normal',
+      topic: cand.topic,
+      relevanceScore: cand.totalScore,
+      scoreBreakdown: cand.breakdown,
+      whyRelevant: `${decision.action === 'quote_tweet' ? '[QUOTE-TWEET] ' : ''}${cand.whyRelevant}`,
+    });
+
+    if (!inserted) {
+      duplicateCount += 1;
+      continue;
+    }
+
+    const linkedContext =
+      params.fetchLinkedUrls !== false
+        ? await fetchLinkedContext(cand.tweet.text, { fetchImpl: params.linkFetchImpl })
+        : null;
+
+    const options = await generateThreeReplyOptions({
+      tweet: cand.tweet,
+      account,
+      topic: cand.topic,
+      person: cand.person,
+      linkedContext,
+      geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
+      geminiJson: params.geminiJson,
+    });
+
+    const bestGrox = Math.max(...options.map((o) => o.groxScore ?? 0), 0);
+    if (bestGrox < 2) {
+      lowGroxSkippedCount += 1;
+      params.store.updateConversationStatus(record.id, 'skipped');
+      continue;
+    }
+
+    // Track author in CRM and seed turn #1 in conversation_turns
+    params.store.upsertPerson({
+      handle: cand.tweet.authorHandle,
+      displayName: cand.tweet.authorName,
+      followers: cand.tweet.authorFollowers,
+      topics: [cand.topic],
+    });
+    params.store.appendConversationTurn({
+      conversationId: record.id,
+      threadRootPostId: cand.tweet.id,
+      speaker: 'them',
+      postId: cand.tweet.id,
+      authorHandle: cand.tweet.authorHandle,
+      text: cand.tweet.text,
+    });
+
+    params.store.upsertReplySuggestion({
+      conversationId: record.id,
+      socialAccountId: account.id,
+      suggestedText: options[0]?.text ?? '',
+      alternativeSuggestions: options,
+      status: 'pending',
+    });
+
+    added.push(params.store.getConversation(record.id)!);
+  }
+
+  const queueTotalPending = params.store.listConversations({
+    conversationType: 'outbound',
+    status: ['new', 'saved', 'remind_later'],
+    limit: 200,
+  }).length;
+
+  return {
+    account: `@${account.handle}`,
+    scannedCount: rawTweets.length,
+    insertedCount: added.length,
+    duplicateCount,
+    cooldownSkippedCount,
+    botSkippedCount,
+    lowGroxSkippedCount,
+    queueTotalPending,
+    added,
+  };
+}
+
+export interface InboundClassification {
+  relevanceClass: InboundRelevanceClass;
+  category: InboundCategory;
+  priority: 'high' | 'normal' | 'low';
+  shouldAlert: boolean;
+  shouldSuggestReply: boolean;
+  why: string;
+}
+
+const INBOUND_SPAM_PATTERN =
+  /\b(airdrop|free money|dm me for (?:promo|marketing|collab|paid)|whatsapp|telegram signal group|100x gem|send \d+ eth|claim now|presale live|whitelist spot|drop your (?:wallet|address)|guaranteed \d+x|minting live now|click the link in bio)\b/i;
+
+const INBOUND_UNRELATED_CONTEST_PATTERN =
+  /\b(giveaway|rt to win|retweet & follow|follow everyone|tag \d+ friends|follow train|free nft|bonus code|referral code|promo code)\b/i;
+
+const INBOUND_DOMAIN_SIGNAL_PATTERN =
+  /\b(setova|wallet|defi|portfolio|onchain|on-chain|base|solana|hyperliquid|perps?|limit order|auto.?buy|dca|yield|lending|swap|token|tokenized|stock|xstocks|nvdax|antx|mcp|chatgpt|claude|cursor|self.?custody|non.?custodial|session key|smart wallet|gas|fee|bridge|tx|transaction|app|product|ui|ux|feature|bug|ship|build|founder|demo|review|sign|signing|trade|trading|crypto|stablecoin|usdc|eth|btc|sol)\b/i;
+
+/**
+ * Strict 5-class inbound relevance filter + 8-category intent classifier.
+ * Explicitly separates:
+ * - direct_reply: direct reply to one of our accounts with real substance
+ * - meaningful_mention: substantive mention/quote addressing or discussing our account/product/niche
+ * - tag_only: drive-by tag, reaction-only tag, or mass-tag list (>=4 handles without substantive context)
+ * - spam: promotional bots, airdrops, signal groups, phishing, DM-for-promo blasts
+ * - unrelated_mention: incidental/off-topic mention, contests/giveaways, or zero-relevance name-drop
+ */
+export function classifyInboundInteraction(
+  tweet: XTweet,
+  monitoredHandles: string[] = ['samywalters', 'setova_xyz'],
+): InboundClassification {
+  const monitoredSet = new Set(monitoredHandles.map((h) => cleanXHandle(h).toLowerCase()).filter(Boolean));
+  const rawClean = stripUrlsForLengthCheck(tweet.text);
+  const bodyWithoutMentions = stripMentionsAndUrls(tweet.text);
+  const lowerRaw = rawClean.toLowerCase();
+  const lowerBody = bodyWithoutMentions.toLowerCase();
+
+  const mentionedHandles = [
+    ...new Set(
+      (rawClean.match(/@([a-zA-Z0-9_]{1,30})/g) ?? []).map((m) => m.slice(1).toLowerCase()),
+    ),
+  ];
+  const leadingMentionsMatch = rawClean.match(/^(?:@[a-zA-Z0-9_]{1,30}\s+)+/);
+  const leadingMentions = leadingMentionsMatch
+    ? (leadingMentionsMatch[0].match(/@([a-zA-Z0-9_]{1,30})/g) ?? []).map((m) =>
+        m.slice(1).toLowerCase(),
+      )
+    : [];
+
+  const inReplyToLower = tweet.inReplyToHandle ? cleanXHandle(tweet.inReplyToHandle).toLowerCase() : null;
+  const quotedAuthorLower = tweet.quotedAuthor ? cleanXHandle(tweet.quotedAuthor).toLowerCase() : null;
+  const directlyRepliesToUs =
+    tweet.isReply &&
+    ((inReplyToLower !== null && monitoredSet.has(inReplyToLower)) ||
+      leadingMentions.some((h) => monitoredSet.has(h)) ||
+      (inReplyToLower === null && mentionedHandles.some((h) => monitoredSet.has(h))));
+
+  const quotesUs = Boolean(tweet.isQuote && quotedAuthorLower && monitoredSet.has(quotedAuthorLower));
+  const mentionsUs = mentionedHandles.some((h) => monitoredSet.has(h));
+
+  // 1. Spam check (highest precedence)
+  if (
+    INBOUND_SPAM_PATTERN.test(lowerRaw) ||
+    (/\b0x[a-f0-9]{40}\b/i.test(rawClean) && /🚀|💎|🔥|pump|moon|gem/i.test(rawClean))
+  ) {
+    return {
+      relevanceClass: 'spam',
+      category: 'spam',
+      priority: 'low',
+      shouldAlert: false,
+      shouldSuggestReply: false,
+      why: 'Filtered as spam or promotional bot pattern',
+    };
+  }
+
+  // 2. Unrelated contest / giveaway / follow-train noise
+  if (INBOUND_UNRELATED_CONTEST_PATTERN.test(lowerRaw)) {
+    return {
+      relevanceClass: 'unrelated_mention',
+      category: 'irrelevant',
+      priority: 'low',
+      shouldAlert: false,
+      shouldSuggestReply: false,
+      why: 'Filtered as unrelated giveaway, contest, or follow-train mention',
+    };
+  }
+
+  // 3. Tag-only & mass-tag pile-on filter
+  const strippedAlpha = bodyWithoutMentions.replace(/[^a-zA-Z0-9?]+/g, ' ').trim();
+  const isReactionOrDriveByTag =
+    strippedAlpha.length < 15 ||
+    /^(gm|gn|nice|cool|lol|lmao|facts|this|yes|yep|agreed|same|wow|cc|via|hat tip|h\/t|look|check this|look at this|thoughts|fire|based|clean|w|l)[.!?\s]*$/i.test(
+      strippedAlpha,
+    );
+  const isMassTagPileOn = mentionedHandles.length >= 4 && !directlyRepliesToUs;
+  if (isMassTagPileOn) {
+    return {
+      relevanceClass: 'tag_only',
+      category: 'irrelevant',
+      priority: 'low',
+      shouldAlert: false,
+      shouldSuggestReply: false,
+      why: `Filtered as mass-tag list (${mentionedHandles.length} accounts tagged)`,
+    };
+  }
+  if (isReactionOrDriveByTag) {
+    return {
+      relevanceClass: 'tag_only',
+      category: 'irrelevant',
+      priority: 'low',
+      shouldAlert: false,
+      shouldSuggestReply: false,
+      why: 'Filtered as low-substance tag or short reaction',
+    };
+  }
+
+  // 4. Intent detection on substantive text
+  let category: InboundCategory | null = null;
+  let priority: 'high' | 'normal' | 'low' = 'normal';
+  let intentWhy = '';
+
+  if (
+    /\b(bug|error|broken|stuck|failed|can'?t connect|not working|help|issue|support|crash|lost)\b/i.test(
+      lowerBody,
+    )
+  ) {
+    category = 'support_request';
+    priority = 'high';
+    intentWhy = 'User reporting an issue or asking for support';
+  } else if (
+    /\b(partner|collab|integrate|integration|listing|sponsor|bd\b|podcast|interview|investor|grant)\b/i.test(
+      lowerBody,
+    )
+  ) {
+    category = 'partnership';
+    priority = 'high';
+    intentWhy = 'Potential partnership, integration, or press opportunity';
+  } else if (
+    /\b(scam|rug|terrible|worst|garbage|doesn'?t make sense|unsafe|risky|skeptical|why would anyone)\b/i.test(
+      lowerBody,
+    )
+  ) {
+    category = 'criticism';
+    priority = 'high';
+    intentWhy = 'Skeptical pushback or criticism worth addressing calmly';
+  } else if (/\b(feature|wish|would love|should add|ux|ui|feedback|suggest|could you add)\b/i.test(lowerBody)) {
+    category = 'product_feedback';
+    priority = 'high';
+    intentWhy = 'Direct product feedback';
+  } else if (
+    bodyWithoutMentions.includes('?') ||
+    /\b(how does|how do|does it|can it|what chain|what fee|is it|which chain|when will)\b/i.test(lowerBody)
+  ) {
+    category = 'question';
+    priority = 'high';
+    intentWhy = 'Direct question from a reader';
+  } else if (
+    /\b(love|awesome|clean|sick|smart|great|bookmark|trying this|just tried|impressive|using setova|tried setova)\b/i.test(
+      lowerBody,
+    )
+  ) {
+    category = 'positive_feedback';
+    priority = 'normal';
+    intentWhy = 'Positive response worth a human reply-back';
+  }
+
+  const hasDomainSignal =
+    INBOUND_DOMAIN_SIGNAL_PATTERN.test(lowerBody) ||
+    (tweet.quotedText ? INBOUND_DOMAIN_SIGNAL_PATTERN.test(tweet.quotedText.toLowerCase()) : false);
+
+  // 5. Direct reply vs meaningful mention vs unrelated mention
+  if (directlyRepliesToUs) {
+    // If replying directly to our thread with multiple tagged accounts and zero intent/domain overlap, treat as tag_only/unrelated
+    if (mentionedHandles.length >= 4 && !category && !hasDomainSignal) {
+      return {
+        relevanceClass: 'unrelated_mention',
+        category: 'irrelevant',
+        priority: 'low',
+        shouldAlert: false,
+        shouldSuggestReply: false,
+        why: 'Filtered as off-topic reply thread with many tagged handles',
+      };
+    }
+    const finalCat = category ?? 'question';
+    return {
+      relevanceClass: 'direct_reply',
+      category: finalCat,
+      priority,
+      shouldAlert: priority === 'high',
+      shouldSuggestReply: true,
+      why: intentWhy ? `Direct reply · ${intentWhy}` : 'Direct reply to your post',
+    };
+  }
+
+  // Non-reply mention or quote-tweet: require genuine relevance (quotes us, OR clear intent + mentions us cleanly, OR domain signal + mentions us cleanly)
+  const isCleanMention = (mentionsUs || quotesUs) && mentionedHandles.length <= 3;
+  const isSubstantiveMention =
+    isCleanMention &&
+    (quotesUs ||
+      Boolean(category && (hasDomainSignal || bodyWithoutMentions.length >= 25)) ||
+      (hasDomainSignal && bodyWithoutMentions.length >= 30));
+
+  if (!isSubstantiveMention) {
+    return {
+      relevanceClass: 'unrelated_mention',
+      category: 'irrelevant',
+      priority: 'low',
+      shouldAlert: false,
+      shouldSuggestReply: false,
+      why: 'Filtered as unrelated or incidental mention without actionable context',
+    };
+  }
+
+  const finalCat = category ?? 'question';
+  return {
+    relevanceClass: 'meaningful_mention',
+    category: finalCat,
+    priority,
+    shouldAlert: priority === 'high',
+    shouldSuggestReply: true,
+    why: intentWhy
+      ? `Meaningful mention · ${intentWhy}`
+      : quotesUs
+        ? 'Meaningful quote-tweet referencing your post'
+        : 'Meaningful mention in relevant niche conversation',
+  };
+}
+
+/**
+ * Monitors replies and mentions across @samywalters and @setova_xyz using a persisted
+ * checkpoint cursor so errors are never mistaken for empty results and events never duplicate.
+ */
+export async function scanInboundInteractions(params: {
+  store: GrowthStore;
+  provider: XDataProvider;
+  handles?: string[];
+  lookbackHours?: number;
+  maxThreadTurns?: number;
+  useGemini?: boolean;
+  geminiApiKey?: string;
+  geminiJson?: typeof callGeminiJson;
+  fetchLinkedUrls?: boolean;
+  linkFetchImpl?: typeof fetch;
+  now?: Date;
+}): Promise<{
+  scannedHandles: string[];
+  fetchedCount: number;
+  newCount: number;
+  actionableCount: number;
+  filteredOutCount: number;
+  botFilteredCount: number;
+  threadCappedCount: number;
+  filteredCounts: Record<InboundRelevanceClass, number>;
+  duplicateCount: number;
+  highPriorityCount: number;
+  items: ConversationRecord[];
+}> {
+  const now = params.now ?? new Date();
+  const accounts = params.handles?.length
+    ? params.handles
+        .map((h) => params.store.getAccountByHandle(h))
+        .filter((a): a is SocialAccountRecord => Boolean(a))
+    : params.store.listAccounts();
+
+  if (accounts.length === 0) {
+    throw new Error('No configured social accounts found to monitor.');
+  }
+
+  const cursorKey = `inbound:${accounts
+    .map((a) => a.handle.toLowerCase())
+    .sort()
+    .join(',')}`;
+  const cursor = params.store.getCursor(cursorKey);
+  const fallbackSince = new Date(now.getTime() - (params.lookbackHours ?? 24) * 3_600_000);
+  const sinceDate =
+    !params.lookbackHours && cursor?.lastSeenAt ? new Date(cursor.lastSeenAt) : fallbackSince;
+
+  let rawTweets: XTweet[];
+  try {
+    rawTweets = await params.provider.fetchInboundInteractions(
+      accounts.map((a) => a.handle),
+      sinceDate,
+      35,
+    );
+    // Advance cursor ONLY on successful fetch
+    params.store.markCursorSuccess(cursorKey, now.toISOString(), rawTweets[0]?.id ?? null);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    params.store.markCursorFailure(cursorKey, msg);
+    throw new Error(`Inbound monitoring failed (cursor NOT advanced): ${msg}`);
+  }
+
+  const monitoredHandles = accounts.map((a) => a.handle);
+  const ownSet = new Set(accounts.map((a) => a.handle.toLowerCase()));
+  const newItems: ConversationRecord[] = [];
+  const filteredCounts: Record<InboundRelevanceClass, number> = {
+    direct_reply: 0,
+    meaningful_mention: 0,
+    tag_only: 0,
+    spam: 0,
+    unrelated_mention: 0,
+  };
+  let duplicateCount = 0;
+  let botFilteredCount = 0;
+  let threadCappedCount = 0;
+  const maxTurns = params.maxThreadTurns ?? DEFAULT_MAX_THREAD_TURNS;
+
+  for (const t of rawTweets) {
+    if (t.isRetweet || ownSet.has(t.authorHandle.toLowerCase())) continue;
+
+    // Determine which monitored account received the reply/mention
+    const lowerText = t.text.toLowerCase();
+    const inReplyLower = t.inReplyToHandle?.toLowerCase() ?? '';
+    const quotedLower = t.quotedAuthor?.toLowerCase() ?? '';
+    const matchedAccounts = accounts.filter((a) => {
+      const h = a.handle.toLowerCase();
+      return lowerText.includes(`@${h}`) || inReplyLower === h || quotedLower === h;
+    });
+    const targetAccounts = matchedAccounts.length > 0 ? matchedAccounts : [accounts[0]!];
+
+    const priorTurns = params.store.findPriorThreadContext(t.authorHandle, t.inReplyToId);
+    const botCheck = detectSuspectedBot(t, priorTurns);
+    const threadCheck = shouldContinueThread(priorTurns, maxTurns);
+
+    let classification = classifyInboundInteraction(t, monitoredHandles);
+    if (botCheck.isBot) {
+      classification = {
+        relevanceClass: 'spam',
+        category: 'spam',
+        priority: 'low',
+        shouldAlert: false,
+        shouldSuggestReply: false,
+        why: `Filtered as suspected bot (${botCheck.reason})`,
+      };
+    } else if (classification.shouldSuggestReply && !threadCheck.allow) {
+      classification = {
+        ...classification,
+        priority: 'low',
+        shouldAlert: false,
+        shouldSuggestReply: false,
+        why: threadCheck.reason ?? 'Thread turn limit reached',
+      };
+    }
+
+    const convType =
+      classification.relevanceClass === 'direct_reply' || t.isReply
+        ? 'inbound_reply'
+        : 'inbound_mention';
+
+    for (const target of targetAccounts) {
+      const { record, inserted } = params.store.upsertConversation({
+        socialAccountId: target.id,
+        sourcePostId: t.id,
+        parentPostId: t.inReplyToId ?? null,
+        parentPostText: t.quotedText ?? priorTurns.at(-1)?.text ?? null,
+        authorHandle: t.authorHandle,
+        authorFollowers: t.authorFollowers,
+        originalPostUrl: t.url,
+        originalPostText: t.text,
+        conversationType: convType,
+        inboundCategory: classification.category,
+        inboundRelevance: classification.relevanceClass,
+        priority: classification.priority,
+        topic: classification.category.replace('_', ' '),
+        relevanceScore:
+          classification.priority === 'high' ? 90 : classification.priority === 'normal' ? 65 : 15,
+        whyRelevant:
+          priorTurns.length > 0 && classification.shouldSuggestReply
+            ? `Turn #${threadCheck.nextTurnNumber} · ${classification.why}`
+            : classification.why,
+      });
+
+      if (!inserted) {
+        duplicateCount += 1;
+        continue;
+      }
+
+      if (botCheck.isBot) botFilteredCount += 1;
+      if (!botCheck.isBot && !threadCheck.allow) threadCappedCount += 1;
+      filteredCounts[classification.relevanceClass] += 1;
+
+      if (classification.shouldSuggestReply) {
+        // Update CRM (inbound reply clears 48h cooldown & boosts warmth!) + record their turn
+        const person = params.store.recordPersonInteraction({
+          handle: t.authorHandle,
+          displayName: t.authorName,
+          followers: t.authorFollowers,
+          direction: 'inbound_received',
+          topic: classification.category.replace('_', ' '),
+          now,
+        });
+
+        const threadRoot =
+          priorTurns[0]?.threadRootPostId ?? t.inReplyToId ?? t.id;
+        params.store.appendConversationTurn({
+          conversationId: record.id,
+          threadRootPostId: threadRoot,
+          speaker: 'them',
+          postId: t.id,
+          authorHandle: t.authorHandle,
+          text: t.text,
+        });
+
+        const options = await generateThreeReplyOptions({
+          tweet: t,
+          account: target,
+          topic: classification.category.replace('_', ' '),
+          parentPostText: t.quotedText ?? priorTurns.at(-1)?.text ?? null,
+          inboundCategory: classification.category,
+          threadHistory: priorTurns,
+          person,
+          geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
+          geminiJson: params.geminiJson,
+        });
+        params.store.upsertReplySuggestion({
+          conversationId: record.id,
+          socialAccountId: target.id,
+          suggestedText: options[0]?.text ?? '',
+          alternativeSuggestions: options,
+          status: 'pending',
+        });
+      } else {
+        params.store.updateConversationStatus(record.id, 'skipped');
+      }
+
+      newItems.push(params.store.getConversation(record.id)!);
+    }
+  }
+
+  const actionableCount = newItems.filter((i) => i.status !== 'skipped').length;
+  const filteredOutCount = newItems.filter((i) => i.status === 'skipped').length;
+
+  return {
+    scannedHandles: accounts.map((a) => `@${a.handle}`),
+    fetchedCount: rawTweets.length,
+    newCount: newItems.length,
+    actionableCount,
+    filteredOutCount,
+    botFilteredCount,
+    threadCappedCount,
+    filteredCounts,
+    duplicateCount,
+    highPriorityCount: newItems.filter((i) => i.priority === 'high' && i.status !== 'skipped').length,
+    items: newItems,
+  };
+}

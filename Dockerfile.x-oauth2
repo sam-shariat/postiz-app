@@ -1,0 +1,21 @@
+# Thin audited overlay on top of official ghcr.io/gitroomhq/postiz-app:latest
+# Adds X OAuth 2.0 PKCE support (required for X apps created on/after Dec 1, 2026)
+# without re-running pnpm install or trusting third-party prebuilt images.
+FROM ghcr.io/gitroomhq/postiz-app:latest
+
+COPY libraries/nestjs-libraries/src/integrations/social/x.provider.ts /app/libraries/nestjs-libraries/src/integrations/social/x.provider.ts
+COPY libraries/nestjs-libraries/src/integrations/refresh.integration.service.ts /app/libraries/nestjs-libraries/src/integrations/refresh.integration.service.ts
+COPY apps/backend/src/public-api/routes/v1/public.integrations.controller.ts /app/apps/backend/src/public-api/routes/v1/public.integrations.controller.ts
+
+# Patch continue.integration.tsx in-place to accept OAuth 2.0 state/code alongside OAuth 1.0a params
+RUN node -e ' \
+  const fs = require("fs"); \
+  const p = "/app/apps/frontend/src/components/launches/continue.integration.tsx"; \
+  const s = fs.readFileSync(p, "utf8"); \
+  const target = "state: searchParams.oauth_token || \x27\x27,\n        code: searchParams.oauth_verifier || \x27\x27,"; \
+  const replacement = "state: searchParams.oauth_token || searchParams.state || \x27\x27,\n        code: searchParams.oauth_verifier || searchParams.code || \x27\x27,"; \
+  if (!s.includes(target)) { throw new Error("Expected X param block not found in continue.integration.tsx"); } \
+  fs.writeFileSync(p, s.replace(target, replacement), "utf8"); \
+'
+
+RUN NODE_OPTIONS="--max-old-space-size=4096" pnpm run build

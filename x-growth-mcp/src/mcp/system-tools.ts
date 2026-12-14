@@ -1,0 +1,1293 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { cleanXHandle, isValidXHandle } from '../apify.js';
+import type { callGeminiJson } from '../draft.js';
+import { buildAnalyticsReport } from '../system/analytics.js';
+import {
+  addCampaignPost,
+  createThirtyDayCampaign,
+  scheduleApprovedPostsInPostiz,
+  syncPostizIntegrations,
+  updateAndAuditCampaignPost,
+} from '../system/campaign.js';
+import type {
+  CampaignPostStatus,
+  ContentPillar,
+  ConversationStatus,
+  GrowthStore,
+  WarmthTier,
+} from '../system/db.js';
+import {
+  approveAndQueueDispatch,
+  isAutoDispatchEnabled,
+  processDueDispatches,
+} from '../system/dispatcher.js';
+import {
+  discoverOutboundOpportunities,
+  scanInboundInteractions,
+} from '../system/engagement.js';
+import {
+  applyWatchlistOptimization,
+  buildClosedLoopOptimizationReport,
+  formatOptimizationTelegramHtml,
+  recordFeedbackOutcome,
+} from '../system/optimizer.js';
+import { sniffMediaType, type PostizClient } from '../system/postiz.js';
+import type { XDataProvider } from '../system/provider.js';
+import type { GrowthTelegramBot } from '../system/telegram-bot.js';
+import { analyzeAccountFromTweets } from './profile.js';
+
+export interface SocialSystemToolDeps {
+  store: GrowthStore;
+  provider: XDataProvider;
+  getPostizClient: () => PostizClient | null;
+  getTelegramBot: () => GrowthTelegramBot | null;
+  getGeminiApiKey: () => string;
+  geminiJson?: typeof callGeminiJson;
+  now: () => Date;
+}
+
+function ok(markdown: string, data: Record<string, unknown>) {
+  return {
+    content: [{ type: 'text' as const, text: markdown }],
+    structuredContent: data,
+  };
+}
+
+function fail(message: string) {
+  return {
+    isError: true as const,
+    content: [{ type: 'text' as const, text: `Error: ${message}` }],
+  };
+}
+
+const PILLAR_ENUM = z.enum([
+  'defi_education',
+  'product_demo',
+  'opinion_contrarian',
+  'market_commentary',
+  'founder_update',
+  'christmas',
+]);
+
+const POST_STATUS_ENUM = z.enum([
+  'idea',
+  'draft',
+  'needs_review',
+  'approved',
+  'scheduled',
+  'published',
+  'failed',
+  'archived',
+]);
+
+const CONV_STATUS_ENUM = z.enum([
+  'new',
+  'saved',
+  'copied',
+  'published',
+  'skipped',
+  'remind_later',
+]);
+
+export function registerSocialSystemTools(server: McpServer, deps: SocialSystemToolDeps): void {
+  // =========================================================================
+  // 1. Account Profiles (Separate @samywalters personal & @setova_xyz brand)
+  // =========================================================================
+  server.registerTool(
+    'x_profile_list',
+    {
+      title: 'List Persistent X Account Voice Profiles',
+      description:
+        'Returns all persistent X account profiles (@samywalters personal and @setova_xyz brand) with their separate voice rules, preferred/avoided topics, product knowledge, watchlists, and Postiz integration IDs.',
+      inputSchema: {
+        handle: z.string().optional().describe('Optional single handle filter (e.g. "@samywalters")'),
+      },
+    },
+    async ({ handle }) => {
+      try {
+        const accounts = handle?.trim()
+          ? [deps.store.getAccountByHandle(handle)].filter((a): a is NonNullable<typeof a> => Boolean(a))
+          : deps.store.listAccounts();
+
+        const md = accounts
+          .map((a) =>
+            [
+              `### @${a.handle} (${a.accountType.toUpperCase()})`,
+              `- **Role:** ${a.voiceProfile.role}`,
+              `- **Tone:** ${a.voiceProfile.tone.join(', ')}`,
+              `- **Preferred topics:** ${a.voiceProfile.preferredTopics.join(', ')}`,
+              `- **Avoid:** ${a.voiceProfile.topicsToAvoid.join(', ')}`,
+              `- **Watchlist (${a.watchlist.length}):** ${a.watchlist.map((w) => `@${w}`).join(', ')}`,
+              `- **Postiz Integration ID:** ${a.connectedIntegrationId ?? '(not linked yet)'}`,
+            ].join('\n'),
+          )
+          .join('\n\n');
+
+        return ok(md || 'No matching account profile found.', { accounts });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_profile_upsert',
+    {
+      title: 'Update or Refresh Persistent Account Voice Profile',
+      description:
+        'Creates or updates a persistent X account profile (separate personal vs brand voice rules, watchlist, Postiz integration ID). Set refresh_from_x=true to fetch 15 recent posts and update its analyzed fingerprint and historical winners.',
+      inputSchema: {
+        handle: z.string().min(1),
+        account_type: z.enum(['personal', 'brand']).optional(),
+        display_name: z.string().optional(),
+        preferred_topics: z.array(z.string()).optional(),
+        topics_to_avoid: z.array(z.string()).optional(),
+        tone: z.array(z.string()).optional(),
+        watchlist: z.array(z.string()).max(30).optional(),
+        connected_integration_id: z.string().nullable().optional(),
+        refresh_from_x: z.boolean().optional().describe('Fetch 15 latest X posts to refresh analyzed voice fingerprint and historical winners'),
+      },
+    },
+    async (args) => {
+      try {
+        const clean = cleanXHandle(args.handle);
+        if (!isValidXHandle(clean)) {
+          return fail(`Invalid X handle "${args.handle}".`);
+        }
+
+        let refreshedSummary: string | null = null;
+        let voicePatch: Record<string, unknown> = {
+          ...(args.preferred_topics ? { preferredTopics: args.preferred_topics } : {}),
+          ...(args.topics_to_avoid ? { topicsToAvoid: args.topics_to_avoid } : {}),
+          ...(args.tone ? { tone: args.tone } : {}),
+        };
+
+        if (args.refresh_from_x) {
+          const tweets = await deps.provider.fetchUserRecentPosts(clean, 15, 90);
+          const analyzed = analyzeAccountFromTweets(clean, tweets, deps.now());
+          voicePatch = {
+            ...voicePatch,
+            analyzedFingerprint: analyzed.voiceFingerprint,
+            lastAnalyzedAt: deps.now().toISOString(),
+            historicalWinners: analyzed.topPerformingPosts.slice(0, 5).map((p) => ({
+              url: p.url,
+              text: p.text,
+              phoenixScore: p.phoenixScore,
+            })),
+          };
+          refreshedSummary = `Refreshed from ${analyzed.analyzedPostCount} recent original posts (${analyzed.voiceFingerprint.styleSummary}).`;
+        }
+
+        const updated = deps.store.upsertAccount({
+          handle: clean,
+          accountType: args.account_type,
+          displayName: args.display_name,
+          voiceProfile: voicePatch,
+          watchlist: args.watchlist,
+          connectedIntegrationId: args.connected_integration_id,
+        });
+
+        return ok(
+          `Updated persistent profile for **@${updated.handle}** (${updated.accountType}).${refreshedSummary ? `\n${refreshedSummary}` : ''}`,
+          { account: updated },
+        );
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 2. 30-Day Content Calendar & Postiz Sync
+  // =========================================================================
+  server.registerTool(
+    'x_campaign_create',
+    {
+      title: 'Create 30-Day Social Content Campaign',
+      description:
+        'Generates and persists a 30-day multi-account campaign (9 DeFi education, 8 product demos, 6 opinions/contrarian, 5 flexible market commentary, 1 founder update, 1 Dec 25 Christmas post; 63% @samywalters / 37% @setova_xyz) with rotated viral hooks.',
+      inputSchema: {
+        name: z.string().optional(),
+        start_date: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe('Campaign start date YYYY-MM-DD (default today UTC)'),
+        personal_handle: z.string().optional().describe('Default: samywalters'),
+        brand_handle: z.string().optional().describe('Default: setova_xyz'),
+        default_publish_hour_utc: z.number().int().min(0).max(23).optional().describe('Default 14 (14:00 UTC / 17:30 IRST)'),
+      },
+    },
+    async (args) => {
+      try {
+        const { campaign, posts } = createThirtyDayCampaign(deps.store, {
+          name: args.name,
+          startDate: args.start_date,
+          personalHandle: args.personal_handle,
+          brandHandle: args.brand_handle,
+          defaultPublishHourUtc: args.default_publish_hour_utc,
+        });
+
+        const personalCount = posts.filter((p) => p.accountType === 'personal').length;
+        const brandCount = posts.filter((p) => p.accountType === 'brand').length;
+        const xmas = posts.find((p) => p.contentPillar === 'christmas');
+
+        const md = [
+          `## Created Campaign: ${campaign.name} (\`${campaign.id}\`)`,
+          `- **Window:** ${campaign.startDate} → ${campaign.endDate} (**${posts.length} posts**)`,
+          `- **Account split:** Personal ${personalCount} (${Math.round((personalCount / posts.length) * 100)}%) · Brand ${brandCount} (${Math.round((brandCount / posts.length) * 100)}%)`,
+          ...(xmas ? [`- **Christmas post:** Day ${xmas.dayNumber} (${xmas.scheduledAt?.slice(0, 10) ?? 'flexible'}) on ${xmas.accountHandle}`] : []),
+          '',
+          '### First 10 Days Preview',
+          ...posts.slice(0, 10).map(
+            (p) =>
+              `- **Day ${p.dayNumber}** [${p.accountHandle} · ${p.contentPillar}${p.hookCode ? ` · ${p.hookCode}` : ''}${p.flexibleTiming ? ' · FLEXIBLE' : ''}]: ${p.title} (\`${p.id}\`)`,
+          ),
+        ].join('\n');
+
+        return ok(md, { campaign, postCount: posts.length, personalCount, brandCount, posts });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_campaign_list',
+    {
+      title: 'List Campaigns & 30-Day Calendar Posts',
+      description: 'Lists stored campaigns and filters 30-day campaign posts by campaign_id, account handle, status, or content pillar.',
+      inputSchema: {
+        campaign_id: z.string().optional(),
+        handle: z.string().optional(),
+        status: POST_STATUS_ENUM.optional(),
+        pillar: PILLAR_ENUM.optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const campaigns = deps.store.listCampaigns();
+        const campaignId = args.campaign_id ?? campaigns[0]?.id;
+        const posts = campaignId
+          ? deps.store.listCampaignPosts({
+              campaignId,
+              handle: args.handle,
+              status: args.status as CampaignPostStatus | undefined,
+              pillar: args.pillar as ContentPillar | undefined,
+            })
+          : [];
+
+        const md = [
+          `## Campaigns (${campaigns.length})`,
+          ...campaigns.slice(0, 5).map((c) => `- **${c.name}** (\`${c.id}\`) · ${c.startDate} → ${c.endDate} · \`${c.status}\``),
+          '',
+          `### Matching Posts (${posts.length})`,
+          ...posts.map(
+            (p) =>
+              `- **Day ${p.dayNumber}** \`${p.id}\` [${p.accountHandle} · \`${p.status}\`${p.auditStatus ? ` · audit:${p.auditStatus}` : ''}${p.postizPostId ? ` · postiz:${p.postizPostId}` : ''}] **${p.title}** (${p.scheduledAt?.slice(0, 16) ?? 'flexible'})`,
+          ),
+        ].join('\n');
+
+        return ok(md, { campaigns, activeCampaignId: campaignId ?? null, posts });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_campaign_add_post',
+    {
+      title: 'Add a New Post Directly to an Existing Campaign',
+      description:
+        'Adds an entirely new post directly into an existing campaign (defaults to the most recent campaign if campaign_id is omitted) for @samywalters or @setova_xyz, automatically audits the draft with x_audit_draft, and supports optional scheduled_at and uploaded Postiz media_urls.',
+      inputSchema: {
+        campaign_id: z.string().optional().describe('Target campaign ID (defaults to the latest campaign)'),
+        handle: z.string().min(1).describe('Account handle: samywalters or setova_xyz'),
+        title: z.string().min(1).describe('Short descriptive title for the campaign calendar'),
+        content: z.string().min(1).describe('Post copy (audited automatically via x_audit_draft)'),
+        content_pillar: PILLAR_ENUM.optional().describe('Defaults to product_demo (brand) or opinion_contrarian (personal)'),
+        day_number: z.number().int().min(1).max(365).optional().describe('Defaults to next day number in the campaign'),
+        scheduled_at: z.string().nullable().optional().describe('ISO-8601 UTC timestamp (e.g. "2026-12-18T14:00:00.000Z")'),
+        flexible_timing: z.boolean().optional(),
+        media_urls: z.array(z.string()).max(4).optional().describe('Uploaded Postiz media URLs (from x_postiz_upload_media) or external image/video URLs'),
+        hook_code: z.string().nullable().optional(),
+        status: POST_STATUS_ENUM.optional().describe('Initial status (default: draft)'),
+      },
+    },
+    async (args) => {
+      try {
+        const { campaign, post, audit } = addCampaignPost(deps.store, {
+          campaignId: args.campaign_id,
+          handle: args.handle,
+          title: args.title,
+          content: args.content,
+          contentPillar: args.content_pillar as ContentPillar | undefined,
+          dayNumber: args.day_number,
+          scheduledAt: args.scheduled_at,
+          flexibleTiming: args.flexible_timing,
+          mediaUrls: args.media_urls,
+          hookCode: args.hook_code,
+          status: args.status as CampaignPostStatus | undefined,
+        });
+
+        const md = [
+          `Added new post to **${campaign.name}** (\`${campaign.id}\`):`,
+          `- **Post ID:** \`${post.id}\` · **Day ${post.dayNumber}** · ${post.accountHandle} · \`${post.contentPillar}\` · status \`${post.status}\``,
+          `- **Scheduled:** ${post.scheduledAt ?? 'flexible'} · **Media attached:** ${post.mediaUrls.length}`,
+          `- **Audit:** **${audit.status}** (${audit.charCount}/${audit.charLimit}c, hook ${audit.firstLineWordCount}w)`,
+          ...(audit.blockers.length > 0 ? [`- **Blockers:** ${audit.blockers.join(' | ')}`] : []),
+          ...(audit.warnings.length > 0 ? [`- **Warnings:** ${audit.warnings.join(' | ')}`] : []),
+        ].join('\n');
+
+        return ok(md, { campaign, post, audit });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_campaign_update_post',
+    {
+      title: 'Edit, Audit, or Approve a Campaign Post',
+      description:
+        'Updates a campaign post\'s draft text, schedule time, media URLs, or lifecycle status (idea -> draft -> needs_review -> approved -> scheduled -> published | failed | archived). Automatically runs the deterministic x_audit_draft gate whenever content changes.',
+      inputSchema: {
+        post_id: z.string().min(1),
+        title: z.string().optional(),
+        content: z.string().optional(),
+        status: POST_STATUS_ENUM.optional(),
+        scheduled_at: z.string().nullable().optional().describe('ISO-8601 UTC timestamp (e.g. "2026-12-25T14:00:00.000Z")'),
+        media_urls: z.array(z.string()).optional(),
+        hook_code: z.string().nullable().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const { post, audit } = updateAndAuditCampaignPost(deps.store, args.post_id, {
+          title: args.title,
+          content: args.content,
+          status: args.status as CampaignPostStatus | undefined,
+          scheduledAt: args.scheduled_at,
+          mediaUrls: args.media_urls,
+          hookCode: args.hook_code,
+        });
+
+        const md = [
+          `Updated **Day ${post.dayNumber} (${post.accountHandle})** \`${post.id}\` → status \`${post.status}\``,
+          ...(audit
+            ? [
+                `- **Audit:** **${audit.status}** (${audit.charCount}/${audit.charLimit}c, hook ${audit.firstLineWordCount}w)`,
+                ...(audit.blockers.length > 0 ? [`- **Blockers:** ${audit.blockers.join(' | ')}`] : []),
+                ...(audit.warnings.length > 0 ? [`- **Warnings:** ${audit.warnings.join(' | ')}`] : []),
+              ]
+            : []),
+        ].join('\n');
+
+        return ok(md, { post, audit });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_postiz_sync_integrations',
+    {
+      title: 'Sync Connected Channels from Postiz Public API',
+      description:
+        'Queries unmodified Postiz `/public/v1/integrations` and automatically links connected X account integration IDs to @samywalters and @setova_xyz profiles.',
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const postiz = deps.getPostizClient();
+        if (!postiz) {
+          return fail('POSTIZ_API_KEY is not configured. Copy your API key from Postiz Settings -> Public API into .env.local.');
+        }
+        const res = await syncPostizIntegrations(deps.store, postiz);
+        const md = [
+          `## Postiz Integrations Sync (${res.integrationsCount} total channels)`,
+          `- **Matched:** ${res.matched.length > 0 ? res.matched.map((m) => `${m.handle} → \`${m.integrationId}\``).join(', ') : 'None'}`,
+          ...(res.unmatched.length > 0
+            ? [`- **Unmatched X channels:** ${res.unmatched.map((u) => `${u.name} (\`${u.id}\`)`).join(', ')}`]
+            : []),
+        ].join('\n');
+        return ok(md, res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_postiz_upload_media',
+    {
+      title: 'Upload Image or Video Media to Postiz',
+      description:
+        'Uploads an image (PNG/JPG/WebP/GIF) or video (MP4/MOV) into Postiz via `/public/v1/upload-from-url` or multipart `/public/v1/upload`, stores its Postiz `{id, path}` for scheduling, and optionally attaches it directly to an existing campaign post.',
+      inputSchema: {
+        url: z.string().url().optional().describe('Public http(s) URL of an image or video for Postiz to fetch'),
+        base64_data: z.string().optional().describe('Raw base64 file bytes (or data:...;base64,... URI) to upload directly'),
+        local_file_path: z.string().optional().describe('Absolute path to a local file accessible to the MCP container'),
+        filename: z.string().optional().describe('Filename with extension (e.g. "demo.png" or "clip.mp4") — recommended with base64_data'),
+        mime_type: z.string().optional().describe('Optional MIME type (e.g. "image/png", "video/mp4")'),
+        adjust: z.boolean().optional().describe('Ask Postiz to normalize/process the uploaded media'),
+        attach_to_post_id: z.string().optional().describe('Optional campaign post ID to automatically attach this uploaded media to'),
+      },
+    },
+    async (args) => {
+      try {
+        const postiz = deps.getPostizClient();
+        if (!postiz) {
+          return fail('POSTIZ_API_KEY is not configured. Copy your API key from Postiz Settings -> Public API into .env.local.');
+        }
+
+        const providedModes = [args.url, args.base64_data, args.local_file_path].filter(Boolean).length;
+        if (providedModes !== 1) {
+          return fail('Provide exactly one of: url, base64_data, or local_file_path.');
+        }
+
+        let uploaded;
+        let sourceUrl: string | null = null;
+        if (args.url) {
+          sourceUrl = args.url;
+          uploaded = await postiz.uploadMediaFromUrl(args.url, {
+            adjust: args.adjust,
+            filename: args.filename,
+          });
+        } else if (args.base64_data) {
+          const dataUriMatch = args.base64_data.trim().match(/^data:([^;]+);base64,(.+)$/s);
+          const headerMime = (dataUriMatch ? dataUriMatch[1] : args.mime_type) ?? '';
+          const rawBase64 = dataUriMatch ? dataUriMatch[2]! : args.base64_data.trim();
+          const buffer = Buffer.from(rawBase64, 'base64');
+          if (buffer.length === 0) {
+            return fail('base64_data decoded to 0 bytes.');
+          }
+          const sniffed = sniffMediaType(buffer, headerMime.toLowerCase());
+          if (!sniffed) {
+            return fail(
+              `Unsupported media format (${headerMime || 'unknown'}). Postiz accepts PNG, JPG, JPEG, GIF, WebP, or MP4.`,
+            );
+          }
+          const baseName = (args.filename?.trim() || 'upload').replace(/\.[^.]+$/, '');
+          const filename = `${baseName}.${sniffed.ext}`;
+          uploaded = await postiz.uploadMediaFromBuffer({
+            buffer,
+            filename,
+            mimeType: sniffed.mime,
+            adjust: args.adjust,
+          });
+        } else {
+          const filePath = args.local_file_path!.trim();
+          const buffer = await fs.readFile(filePath);
+          const sniffed = sniffMediaType(buffer, (args.mime_type ?? '').toLowerCase());
+          const rawName = args.filename?.trim() || path.basename(filePath);
+          const filename = sniffed
+            ? `${rawName.replace(/\.[^.]+$/, '')}.${sniffed.ext}`
+            : rawName;
+          uploaded = await postiz.uploadMediaFromBuffer({
+            buffer,
+            filename,
+            mimeType: sniffed?.mime ?? args.mime_type,
+            adjust: args.adjust,
+          });
+        }
+
+        const asset = deps.store.upsertMediaAsset({
+          id: uploaded.id,
+          path: uploaded.path,
+          name: uploaded.name,
+          sourceUrl,
+        });
+
+        let attachedPost = null;
+        if (args.attach_to_post_id) {
+          const existing = deps.store.getCampaignPost(args.attach_to_post_id);
+          if (!existing) {
+            return fail(`Uploaded media (${asset.id}), but campaign post not found: ${args.attach_to_post_id}`);
+          }
+          const nextUrls = existing.mediaUrls.includes(asset.path)
+            ? existing.mediaUrls
+            : [...existing.mediaUrls, asset.path];
+          attachedPost = deps.store.updateCampaignPost(existing.id, { mediaUrls: nextUrls });
+        }
+
+        const md = [
+          `## Uploaded Media to Postiz`,
+          `- **Media ID:** \`${asset.id}\``,
+          `- **Name:** ${asset.name}`,
+          `- **Path:** ${asset.path}`,
+          ...(attachedPost
+            ? [`- **Attached to campaign post:** \`${attachedPost.id}\` (Day ${attachedPost.dayNumber} · ${attachedPost.mediaUrls.length} media attached)`]
+            : ['- Pass `path` inside `media_urls` on `x_campaign_add_post` or `x_campaign_update_post` (its Postiz `id` is cached automatically).']),
+        ].join('\n');
+
+        return ok(md, { media: asset, attachedPost });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_campaign_schedule_postiz',
+    {
+      title: 'Push Approved Campaign Posts to Postiz Scheduler',
+      description:
+        'Sends approved campaign posts to unmodified Postiz via `/public/v1/posts` in either `draft` or `schedule` mode. Refuses any post that fails x_audit_draft or lacks a connected Postiz integrationId.',
+      inputSchema: {
+        campaign_id: z.string().optional(),
+        post_ids: z.array(z.string()).optional(),
+        mode: z.enum(['draft', 'schedule']).optional().describe('Default: draft (safest before final calendar check)'),
+      },
+    },
+    async (args) => {
+      try {
+        const postiz = deps.getPostizClient();
+        if (!postiz) {
+          return fail('POSTIZ_API_KEY is not configured. Add POSTIZ_API_KEY in .env.local first.');
+        }
+        const res = await scheduleApprovedPostsInPostiz(deps.store, postiz, {
+          campaignId: args.campaign_id,
+          postIds: args.post_ids,
+          mode: args.mode ?? 'draft',
+        });
+
+        const md = [
+          `## Postiz Sync Result (mode: \`${args.mode ?? 'draft'}\`)`,
+          `- **Pushed:** ${res.scheduled.length}`,
+          `- **Skipped:** ${res.skipped.length}`,
+          `- **Failed:** ${res.failed.length}`,
+          ...res.scheduled.map((s) => `  - ✓ \`${s.postId}\` (${s.handle}) → Postiz \`${s.postizPostId}\` at ${s.date}`),
+          ...res.skipped.map((s) => `  - ⏭ \`${s.postId}\`: ${s.reason}`),
+          ...res.failed.map((f) => `  - ❌ \`${f.postId}\`: ${f.error}`),
+        ].join('\n');
+
+        return ok(md, res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 3. Outbound 100-Post Reply Queue (Human-in-the-Loop, Never Auto-Replies)
+  // =========================================================================
+  server.registerTool(
+    'x_outbound_discover',
+    {
+      title: 'Discover & Enqueue Ranked Outbound Reply Opportunities',
+      description:
+        'Discovers relevant DeFi/wallet/portfolio/AI conversations, scores candidates with configurable 5-signal weights (30% topic, 25% conversation, 20% freshness, 15% audience, 10% engagement), deduplicates by tweet ID, and adds them to the persistent 100-post outbound queue with 3 suggestions (Insightful, Opinionated, Conversational). Never auto-publishes.',
+      inputSchema: {
+        handle: z.string().optional().describe('Account replying (default: samywalters)'),
+        topics: z.array(z.string()).max(10).optional(),
+        target_add_count: z.number().int().min(1).max(35).optional().describe('How many new opportunities to enqueue this run (default 12)'),
+        hours_back: z.number().int().min(6).max(168).optional().describe('Default 48 hours'),
+        min_score: z.number().min(0).max(100).optional().describe('Minimum 0-100 score threshold (default 45)'),
+        use_gemini: z
+          .boolean()
+          .optional()
+          .describe('Use Gemini to write argument-specific 3-style replies with anti-generic rejection gate (defaults to true when GEMINI_API_KEY is configured)'),
+        notify_telegram: z.boolean().optional().describe('Send top high-priority discoveries to Telegram if bot is configured'),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await discoverOutboundOpportunities({
+          store: deps.store,
+          provider: deps.provider,
+          accountHandle: args.handle ?? 'samywalters',
+          topics: args.topics,
+          targetAddCount: args.target_add_count,
+          hoursBack: args.hours_back,
+          minScore: args.min_score,
+          useGemini: args.use_gemini ?? Boolean(deps.getGeminiApiKey()?.trim()),
+          geminiApiKey: deps.getGeminiApiKey(),
+          geminiJson: deps.geminiJson,
+          now: deps.now(),
+        });
+
+        let telegramSent = 0;
+        if (args.notify_telegram) {
+          const bot = deps.getTelegramBot();
+          if (bot) {
+            for (const item of res.added.slice(0, 3)) {
+              const r = await bot.sendConversationAlert(item, 'outbound_opportunity');
+              if (r.sent) telegramSent += 1;
+            }
+          }
+        }
+
+        const md = [
+          `## Outbound Discovery · ${res.account}`,
+          `- **Scanned:** ${res.scannedCount} · **Added:** ${res.insertedCount} · **Duplicates skipped:** ${res.duplicateCount} · **Cooldown skipped:** ${res.cooldownSkippedCount} · **Bots skipped:** ${res.botSkippedCount} · **Low Grox (<2/3) dropped:** ${res.lowGroxSkippedCount} · **Total open queue:** ${res.queueTotalPending}/100${args.notify_telegram ? ` · **Telegram alerts sent:** ${telegramSent}` : ''}`,
+          '',
+          ...res.added.slice(0, 8).map(
+            (c, i) => {
+              const topGrox = c.suggestion?.alternativeSuggestions?.[0]?.groxScore;
+              return `${i + 1}. **@${c.authorHandle}** (score **${c.relevanceScore}** · ${c.topic}${topGrox !== undefined ? ` · Grox **${topGrox}/3**` : ''}) \`${c.id}\`\n   > ${c.originalPostText.replace(/\s+/g, ' ').slice(0, 200)}\n   ${c.originalPostUrl}\n   *Primary suggestion:* \`${c.suggestion?.suggestedText ?? ''}\``;
+            },
+          ),
+        ].join('\n');
+
+        return ok(md, { ...res, telegramSent });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_outbound_queue',
+    {
+      title: 'View or Update the 100-Post Outbound Reply Queue',
+      description:
+        'Lists queued outbound reply opportunities with their 3 suggestions (Insightful, Opinionated, Conversational), or updates an item\'s status (saved, copied, published, skipped, remind_later) / edited suggestion text. Replies are always published manually by the human.',
+      inputSchema: {
+        action: z.enum(['list', 'update']).optional().describe('Default: list'),
+        handle: z.string().optional(),
+        status: CONV_STATUS_ENUM.optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+        conversation_id: z.string().optional().describe('Required when action="update"'),
+        new_status: CONV_STATUS_ENUM.optional().describe('Required when action="update"'),
+        edited_suggestion: z.string().optional().describe('Optional edited reply text (audited automatically)'),
+        remind_at: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'update') {
+          if (!args.conversation_id || !args.new_status) {
+            return fail('conversation_id and new_status are required when action="update".');
+          }
+          const updated = deps.store.updateConversationStatus(
+            args.conversation_id,
+            args.new_status as ConversationStatus,
+            {
+              editedSuggestionText: args.edited_suggestion,
+              remindAt: args.remind_at ?? null,
+            },
+          );
+          if (!updated) return fail(`Conversation not found: ${args.conversation_id}`);
+          return ok(
+            `Updated outbound conversation \`${updated.id}\` (@${updated.authorHandle}) → **${updated.status}**.`,
+            { conversation: updated },
+          );
+        }
+
+        const items = deps.store.listConversations({
+          conversationType: 'outbound',
+          handle: args.handle,
+          status: args.status ? (args.status as ConversationStatus) : ['new', 'saved', 'remind_later'],
+          limit: args.limit ?? 15,
+        });
+
+        const md = [
+          `## Outbound Reply Queue (${items.length} shown)`,
+          ...items.map((c, i) => {
+            const opts = c.suggestion?.alternativeSuggestions ?? [];
+            return [
+              `${i + 1}. **@${c.authorHandle}** → ${c.accountHandle} (score ${c.relevanceScore} · \`${c.status}\` · \`${c.id}\`)`,
+              `   > ${c.originalPostText.replace(/\s+/g, ' ').slice(0, 200)} (${c.originalPostUrl})`,
+              ...opts.map((o) => `   - **${o.style}**${o.groxScore !== undefined ? ` (Grox ${o.groxScore}/3)` : ''}**:** ${o.text} (${o.charCount}c)`),
+            ].join('\n');
+          }),
+        ].join('\n\n');
+
+        return ok(md, { count: items.length, items });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 4. Inbound Monitoring (Replies & Mentions on @samywalters & @setova_xyz)
+  // =========================================================================
+  server.registerTool(
+    'x_inbound_scan',
+    {
+      title: 'Scan Inbound Replies & Mentions on Our Accounts',
+      description:
+        'Checkpointed scan for new replies and mentions of @samywalters and @setova_xyz. Deduplicates events, applies a strict 5-class relevance filter (direct_reply, meaningful_mention, tag_only, spam, unrelated_mention) + 8 intent categories, generates argument-specific reply suggestions ONLY for actionable direct replies and meaningful mentions (never auto-replies), and optionally alerts Telegram for high-priority interactions.',
+      inputSchema: {
+        handles: z.array(z.string()).max(5).optional().describe('Defaults to all configured accounts (@samywalters, @setova_xyz)'),
+        lookback_hours: z.number().int().min(1).max(168).optional().describe('Override checkpoint cursor lookback in hours'),
+        use_gemini: z.boolean().optional().describe('Defaults to true when GEMINI_API_KEY is configured'),
+        notify_telegram: z.boolean().optional().describe('Send immediate Telegram approval cards (original post, author, link, suggested response) for high-priority actionable items'),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await scanInboundInteractions({
+          store: deps.store,
+          provider: deps.provider,
+          handles: args.handles,
+          lookbackHours: args.lookback_hours,
+          useGemini: args.use_gemini ?? Boolean(deps.getGeminiApiKey()?.trim()),
+          geminiApiKey: deps.getGeminiApiKey(),
+          geminiJson: deps.geminiJson,
+          now: deps.now(),
+        });
+
+        let telegramSent = 0;
+        if (args.notify_telegram) {
+          const bot = deps.getTelegramBot();
+          if (bot) {
+            for (const item of res.items.filter((i) => i.priority === 'high' && i.status !== 'skipped')) {
+              const sent = await bot.sendConversationAlert(item, 'inbound_alert');
+              if (sent.sent) telegramSent += 1;
+            }
+          }
+        }
+
+        const fc = res.filteredCounts;
+        const md = [
+          `## Inbound Scan (${res.scannedHandles.join(', ')})`,
+          `- **Fetched:** ${res.fetchedCount} · **New:** ${res.newCount} (**Actionable:** ${res.actionableCount} · **Filtered out:** ${res.filteredOutCount}) · **High priority:** ${res.highPriorityCount} · **Duplicates skipped:** ${res.duplicateCount}${args.notify_telegram ? ` · **Telegram alerts sent:** ${telegramSent}` : ''}`,
+          `- **Relevance breakdown:** direct_reply=${fc.direct_reply} · meaningful_mention=${fc.meaningful_mention} · tag_only=${fc.tag_only} · spam=${fc.spam} · unrelated_mention=${fc.unrelated_mention}`,
+          '',
+          ...res.items.map(
+            (i) =>
+              `- **[${(i.inboundRelevance ?? 'mention').toUpperCase()} · ${(i.inboundCategory ?? 'mention').toUpperCase()} · ${i.priority}]** @${i.authorHandle} → ${i.accountHandle} (\`${i.id}\` · \`${i.status}\`)\n  > ${i.originalPostText.replace(/\s+/g, ' ').slice(0, 220)} (${i.originalPostUrl})${i.suggestion ? `\n  *Suggested reply:* \`${i.suggestion.suggestedText}\`` : ''}`,
+          ),
+        ].join('\n');
+
+        return ok(md, { ...res, telegramSent });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_inbound_inbox',
+    {
+      title: 'View or Update Inbound Replies & Mentions Inbox',
+      description: 'Lists pending inbound replies/mentions across @samywalters and @setova_xyz, or marks an item published/copied/saved/skipped.',
+      inputSchema: {
+        action: z.enum(['list', 'update']).optional(),
+        handle: z.string().optional(),
+        status: CONV_STATUS_ENUM.optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+        conversation_id: z.string().optional(),
+        new_status: CONV_STATUS_ENUM.optional(),
+        edited_suggestion: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'update') {
+          if (!args.conversation_id || !args.new_status) {
+            return fail('conversation_id and new_status are required when action="update".');
+          }
+          const updated = deps.store.updateConversationStatus(
+            args.conversation_id,
+            args.new_status as ConversationStatus,
+            { editedSuggestionText: args.edited_suggestion },
+          );
+          if (!updated) return fail(`Inbound item not found: ${args.conversation_id}`);
+          return ok(`Updated inbound item \`${updated.id}\` → **${updated.status}**.`, { conversation: updated });
+        }
+
+        const items = deps.store.listConversations({
+          conversationType: ['inbound_reply', 'inbound_mention'],
+          handle: args.handle,
+          status: args.status ? (args.status as ConversationStatus) : ['new', 'saved', 'remind_later'],
+          limit: args.limit ?? 15,
+        });
+
+        const md = [
+          `## Inbound Replies & Mentions Inbox (${items.length})`,
+          ...(items.length > 0
+            ? items.map(
+                (i) =>
+                  `- **[${(i.inboundRelevance ?? 'mention').toUpperCase()} · ${(i.inboundCategory ?? 'mention').toUpperCase()} · ${i.priority}]** @${i.authorHandle} → ${i.accountHandle} (\`${i.id}\` · \`${i.status}\`)\n  > ${i.originalPostText.replace(/\s+/g, ' ').slice(0, 220)} (${i.originalPostUrl})${i.suggestion ? `\n  *Suggested reply:* \`${i.suggestion.suggestedText}\`` : ''}`,
+              )
+            : ['Inbox zero — no pending inbound items.']),
+        ].join('\n\n');
+
+        return ok(md, { count: items.length, items });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 5. Analytics Dashboard & Telegram Control
+  // =========================================================================
+  server.registerTool(
+    'x_analytics_dashboard',
+    {
+      title: 'Social Growth Analytics (Personal vs Brand Comparison)',
+      description:
+        'Returns separate performance analytics for @samywalters and @setova_xyz (campaign progress, manual replies sent, outbound approval/skip rate, inbound backlog, impressions, bookmarks, and Phoenix quality score). Optionally records a fresh metrics snapshot.',
+      inputSchema: {
+        record_snapshot: z
+          .object({
+            handle: z.string().min(1),
+            post_id: z.string().min(1),
+            impressions: z.number().int().min(0).optional(),
+            likes: z.number().int().min(0).optional(),
+            replies: z.number().int().min(0).optional(),
+            reposts: z.number().int().min(0).optional(),
+            quotes: z.number().int().min(0).optional(),
+            bookmarks: z.number().int().min(0).optional(),
+            profile_visits: z.number().int().min(0).optional(),
+            followers_count: z.number().int().min(0).optional(),
+          })
+          .optional(),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.record_snapshot) {
+          const snap = args.record_snapshot;
+          const acct = deps.store.getAccountByHandle(snap.handle);
+          if (!acct) return fail(`Account not found: ${snap.handle}`);
+          deps.store.recordEngagementMetric({
+            socialAccountId: acct.id,
+            postId: snap.post_id,
+            impressions: snap.impressions,
+            likes: snap.likes,
+            replies: snap.replies,
+            reposts: snap.reposts,
+            quotes: snap.quotes,
+            bookmarks: snap.bookmarks,
+            profileVisits: snap.profile_visits,
+            followersCount: snap.followers_count,
+          });
+        }
+
+        const report = buildAnalyticsReport(deps.store);
+        const md = [
+          `## Setova Social Growth Analytics`,
+          `- **Totals:** ${report.totals.postsPublished} published · ${report.totals.postsScheduled} scheduled · ${report.totals.manualRepliesSent} manual replies · ${report.totals.outboundQueuePending} outbound open · ${report.totals.inboundPending} inbound open · Alerts: **${report.notificationsPaused ? 'PAUSED' : 'ACTIVE'}**`,
+          '',
+          ...report.accounts.map((a) =>
+            [
+              `### ${a.handle} (${a.accountType})`,
+              `- **Campaign:** ${a.campaignPosts.published} published / ${a.campaignPosts.scheduled} scheduled / ${a.campaignPosts.approved} approved / ${a.campaignPosts.total} total`,
+              `- **Outbound Queue:** ${a.outboundQueue.pending + a.outboundQueue.saved} open · ${a.outboundQueue.publishedManually} sent · ${a.outboundQueue.skipped} skipped (${a.outboundQueue.approvalRatePct}% approve)`,
+              `- **Inbound:** ${a.inbound.pending} pending (${a.inbound.highPriorityPending} high priority) · ${a.inbound.repliedManually} replied`,
+              `- **Quality Metrics:** Phoenix ${a.metrics.phoenixQualityScore} · ${a.metrics.bookmarks} bookmarks · ${a.metrics.replies} replies · ${a.metrics.impressions} impressions (${a.metrics.engagementRatePct}% eng)`,
+            ].join('\n'),
+          ),
+        ].join('\n');
+
+        return ok(md, report as unknown as Record<string, unknown>);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_telegram_control',
+    {
+      title: 'Control Telegram Notifications or Send Approval Card',
+      description:
+        'Pauses/resumes Telegram notifications, or sends a specific conversation approval card or /today summary directly to your authorized Telegram bot.',
+      inputSchema: {
+        action: z.enum(['status', 'pause', 'resume', 'send_today', 'send_conversation']),
+        conversation_id: z.string().optional().describe('Required when action="send_conversation"'),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'pause') {
+          deps.store.setNotificationsPaused(true);
+          return ok('Telegram notifications **paused**.', { paused: true });
+        }
+        if (args.action === 'resume') {
+          deps.store.setNotificationsPaused(false);
+          return ok('Telegram notifications **resumed**.', { paused: false });
+        }
+        if (args.action === 'status') {
+          const paused = deps.store.isNotificationsPaused();
+          return ok(`Telegram notifications are currently **${paused ? 'PAUSED' : 'ACTIVE'}**.`, {
+            paused,
+            botConfigured: Boolean(deps.getTelegramBot()),
+          });
+        }
+
+        const bot = deps.getTelegramBot();
+        if (!bot) {
+          return fail(
+            'Telegram bot is not configured (set AUTOPOST_TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN + PIMLICO_ALERT_TELEGRAM_CHAT_ID in .env.local).',
+          );
+        }
+
+        if (args.action === 'send_today') {
+          const summary = await bot.handleCommand('/today', process.env.AUTOPOST_TELEGRAM_CHAT_ID?.trim() || process.env.PIMLICO_ALERT_TELEGRAM_CHAT_ID?.trim() || '');
+          const messageId = summary ? await bot.sendMessage(summary) : null;
+          return ok(`Sent /today summary to Telegram (messageId=${messageId ?? 'none'}).`, { sent: true, messageId });
+        }
+
+        if (!args.conversation_id) {
+          return fail('conversation_id is required for action="send_conversation".');
+        }
+        const conv = deps.store.getConversation(args.conversation_id);
+        if (!conv) return fail(`Conversation not found: ${args.conversation_id}`);
+        const nType = conv.conversationType === 'outbound' ? 'outbound_opportunity' : 'inbound_alert';
+        const res = await bot.sendConversationAlert(conv, nType);
+        return ok(
+          res.sent
+            ? `Sent approval card to Telegram (messageId=${res.messageId}).`
+            : `Skipped Telegram alert: ${res.skippedReason}`,
+          res as unknown as Record<string, unknown>,
+        );
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 6. Relationship CRM & Multi-Turn Thread Memory (Phase A)
+  // =========================================================================
+  const WARMTH_ENUM = z.enum(['stranger', 'engaged', 'warm', 'mutual', 'advocate', 'vip']);
+
+  server.registerTool(
+    'x_crm_list',
+    {
+      title: 'List Community Relationship CRM (Warmth, Mutuals, Cooldowns)',
+      description:
+        'Lists tracked X community members ordered by relationship warmth (vip > advocate > mutual > warm > engaged > stranger), reply-back rate, and recent activity. Use to prioritize mutual-follow conversations that earn Phoenix multipliers.',
+      inputSchema: {
+        warmth_tier: WARMTH_ENUM.optional().describe('Filter by warmth tier'),
+        mutual_only: z.boolean().optional().describe('Only show mutual follows'),
+        search: z.string().optional().describe('Filter by handle, display name, topic, or notes'),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const people = deps.store.listPeople({
+          warmthTier: args.warmth_tier as WarmthTier | undefined,
+          mutualOnly: args.mutual_only,
+          search: args.search,
+          limit: args.limit ?? 25,
+        });
+        const md = [
+          `## Community Relationship CRM (${people.length})`,
+          ...(people.length > 0
+            ? people.map(
+                (p) =>
+                  `- **@${p.handle}** [\`${p.warmthTier}\`${p.isMutual ? ' · mutual' : ''}] (${p.followers.toLocaleString()} followers) · us:${p.ourRepliesCount} / them:${p.theirRepliesCount} (${Math.round(p.replyBackRate * 100)}% reply-back)${p.topics.length ? ` · topics: ${p.topics.slice(0, 3).join(', ')}` : ''}${p.notes ? `\n  *Note:* ${p.notes}` : ''}`,
+              )
+            : ['No CRM contacts recorded yet. Contacts are added automatically during outbound discovery, inbound scans, and published replies (or manually via `x_crm_upsert`).']),
+        ].join('\n');
+        return ok(md, { count: people.length, people });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_crm_upsert',
+    {
+      title: 'Add or Update a Person in the Relationship CRM',
+      description:
+        'Marks an X account as mutual/VIP/advocate, attaches notes or shared topics, or clears an active 48h cooldown.',
+      inputSchema: {
+        handle: z.string().min(1).describe('X handle (e.g. "jessepollak" or "@jessepollak")'),
+        display_name: z.string().optional(),
+        followers: z.number().int().min(0).optional(),
+        is_mutual: z.boolean().optional(),
+        warmth_tier: WARMTH_ENUM.optional(),
+        topics: z.array(z.string()).max(12).optional(),
+        notes: z.string().optional(),
+        clear_cooldown: z.boolean().optional().describe('Set true to clear an active 48h outbound cooldown'),
+      },
+    },
+    async (args) => {
+      try {
+        const clean = cleanXHandle(args.handle);
+        if (!isValidXHandle(clean)) return fail(`Invalid X handle: ${args.handle}`);
+        const person = deps.store.upsertPerson({
+          handle: clean,
+          displayName: args.display_name,
+          followers: args.followers,
+          isMutual: args.is_mutual,
+          warmthTier: args.warmth_tier as WarmthTier | undefined,
+          topics: args.topics,
+          notes: args.notes,
+          ...(args.clear_cooldown ? { cooldownUntil: null } : {}),
+        });
+        return ok(
+          `Updated CRM profile for **@${person.handle}** → warmth \`${person.warmthTier}\`${person.isMutual ? ' (mutual)' : ''}, topics: ${person.topics.join(', ') || 'none'}.`,
+          { person },
+        );
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_thread_history',
+    {
+      title: 'Inspect or Log Multi-Turn Back-and-Forth Conversation Turns',
+      description:
+        'Reads the persisted multi-turn conversation history for a conversation_id or @handle (plus CRM warmth summary), or logs a manual turn.',
+      inputSchema: {
+        conversation_id: z.string().optional(),
+        handle: z.string().optional().describe('Filter thread turns by author @handle'),
+        limit: z.number().int().min(1).max(50).optional(),
+        log_turn: z
+          .object({
+            conversation_id: z.string().min(1),
+            speaker: z.enum(['them', 'us']),
+            author_handle: z.string().min(1),
+            text: z.string().min(1),
+            post_id: z.string().optional(),
+          })
+          .optional()
+          .describe('Optional: record a turn manually into the thread log'),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.log_turn) {
+          const conv = deps.store.getConversation(args.log_turn.conversation_id);
+          if (!conv) return fail(`Conversation not found: ${args.log_turn.conversation_id}`);
+          const turn = deps.store.appendConversationTurn({
+            conversationId: conv.id,
+            threadRootPostId: conv.parentPostId ?? conv.sourcePostId,
+            speaker: args.log_turn.speaker,
+            postId: args.log_turn.post_id ?? null,
+            authorHandle: args.log_turn.author_handle,
+            text: args.log_turn.text,
+          });
+          return ok(`Logged Turn #${turn.turnNumber} (${turn.speaker}) on \`${conv.id}\`.`, { turn });
+        }
+
+        const turns = deps.store.listConversationTurns({
+          conversationId: args.conversation_id,
+          authorHandle: args.handle,
+          limit: args.limit ?? 30,
+        });
+        const person = args.handle ? deps.store.getPerson(args.handle) : null;
+        const md = [
+          `## Multi-Turn Thread History (${turns.length} turns)${person ? ` · @${person.handle} [${person.warmthTier}]` : ''}`,
+          ...(turns.length > 0
+            ? turns.map(
+                (t) =>
+                  `- **Turn ${t.turnNumber}** [${t.speaker === 'us' ? 'US' : 'THEM'} · @${t.authorHandle}] (\`${t.conversationId}\`): ${t.text.replace(/\s+/g, ' ').slice(0, 220)}`,
+              )
+            : ['No turns recorded yet for this filter.']),
+        ].join('\n');
+        return ok(md, { count: turns.length, person, turns });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 7. Human-Approved Jittered Dispatch Queue (Phase C)
+  // =========================================================================
+  server.registerTool(
+    'x_dispatch_queue',
+    {
+      title: 'Manage Human-Approved Jittered Reply & Quote-Tweet Dispatch Queue',
+      description:
+        'Lists queued/sent human-approved dispatches, approves a conversation reply/quote-tweet with random 2–10m human jitter + awake-hours + hourly/daily velocity caps, cancels queued sends, or runs due dispatches now. Never dispatches unapproved items.',
+      inputSchema: {
+        action: z.enum(['list', 'approve', 'cancel', 'run_due']).optional().describe('Default: list'),
+        conversation_id: z.string().optional().describe('Required when action="approve"'),
+        option_index: z.number().int().min(0).max(2).optional().describe('0, 1, or 2 (default 0)'),
+        custom_text: z.string().optional().describe('Optional edited text to approve instead of suggestion'),
+        action_type: z.enum(['reply', 'quote_tweet']).optional().describe('Defaults to conversation recommendedAction or reply'),
+        dispatch_id: z.string().optional().describe('Optional specific dispatch ID when action="cancel" (omitting cancels all queued)'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'list';
+        if (action === 'approve') {
+          if (!args.conversation_id) {
+            return fail('conversation_id is required when action="approve".');
+          }
+          const queued = approveAndQueueDispatch({
+            store: deps.store,
+            conversationId: args.conversation_id,
+            optionIndex: args.option_index,
+            customText: args.custom_text,
+            actionType: args.action_type,
+            approvedBy: 'mcp',
+            now: deps.now(),
+          });
+          return ok(
+            `Approved & queued **${queued.actionType}** (\`${queued.id}\`) for **${queued.accountHandle}**.\n- **Scheduled (with human jitter + awake hours):** \`${queued.scheduledSendAt}\`\n- **Text:** \`${queued.replyText}\`\n- **Auto-dispatch polling active:** ${isAutoDispatchEnabled() ? 'YES' : 'NO (set X_AUTO_DISPATCH_APPROVED=1 or call action="run_due")'}`,
+            { dispatch: queued },
+          );
+        }
+
+        if (action === 'cancel') {
+          const cancelled = deps.store.cancelQueuedDispatches(args.dispatch_id);
+          return ok(`Cancelled **${cancelled}** queued dispatch item(s).`, { cancelled });
+        }
+
+        if (action === 'run_due') {
+          const result = await processDueDispatches({
+            store: deps.store,
+            getPostizClient: deps.getPostizClient,
+            now: deps.now(),
+          });
+          const md = [
+            `## Dispatch Queue Run`,
+            `- **Paused:** ${result.paused} · **Checked:** ${result.checked} · **Sent:** ${result.sent.length} · **Deferred:** ${result.deferred.length} · **Manual fallback:** ${result.manualFallback.length} · **Failed:** ${result.failed.length}`,
+            ...result.deferred.map((d) => `- *Deferred* \`${d.id}\`: ${d.reason}`),
+            ...result.manualFallback.map((m) => `- *Manual fallback* \`${m.id}\`: ${m.reason}`),
+            ...result.failed.map((f) => `- *Failed* \`${f.id}\`: ${f.error}`),
+          ].join('\n');
+          return ok(md, result as unknown as Record<string, unknown>);
+        }
+
+        const items = deps.store.listDispatchQueue({ limit: 25 });
+        const md = [
+          `## Human-Approved Dispatch Queue (${items.length}) · Auto-Dispatch: ${isAutoDispatchEnabled() ? 'ON' : 'OFF'}`,
+          ...(items.length > 0
+            ? items.map(
+                (d) =>
+                  `- [\`${d.status}\`] \`${d.id}\` **${d.accountHandle}** ${d.actionType} → \`${d.scheduledSendAt}\`\n  > ${d.replyText.slice(0, 180)}${d.lastError ? `\n  *Note:* ${d.lastError}` : ''}`,
+              )
+            : ['Dispatch queue is empty.']),
+        ].join('\n');
+        return ok(md, { count: items.length, autoDispatchEnabled: isAutoDispatchEnabled(), items });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 8. 48h Phoenix Closed-Loop Optimizer (Phase D)
+  // =========================================================================
+  server.registerTool(
+    'x_phoenix_optimize',
+    {
+      title: '48h Phoenix Closed-Loop Optimizer (Hooks, Pillars & Watchlist Auto-Tuning)',
+      description:
+        'Records 24h/48h outcomes (bookmarks, replies, quotes, author reply-backs) and computes weekly closed-loop optimization recommendations: winning [H##] hooks, top content pillars, high-dialogue accounts to promote to your watchlist, and dead handles to retire.',
+      inputSchema: {
+        action: z.enum(['report', 'record_outcome', 'apply_watchlist', 'send_telegram']).optional().describe('Default: report'),
+        handle: z.string().optional().describe('Optional account filter (required for record_outcome & apply_watchlist)'),
+        dry_run: z.boolean().optional().describe('For action="apply_watchlist": preview changes without mutating watchlist'),
+        outcome: z
+          .object({
+            source_type: z.enum(['campaign_post', 'outbound_reply', 'inbound_reply']),
+            source_id: z.string().min(1),
+            post_id: z.string().optional(),
+            hook_code: z.string().optional(),
+            content_pillar: z.string().optional(),
+            target_author_handle: z.string().optional(),
+            author_replied_back: z.boolean().optional(),
+            bookmarks: z.number().int().min(0).optional(),
+            replies: z.number().int().min(0).optional(),
+            quotes: z.number().int().min(0).optional(),
+            impressions: z.number().int().min(0).optional(),
+            profile_clicks: z.number().int().min(0).optional(),
+          })
+          .optional()
+          .describe('Required when action="record_outcome"'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'report';
+
+        if (action === 'record_outcome') {
+          if (!args.handle || !args.outcome) {
+            return fail('handle and outcome are required when action="record_outcome".');
+          }
+          const rec = recordFeedbackOutcome(deps.store, {
+            handle: args.handle,
+            sourceType: args.outcome.source_type,
+            sourceId: args.outcome.source_id,
+            postId: args.outcome.post_id,
+            hookCode: args.outcome.hook_code,
+            contentPillar: args.outcome.content_pillar,
+            targetAuthorHandle: args.outcome.target_author_handle,
+            authorRepliedBack: args.outcome.author_replied_back,
+            bookmarks: args.outcome.bookmarks,
+            replies: args.outcome.replies,
+            quotes: args.outcome.quotes,
+            impressions: args.outcome.impressions,
+            profileClicks: args.outcome.profile_clicks,
+            now: deps.now(),
+          });
+          return ok(
+            `Recorded 48h Phoenix outcome for **${rec.accountHandle}** (\`${rec.sourceType}\` \`${rec.sourceId}\`) → Phoenix score **${rec.phoenixScore}** (${rec.bookmarks} bm · ${rec.replies} rep · ${rec.quotes} qt${rec.authorRepliedBack ? ' · author replied back ✓' : ''}).`,
+            { feedback: rec },
+          );
+        }
+
+        if (action === 'apply_watchlist') {
+          const targetHandle = args.handle ?? 'samywalters';
+          const res = applyWatchlistOptimization(deps.store, targetHandle, {
+            dryRun: args.dry_run,
+          });
+          const md = [
+            `## Watchlist Optimization (${res.account})${res.dryRun ? ' [DRY RUN]' : ''}`,
+            `- **Promoted:** ${res.promoted.length > 0 ? res.promoted.join(', ') : 'None'}`,
+            `- **Retired:** ${res.retired.length > 0 ? res.retired.join(', ') : 'None'}`,
+            `- **Watchlist size:** ${res.updatedWatchlist.length}`,
+          ].join('\n');
+          return ok(md, res as unknown as Record<string, unknown>);
+        }
+
+        const report = buildClosedLoopOptimizationReport(deps.store, { handle: args.handle });
+
+        if (action === 'send_telegram') {
+          const bot = deps.getTelegramBot();
+          if (!bot) return fail('Telegram bot is not configured.');
+          const messageId = await bot.sendMessage(formatOptimizationTelegramHtml(report));
+          return ok(`Sent Phoenix optimization digest to Telegram (messageId=${messageId}).`, {
+            sent: true,
+            messageId,
+            report,
+          });
+        }
+
+        const md = [
+          `## 48h Phoenix Closed-Loop Optimization Report${report.accountFilter ? ` (${report.accountFilter})` : ''}`,
+          `- **Samples tracked:** ${report.totalSamples} · **Outbound reply-back rate:** ${report.overallReplyBackRatePct}%`,
+          '',
+          '### Top Hooks (Phoenix Score)',
+          ...(report.topHooks.length > 0
+            ? report.topHooks.map(
+                (h) => `- \`${h.key}\`: avg **${h.avgPhoenixScore}** (${h.samples} samples · ${h.totalBookmarks} bm · ${h.totalReplies} rep · ${h.totalQuotes} qt)`,
+              )
+            : ['- No hook samples recorded yet.']),
+          '',
+          '### Top Content Pillars',
+          ...(report.topPillars.length > 0
+            ? report.topPillars.map((p) => `- **${p.key}**: avg **${p.avgPhoenixScore}** (${p.samples} samples)`)
+            : ['- No pillar samples recorded yet.']),
+          '',
+          '### Watchlist Tuning',
+          `- **Promote:** ${report.watchlist.promoteCandidates.length > 0 ? report.watchlist.promoteCandidates.map((p) => `${p.handle} (${p.replyBackRate}%)`).join(', ') : 'None yet'}`,
+          `- **Retire:** ${report.watchlist.retireCandidates.length > 0 ? report.watchlist.retireCandidates.map((r) => `${r.handle} (0/${r.ourReplies})`).join(', ') : 'None yet'}`,
+          '',
+          '### Recommendations',
+          ...report.recommendations.map((r) => `- ${r}`),
+        ].join('\n');
+
+        return ok(md, report as unknown as Record<string, unknown>);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+}

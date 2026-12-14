@@ -1,0 +1,275 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { loadLocalDotEnvIfNeeded } from '../config.js';
+import { renderAnalyticsDashboardHtml } from '../system/analytics.js';
+import { startGrowthScheduler } from '../system/scheduler.js';
+import {
+  createDefaultDeps,
+  createXGrowthMcpServer,
+  MCP_SERVER_NAME,
+  MCP_SERVER_VERSION,
+  type XGrowthMcpDeps,
+} from './server.js';
+
+// 25MB cap allows base64-encoded images & short videos in x_postiz_upload_media
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
+
+export interface HttpMcpOptions {
+  apiKey?: string;
+  allowUnauthenticated?: boolean;
+  deps?: Partial<XGrowthMcpDeps>;
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.headersSent) return;
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
+}
+
+function normalizeAcceptHeader(req: http.IncomingMessage): void {
+  const value = 'application/json, text/event-stream';
+  req.headers.accept = value;
+  const idx = req.rawHeaders.findIndex((h) => h.toLowerCase() === 'accept');
+  if (idx !== -1) {
+    req.rawHeaders[idx + 1] = value;
+  } else {
+    req.rawHeaders.push('Accept', value);
+  }
+}
+
+function parseMcpRoute(urlPath: string): { matched: boolean; pathToken: string } {
+  if (urlPath === '/mcp' || urlPath === '/mcp/') {
+    return { matched: true, pathToken: '' };
+  }
+  const match = urlPath.match(/^\/mcp\/([^/]+)\/?$/);
+  if (match?.[1]) {
+    try {
+      return { matched: true, pathToken: decodeURIComponent(match[1]).trim() };
+    } catch {
+      return { matched: true, pathToken: match[1].trim() };
+    }
+  }
+  return { matched: false, pathToken: '' };
+}
+
+/**
+ * Stateless Streamable HTTP MCP server (`POST /mcp`, `POST /mcp/:apiKey`, `GET /health`).
+ * Supports Bearer header auth (`POST /mcp`) AND URL-embedded secret token (`POST /mcp/:apiKey`)
+ * so ChatGPT / Claude.ai Custom Connectors ("No authentication") work securely out of the box.
+ */
+export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
+  const sharedDeps = { ...createDefaultDeps(), ...options?.deps };
+  const configuredApiKey =
+    options?.apiKey !== undefined
+      ? options.apiKey.trim()
+      : (process.env.X_GROWTH_MCP_API_KEY?.trim() ?? '');
+  const allowUnauth =
+    options?.allowUnauthenticated ?? process.env.X_GROWTH_MCP_ALLOW_UNAUTH === '1';
+
+  return http.createServer(async (req, res) => {
+    const rawUrl = req.url ?? '/';
+    const parsedUrl = new URL(rawUrl, 'http://localhost');
+    const urlPath = parsedUrl.pathname || '/';
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    // CORS headers so browser-based MCP inspectors / clients work cleanly
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Mcp-Session-Id');
+
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (urlPath === '/health' && method === 'GET') {
+      sendJson(res, 200, {
+        ok: true,
+        server: MCP_SERVER_NAME,
+        version: MCP_SERVER_VERSION,
+        transport: 'streamable-http-stateless',
+        authRequired: !allowUnauth,
+        tools: 28,
+      });
+      return;
+    }
+
+    if (urlPath === '/dashboard' && method === 'GET') {
+      if (!allowUnauth) {
+        const authHeader = req.headers.authorization ?? '';
+        const bearerToken = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? '';
+        const queryKey = parsedUrl.searchParams.get('key')?.trim() ?? '';
+        const token = bearerToken || queryKey;
+        if (!configuredApiKey || !token || !constantTimeEquals(token, configuredApiKey)) {
+          sendJson(res, 401, { error: 'Unauthorized: pass Bearer token or ?key=<X_GROWTH_MCP_API_KEY>.' });
+          return;
+        }
+      }
+      const html = renderAnalyticsDashboardHtml(sharedDeps.store!);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+
+    const route = parseMcpRoute(urlPath);
+    if (!route.matched) {
+      sendJson(res, 404, { error: 'Not found. Use POST /mcp, POST /mcp/<apiKey>, or GET /health.' });
+      return;
+    }
+
+    if (method !== 'POST' && method !== 'DELETE') {
+      res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+      sendJson(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed. Stateless MCP accepts POST /mcp.' },
+        id: null,
+      });
+      return;
+    }
+
+    // Fail-closed authentication via Bearer header OR /mcp/<apiKey> path token
+    if (!allowUnauth) {
+      if (!configuredApiKey) {
+        sendJson(res, 503, {
+          error: 'Server misconfigured: set X_GROWTH_MCP_API_KEY (or X_GROWTH_MCP_ALLOW_UNAUTH=1 for local dev).',
+        });
+        return;
+      }
+      const authHeader = req.headers.authorization ?? '';
+      const match = authHeader.match(/^Bearer\s+(.+)$/i);
+      const bearerToken = match?.[1]?.trim() ?? '';
+      const token = bearerToken || route.pathToken;
+      if (!token || !constantTimeEquals(token, configuredApiKey)) {
+        sendJson(res, 401, { error: 'Unauthorized: valid Bearer token or /mcp/<apiKey> path token required.' });
+        return;
+      }
+    }
+
+    if (method === 'DELETE') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    normalizeAcceptHeader(req);
+
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'PAYLOAD_TOO_LARGE') {
+        sendJson(res, 413, { error: 'Request payload too large (max 25MB).' });
+        return;
+      }
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        error: { code: -32700, message: 'Parse error: invalid JSON body.' },
+        id: null,
+      });
+      return;
+    }
+
+    const mcpServer = createXGrowthMcpServer(sharedDeps);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+
+    res.on('close', () => {
+      void transport.close();
+      void mcpServer.close();
+    });
+
+    try {
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } catch (err) {
+      console.error(`[${MCP_SERVER_NAME}] HTTP request error:`, err);
+      sendJson(res, 500, {
+        jsonrpc: '2.0',
+        error: { code: -32603, message: 'Internal MCP server error.' },
+        id: null,
+      });
+    }
+  });
+}
+
+const isDirectRun =
+  process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+
+if (isDirectRun) {
+  loadLocalDotEnvIfNeeded();
+  const deps = createDefaultDeps();
+  const port = Number(process.env.PORT ?? process.env.X_GROWTH_MCP_PORT ?? 3099) || 3099;
+  const host = process.env.X_GROWTH_MCP_HOST?.trim() || '0.0.0.0';
+  const server = createXGrowthHttpServer({ deps });
+  server.listen(port, host, () => {
+    console.error(`[${MCP_SERVER_NAME}] v${MCP_SERVER_VERSION} listening on http://${host}:${port}/mcp`);
+    console.error(`[${MCP_SERVER_NAME}] dashboard available at http://${host}:${port}/dashboard`);
+    if (process.env.TELEGRAM_BOT_POLLING === '1') {
+      const bot = deps.getTelegramBot?.();
+      if (bot) {
+        bot.startPolling();
+      } else {
+        console.error('[x-growth-telegram] TELEGRAM_BOT_POLLING=1 set, but bot token or chatId is missing.');
+      }
+    }
+    if (process.env.X_GROWTH_AUTO_SCHEDULER === '1' && deps.store && deps.provider) {
+      const inboundMin = Number(process.env.INBOUND_SCAN_INTERVAL_MINUTES ?? 30);
+      const outboundHrs = Number(process.env.OUTBOUND_DISCOVER_INTERVAL_HOURS ?? 6);
+      startGrowthScheduler(
+        {
+          store: deps.store,
+          provider: deps.provider,
+          getPostizClient: deps.getPostizClient,
+          getTelegramBot: deps.getTelegramBot ?? (() => null),
+          getGeminiApiKey: deps.getGeminiApiKey ?? (() => ''),
+        },
+        {
+          inboundIntervalMinutes: Number.isFinite(inboundMin) ? inboundMin : 30,
+          outboundIntervalHours: Number.isFinite(outboundHrs) ? outboundHrs : 6,
+        },
+      );
+    }
+  });
+}

@@ -1,0 +1,27 @@
+{
+  "name": "setova-x-growth-monitor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tsc": "tsc --noEmit",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "radar": "node --import tsx src/cli.ts radar",
+    "brief": "node --import tsx src/cli.ts brief",
+    "sunday": "node --import tsx src/cli.ts sunday",
+    "mcp:stdio": "node --no-warnings=ExperimentalWarning --import tsx src/mcp/stdio.ts",
+    "mcp:http": "node --no-warnings=ExperimentalWarning --import tsx src/mcp/http.ts",
+    "trigger:dev": "npx -y trigger.dev@4.8.10 dev --profile setova-notify --env-file ../../.env",
+    "trigger:deploy": "npx -y trigger.dev@4.8.10 deploy --profile setova-notify"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@trigger.dev/sdk": "^4.7.3",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}

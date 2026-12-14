@@ -1,0 +1,2210 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { cleanXHandle } from '../apify.js';
+import { DEFAULT_REPLY_LIST_HANDLES } from '../config.js';
+import type { AccountVoiceFingerprint } from '../mcp/profile.js';
+
+export type AccountType = 'personal' | 'brand';
+export type CampaignStatus = 'draft' | 'active' | 'paused' | 'completed' | 'archived';
+export type CampaignPostStatus =
+  | 'idea'
+  | 'draft'
+  | 'needs_review'
+  | 'approved'
+  | 'scheduled'
+  | 'published'
+  | 'failed'
+  | 'archived';
+
+export type ContentPillar =
+  | 'defi_education'
+  | 'product_demo'
+  | 'opinion_contrarian'
+  | 'market_commentary'
+  | 'founder_update'
+  | 'christmas';
+
+export type ConversationType = 'outbound' | 'inbound_reply' | 'inbound_mention';
+export type ConversationStatus =
+  | 'new'
+  | 'saved'
+  | 'copied'
+  | 'published'
+  | 'skipped'
+  | 'remind_later';
+
+export type InboundRelevanceClass =
+  | 'direct_reply'
+  | 'meaningful_mention'
+  | 'tag_only'
+  | 'spam'
+  | 'unrelated_mention';
+
+export type InboundCategory =
+  | 'question'
+  | 'product_feedback'
+  | 'support_request'
+  | 'positive_feedback'
+  | 'criticism'
+  | 'partnership'
+  | 'spam'
+  | 'irrelevant';
+
+export type SuggestionStyle = 'insightful' | 'opinionated' | 'conversational';
+
+export type WarmthTier = 'stranger' | 'engaged' | 'warm' | 'mutual' | 'advocate' | 'vip';
+
+export interface PersonRecord {
+  handle: string;
+  displayName: string;
+  followers: number;
+  isMutual: boolean;
+  warmthTier: WarmthTier;
+  ourRepliesCount: number;
+  theirRepliesCount: number;
+  replyBackRate: number; // 0..1
+  topics: string[];
+  notes: string;
+  lastInteractedAt: string | null;
+  cooldownUntil: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConversationTurnRecord {
+  id: string;
+  conversationId: string;
+  threadRootPostId: string | null;
+  turnNumber: number;
+  speaker: 'them' | 'us';
+  postId: string | null;
+  authorHandle: string;
+  text: string;
+  createdAt: string;
+}
+
+export type DispatchActionType = 'reply' | 'quote_tweet';
+export type DispatchStatus = 'queued' | 'sending' | 'sent' | 'failed' | 'cancelled' | 'needs_manual_post';
+
+export interface DispatchQueueRecord {
+  id: string;
+  conversationId: string;
+  socialAccountId: string;
+  accountHandle: string;
+  actionType: DispatchActionType;
+  targetPostId: string;
+  targetPostUrl: string;
+  replyText: string;
+  approvedBy: 'telegram' | 'mcp';
+  approvedAt: string;
+  scheduledSendAt: string;
+  sentAt: string | null;
+  sentPostId: string | null;
+  status: DispatchStatus;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FeedbackSourceType = 'campaign_post' | 'outbound_reply' | 'inbound_reply';
+
+export interface PerformanceFeedbackRecord {
+  id: string;
+  socialAccountId: string;
+  accountHandle: string;
+  sourceType: FeedbackSourceType;
+  sourceId: string;
+  postId: string | null;
+  hookCode: string | null;
+  contentPillar: string | null;
+  targetAuthorHandle: string | null;
+  authorRepliedBack: boolean;
+  bookmarks: number;
+  replies: number;
+  quotes: number;
+  impressions: number;
+  profileClicks: number;
+  phoenixScore: number;
+  measuredAt: string;
+}
+
+export interface PersistentVoiceProfile {
+  role: string;
+  tone: string[];
+  preferredTopics: string[];
+  topicsToAvoid: string[];
+  typicalLengthChars: { min: number; max: number };
+  vocabularyRules: string[];
+  productKnowledge: string[];
+  audienceProfile: string;
+  engagementGoals: string[];
+  historicalWinners: Array<{ url: string; text: string; phoenixScore: number }>;
+  analyzedFingerprint?: AccountVoiceFingerprint;
+  lastAnalyzedAt?: string;
+}
+
+export interface SocialAccountRecord {
+  id: string;
+  platform: 'x';
+  handle: string;
+  accountType: AccountType;
+  displayName: string;
+  voiceProfile: PersistentVoiceProfile;
+  watchlist: string[];
+  connectedIntegrationId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CampaignRecord {
+  id: string;
+  name: string;
+  startDate: string;
+  endDate: string;
+  status: CampaignStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CampaignPostRecord {
+  id: string;
+  campaignId: string;
+  socialAccountId: string;
+  accountHandle: string;
+  accountType: AccountType;
+  dayNumber: number;
+  title: string;
+  content: string;
+  contentPillar: ContentPillar;
+  hookCode: string | null;
+  flexibleTiming: boolean;
+  mediaUrls: string[];
+  scheduledAt: string | null;
+  publishedAt: string | null;
+  postizPostId: string | null;
+  status: CampaignPostStatus;
+  auditStatus: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReplyOption {
+  style: SuggestionStyle;
+  text: string;
+  charCount: number;
+  auditStatus: string;
+  groxScore?: 0 | 1 | 2 | 3;
+  groxReason?: string;
+}
+
+export interface ConversationRecord {
+  id: string;
+  socialAccountId: string;
+  accountHandle: string;
+  sourcePostId: string;
+  parentPostId: string | null;
+  parentPostText: string | null;
+  authorHandle: string;
+  authorFollowers: number;
+  originalPostUrl: string;
+  originalPostText: string;
+  conversationType: ConversationType;
+  inboundCategory: InboundCategory | null;
+  inboundRelevance: InboundRelevanceClass | null;
+  recommendedAction: 'reply' | 'quote_tweet' | 'skip' | null;
+  priority: 'high' | 'normal' | 'low';
+  topic: string | null;
+  relevanceScore: number;
+  scoreBreakdown: Record<string, number>;
+  whyRelevant: string | null;
+  status: ConversationStatus;
+  remindAt: string | null;
+  discoveredAt: string;
+  updatedAt: string;
+  suggestion?: ReplySuggestionRecord | null;
+}
+
+export interface ReplySuggestionRecord {
+  id: string;
+  conversationId: string;
+  socialAccountId: string;
+  suggestedText: string;
+  alternativeSuggestions: ReplyOption[];
+  status: 'pending' | 'approved' | 'copied' | 'published' | 'skipped';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationRecord {
+  id: string;
+  conversationId: string;
+  telegramMessageId: string | null;
+  notificationType: string;
+  status: 'sent' | 'acknowledged' | 'failed';
+  sentAt: string;
+}
+
+export interface EngagementMetricRecord {
+  id: string;
+  socialAccountId: string;
+  postId: string;
+  impressions: number;
+  likes: number;
+  replies: number;
+  reposts: number;
+  quotes: number;
+  bookmarks: number;
+  profileVisits: number;
+  followersCount: number;
+  collectedAt: string;
+}
+
+export interface SyncCursorRecord {
+  cursorKey: string;
+  lastSeenAt: string | null;
+  lastSeenId: string | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+}
+
+export interface MediaAssetRecord {
+  id: string;
+  path: string;
+  name: string;
+  sourceUrl: string | null;
+  createdAt: string;
+}
+
+export interface RankingWeights {
+  topicRelevance: number;
+  conversationPotential: number;
+  freshness: number;
+  audienceRelevance: number;
+  engagementPotential: number;
+}
+
+export const DEFAULT_RANKING_WEIGHTS: RankingWeights = {
+  topicRelevance: 0.30,
+  conversationPotential: 0.25,
+  freshness: 0.20,
+  audienceRelevance: 0.15,
+  engagementPotential: 0.10,
+};
+
+const VERIFIED_SETOVA_PRODUCT_FACTS = [
+  'Setova is a consumer non-custodial portfolio app: users keep control of their own smart wallet keys; Setova never takes custody.',
+  'Users can buy multi-token Sets (crypto + tokenized stocks like BTC/ETH on Base and NVDAx/ANTx on Solana, $0.20 minimum) in one tap.',
+  'Supports AutoBuy (DCA via user-signed bounded ZeroDev Kernel session keys), spot limit orders / TP-SL, Hyperliquid perps with deterministic preflight sizing, and AI risk checks.',
+  'Setova Connect MCP lets users connect their crypto wallet to ChatGPT, Claude, Cursor, or any MCP client to read live portfolios and stage crypto, tokenized stock, limit-order, and perp trade reviews. AI prepares the review; only the user wallet signs.',
+  'Never fabricate user counts, volume, TVL, APY, returns, or unshipped features.',
+];
+
+export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
+  role: 'Founder voice (@samywalters) — primary growth channel for opinions, building in public, technical insights, and relationships.',
+  tone: [
+    'natural and conversational',
+    'opinionated when backed by real logic',
+    'technical yet understandable by a 12-year-old',
+    'casual lowercase starts are natural',
+    'zero corporate marketing language',
+  ],
+  preferredTopics: [
+    'DeFi infrastructure and wallet UX',
+    'self-custody and non-custodial security boundaries',
+    'AI agents + MCP tool permissions for finance',
+    'tokenized stocks and 24/7 vs 23/5 markets',
+    'portfolio automation and risk sizing',
+    'founder lessons and building Setova in public',
+  ],
+  topicsToAvoid: [
+    'generic hype or wagmi/lfg bro-slang',
+    'speculative price calls or financial advice',
+    'fabricated revenue or user metrics',
+    'politics or unrelated drama',
+    'hard-selling Setova in every reply',
+  ],
+  typicalLengthChars: { min: 110, max: 255 },
+  vocabularyRules: [
+    'No em dashes or en dashes',
+    'Never use "It\'s not X, it\'s Y" or "Stop X. Start Y."',
+    'No AI clichés: unlock, seamless, game-changer, elevate, leverage, deep dive',
+    'No dead closers: Thoughts?, Agree?, What do you think?',
+    'Zero hashtags, zero links in tweet 1',
+  ],
+  productKnowledge: VERIFIED_SETOVA_PRODUCT_FACTS,
+  audienceProfile: 'Crypto builders, DeFi users, AI/dev-tool founders, and self-custody investors on Base and Solana.',
+  engagementGoals: ['meaningful replies', 'mutual relationships', 'bookmarks', 'founder credibility'],
+  historicalWinners: [],
+};
+
+export const DEFAULT_BRAND_VOICE: PersistentVoiceProfile = {
+  role: 'Brand account (@setova_xyz) — product credibility, educational breakdowns, crisp demos, and announcements.',
+  tone: [
+    'professional but approachable',
+    'product-oriented and concrete',
+    'clear, concise, and educational rather than promotional',
+    'consistent terminology (non-custodial, smart wallet, Sets, Setova MCP)',
+    'standard sentence casing',
+  ],
+  preferredTopics: [
+    'Setova features, demos, and product updates',
+    'Setova MCP (ChatGPT, Claude, Cursor wallet workflows)',
+    'crypto and tokenized stock Sets (Base & Solana)',
+    'DeFi and portfolio management education',
+    'limit orders, AutoBuy, perps risk guardrails',
+    'non-custodial wallet safety',
+  ],
+  topicsToAvoid: [
+    'unverified product claims or unsupported promises',
+    'personal rants or dunking on individuals',
+    'speculative market predictions stated as fact',
+    'promotional spam or engagement bait',
+  ],
+  typicalLengthChars: { min: 130, max: 260 },
+  vocabularyRules: [
+    'No em dashes or en dashes',
+    'Never use "It\'s not X, it\'s Y" or "Stop X. Start Y."',
+    'No AI clichés: unlock, seamless, game-changer, elevate, leverage, deep dive',
+    'Put app.setova.xyz in +15m self-reply, never in tweet 1',
+    'Zero hashtags, 0-1 emoji max',
+  ],
+  productKnowledge: VERIFIED_SETOVA_PRODUCT_FACTS,
+  audienceProfile: 'Individual crypto and stock investors, AI power users, and DeFi portfolio managers.',
+  engagementGoals: ['product clarity', 'bookmarks', 'profile clicks', 'trust in non-custodial flow'],
+  historicalWinners: [],
+};
+
+export function resolveDefaultDbPath(): string {
+  const fromEnv = process.env.X_GROWTH_DB_PATH?.trim();
+  if (fromEnv) return fromEnv;
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(here, '../../.state/growth.db');
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function newId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export class GrowthStore {
+  readonly db: DatabaseSync;
+  readonly dbPath: string;
+
+  constructor(dbPath = resolveDefaultDbPath()) {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    if (dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.migrate();
+    this.ensureDefaultAccounts();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS social_accounts (
+        id TEXT PRIMARY KEY,
+        platform TEXT NOT NULL DEFAULT 'x',
+        handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        account_type TEXT NOT NULL CHECK(account_type IN ('personal', 'brand')),
+        display_name TEXT NOT NULL,
+        voice_profile_json TEXT NOT NULL,
+        watchlist_json TEXT NOT NULL DEFAULT '[]',
+        connected_integration_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaigns (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('draft', 'active', 'paused', 'completed', 'archived')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_posts (
+        id TEXT PRIMARY KEY,
+        campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        day_number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        content_pillar TEXT NOT NULL,
+        hook_code TEXT,
+        flexible_timing INTEGER NOT NULL DEFAULT 0,
+        media_urls_json TEXT NOT NULL DEFAULT '[]',
+        scheduled_at TEXT,
+        published_at TEXT,
+        postiz_post_id TEXT,
+        status TEXT NOT NULL CHECK(status IN ('idea', 'draft', 'needs_review', 'approved', 'scheduled', 'published', 'failed', 'archived')),
+        audit_status TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_campaign_posts_campaign ON campaign_posts(campaign_id, day_number);
+      CREATE INDEX IF NOT EXISTS idx_campaign_posts_status ON campaign_posts(status);
+
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        source_post_id TEXT NOT NULL,
+        parent_post_id TEXT,
+        parent_post_text TEXT,
+        author_handle TEXT NOT NULL,
+        author_followers INTEGER NOT NULL DEFAULT 0,
+        original_post_url TEXT NOT NULL,
+        original_post_text TEXT NOT NULL,
+        conversation_type TEXT NOT NULL CHECK(conversation_type IN ('outbound', 'inbound_reply', 'inbound_mention')),
+        inbound_category TEXT,
+        inbound_relevance TEXT,
+        priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('high', 'normal', 'low')),
+        topic TEXT,
+        relevance_score REAL NOT NULL DEFAULT 0,
+        score_breakdown_json TEXT NOT NULL DEFAULT '{}',
+        why_relevant TEXT,
+        status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new', 'saved', 'copied', 'published', 'skipped', 'remind_later')),
+        remind_at TEXT,
+        discovered_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(social_account_id, source_post_id, conversation_type)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_conversations_type_status ON conversations(conversation_type, status, relevance_score DESC);
+
+      CREATE TABLE IF NOT EXISTS reply_suggestions (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        suggested_text TEXT NOT NULL,
+        alternative_suggestions_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'copied', 'published', 'skipped')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(conversation_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        telegram_message_id TEXT,
+        notification_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'sent' CHECK(status IN ('sent', 'acknowledged', 'failed')),
+        sent_at TEXT NOT NULL,
+        UNIQUE(conversation_id, notification_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS engagement_metrics (
+        id TEXT PRIMARY KEY,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        post_id TEXT NOT NULL,
+        impressions INTEGER NOT NULL DEFAULT 0,
+        likes INTEGER NOT NULL DEFAULT 0,
+        replies INTEGER NOT NULL DEFAULT 0,
+        reposts INTEGER NOT NULL DEFAULT 0,
+        quotes INTEGER NOT NULL DEFAULT 0,
+        bookmarks INTEGER NOT NULL DEFAULT 0,
+        profile_visits INTEGER NOT NULL DEFAULT 0,
+        followers_count INTEGER NOT NULL DEFAULT 0,
+        collected_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_metrics_account_collected ON engagement_metrics(social_account_id, collected_at DESC);
+
+      CREATE TABLE IF NOT EXISTS sync_cursors (
+        cursor_key TEXT PRIMARY KEY,
+        last_seen_at TEXT,
+        last_seen_id TEXT,
+        last_success_at TEXT,
+        last_error TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS system_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS media_assets (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        source_url TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS people (
+        handle TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL DEFAULT '',
+        followers INTEGER NOT NULL DEFAULT 0,
+        is_mutual INTEGER NOT NULL DEFAULT 0,
+        warmth_tier TEXT NOT NULL DEFAULT 'stranger' CHECK(warmth_tier IN ('stranger', 'engaged', 'warm', 'mutual', 'advocate', 'vip')),
+        our_replies_count INTEGER NOT NULL DEFAULT 0,
+        their_replies_count INTEGER NOT NULL DEFAULT 0,
+        reply_back_rate REAL NOT NULL DEFAULT 0,
+        topics_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        last_interacted_at TEXT,
+        cooldown_until TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_people_warmth ON people(warmth_tier, reply_back_rate DESC, last_interacted_at DESC);
+
+      CREATE TABLE IF NOT EXISTS conversation_turns (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        thread_root_post_id TEXT,
+        turn_number INTEGER NOT NULL,
+        speaker TEXT NOT NULL CHECK(speaker IN ('them', 'us')),
+        post_id TEXT,
+        author_handle TEXT NOT NULL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(conversation_id, turn_number)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_turns_conv ON conversation_turns(conversation_id, turn_number ASC);
+      CREATE INDEX IF NOT EXISTS idx_turns_root ON conversation_turns(thread_root_post_id, turn_number ASC);
+      CREATE INDEX IF NOT EXISTS idx_turns_author ON conversation_turns(author_handle, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS dispatch_queue (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        action_type TEXT NOT NULL CHECK(action_type IN ('reply', 'quote_tweet')),
+        target_post_id TEXT NOT NULL,
+        target_post_url TEXT NOT NULL,
+        reply_text TEXT NOT NULL,
+        approved_by TEXT NOT NULL CHECK(approved_by IN ('telegram', 'mcp')),
+        approved_at TEXT NOT NULL,
+        scheduled_send_at TEXT NOT NULL,
+        sent_at TEXT,
+        sent_post_id TEXT,
+        status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'sending', 'sent', 'failed', 'cancelled', 'needs_manual_post')),
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(conversation_id, action_type)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dispatch_status_due ON dispatch_queue(status, scheduled_send_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_dispatch_account_sent ON dispatch_queue(social_account_id, sent_at DESC);
+
+      CREATE TABLE IF NOT EXISTS performance_feedback (
+        id TEXT PRIMARY KEY,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        source_type TEXT NOT NULL CHECK(source_type IN ('campaign_post', 'outbound_reply', 'inbound_reply')),
+        source_id TEXT NOT NULL,
+        post_id TEXT,
+        hook_code TEXT,
+        content_pillar TEXT,
+        target_author_handle TEXT,
+        author_replied_back INTEGER NOT NULL DEFAULT 0,
+        bookmarks INTEGER NOT NULL DEFAULT 0,
+        replies INTEGER NOT NULL DEFAULT 0,
+        quotes INTEGER NOT NULL DEFAULT 0,
+        impressions INTEGER NOT NULL DEFAULT 0,
+        profile_clicks INTEGER NOT NULL DEFAULT 0,
+        phoenix_score REAL NOT NULL DEFAULT 0,
+        measured_at TEXT NOT NULL,
+        UNIQUE(social_account_id, source_type, source_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_feedback_account_score ON performance_feedback(social_account_id, phoenix_score DESC);
+    `);
+
+    // Safe additive column migrations for existing SQLite volumes
+    const convCols = this.db
+      .prepare('PRAGMA table_info(conversations)')
+      .all() as Array<{ name?: string }>;
+    if (!convCols.some((c) => c.name === 'inbound_relevance')) {
+      this.db.exec('ALTER TABLE conversations ADD COLUMN inbound_relevance TEXT');
+    }
+    if (!convCols.some((c) => c.name === 'recommended_action')) {
+      this.db.exec('ALTER TABLE conversations ADD COLUMN recommended_action TEXT');
+    }
+  }
+
+  private ensureDefaultAccounts(): void {
+    const existing = this.listAccounts();
+    const byHandle = new Set(existing.map((a) => a.handle.toLowerCase()));
+    if (!byHandle.has('samywalters')) {
+      this.upsertAccount({
+        handle: 'samywalters',
+        accountType: 'personal',
+        displayName: 'Sam Shariat (@samywalters)',
+        voiceProfile: DEFAULT_PERSONAL_VOICE,
+        watchlist: [...DEFAULT_REPLY_LIST_HANDLES],
+      });
+    }
+    if (!byHandle.has('setova_xyz')) {
+      this.upsertAccount({
+        handle: 'setova_xyz',
+        accountType: 'brand',
+        displayName: 'Setova (@setova_xyz)',
+        voiceProfile: DEFAULT_BRAND_VOICE,
+        watchlist: [...DEFAULT_REPLY_LIST_HANDLES],
+      });
+    }
+  }
+
+  // ---- System settings ----
+
+  getSetting(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM system_settings WHERE key = ?')
+      .get(key) as { value?: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setSetting(key: string, value: string): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(key, value, ts);
+  }
+
+  isNotificationsPaused(): boolean {
+    return this.getSetting('notifications_paused') === '1';
+  }
+
+  setNotificationsPaused(paused: boolean): void {
+    this.setSetting('notifications_paused', paused ? '1' : '0');
+  }
+
+  getRankingWeights(): RankingWeights {
+    const raw = this.getSetting('ranking_weights');
+    return { ...DEFAULT_RANKING_WEIGHTS, ...safeJsonParse<Partial<RankingWeights>>(raw, {}) };
+  }
+
+  setRankingWeights(weights: Partial<RankingWeights>): RankingWeights {
+    const merged: RankingWeights = { ...this.getRankingWeights(), ...weights };
+    this.setSetting('ranking_weights', JSON.stringify(merged));
+    return merged;
+  }
+
+  // ---- Social Accounts ----
+
+  private mapAccountRow(row: Record<string, unknown>): SocialAccountRecord {
+    return {
+      id: String(row.id),
+      platform: 'x',
+      handle: String(row.handle),
+      accountType: row.account_type as AccountType,
+      displayName: String(row.display_name),
+      voiceProfile: safeJsonParse<PersistentVoiceProfile>(
+        String(row.voice_profile_json),
+        row.account_type === 'brand' ? DEFAULT_BRAND_VOICE : DEFAULT_PERSONAL_VOICE,
+      ),
+      watchlist: safeJsonParse<string[]>(String(row.watchlist_json), []),
+      connectedIntegrationId: row.connected_integration_id ? String(row.connected_integration_id) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listAccounts(): SocialAccountRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM social_accounts ORDER BY account_type ASC, handle ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapAccountRow(r));
+  }
+
+  getAccountByHandle(rawHandle: string): SocialAccountRecord | null {
+    const handle = cleanXHandle(rawHandle);
+    const row = this.db
+      .prepare('SELECT * FROM social_accounts WHERE LOWER(handle) = LOWER(?)')
+      .get(handle) as Record<string, unknown> | undefined;
+    return row ? this.mapAccountRow(row) : null;
+  }
+
+  getAccountById(id: string): SocialAccountRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM social_accounts WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapAccountRow(row) : null;
+  }
+
+  upsertAccount(input: {
+    handle: string;
+    accountType?: AccountType;
+    displayName?: string;
+    voiceProfile?: Partial<PersistentVoiceProfile>;
+    watchlist?: string[];
+    connectedIntegrationId?: string | null;
+  }): SocialAccountRecord {
+    const handle = cleanXHandle(input.handle);
+    const existing = this.getAccountByHandle(handle);
+    const ts = nowIso();
+
+    if (existing) {
+      const accountType = input.accountType ?? existing.accountType;
+      const mergedVoice: PersistentVoiceProfile = {
+        ...existing.voiceProfile,
+        ...(input.voiceProfile ?? {}),
+      };
+      const watchlist = input.watchlist
+        ? Array.from(new Set(input.watchlist.map(cleanXHandle).filter(Boolean)))
+        : existing.watchlist;
+      const integrationId =
+        input.connectedIntegrationId !== undefined
+          ? input.connectedIntegrationId
+          : existing.connectedIntegrationId;
+
+      this.db
+        .prepare(
+          `UPDATE social_accounts
+           SET account_type = ?, display_name = ?, voice_profile_json = ?, watchlist_json = ?,
+               connected_integration_id = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          accountType,
+          input.displayName ?? existing.displayName,
+          JSON.stringify(mergedVoice),
+          JSON.stringify(watchlist),
+          integrationId,
+          ts,
+          existing.id,
+        );
+      return this.getAccountById(existing.id)!;
+    }
+
+    const accountType = input.accountType ?? 'personal';
+    const baseVoice = accountType === 'brand' ? DEFAULT_BRAND_VOICE : DEFAULT_PERSONAL_VOICE;
+    const id = newId('acct');
+    const watchlist = Array.from(
+      new Set((input.watchlist ?? [...DEFAULT_REPLY_LIST_HANDLES]).map(cleanXHandle).filter(Boolean)),
+    );
+    this.db
+      .prepare(
+        `INSERT INTO social_accounts
+         (id, platform, handle, account_type, display_name, voice_profile_json, watchlist_json, connected_integration_id, created_at, updated_at)
+         VALUES (?, 'x', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        handle,
+        accountType,
+        input.displayName ?? `@${handle}`,
+        JSON.stringify({ ...baseVoice, ...(input.voiceProfile ?? {}) }),
+        JSON.stringify(watchlist),
+        input.connectedIntegrationId ?? null,
+        ts,
+        ts,
+      );
+    return this.getAccountById(id)!;
+  }
+
+  // ---- Campaigns & Campaign Posts ----
+
+  createCampaign(input: {
+    name: string;
+    startDate: string;
+    endDate: string;
+    status?: CampaignStatus;
+  }): CampaignRecord {
+    const id = newId('camp');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO campaigns (id, name, start_date, end_date, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.name, input.startDate, input.endDate, input.status ?? 'draft', ts, ts);
+    return this.getCampaign(id)!;
+  }
+
+  getCampaign(id: string): CampaignRecord | null {
+    const row = this.db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      startDate: String(row.start_date),
+      endDate: String(row.end_date),
+      status: row.status as CampaignStatus,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listCampaigns(): CampaignRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM campaigns ORDER BY created_at DESC')
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      startDate: String(row.start_date),
+      endDate: String(row.end_date),
+      status: row.status as CampaignStatus,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  private mapCampaignPostRow(row: Record<string, unknown>): CampaignPostRecord {
+    return {
+      id: String(row.id),
+      campaignId: String(row.campaign_id),
+      socialAccountId: String(row.social_account_id),
+      accountHandle: `@${String(row.handle)}`,
+      accountType: row.account_type as AccountType,
+      dayNumber: Number(row.day_number),
+      title: String(row.title),
+      content: String(row.content),
+      contentPillar: row.content_pillar as ContentPillar,
+      hookCode: row.hook_code ? String(row.hook_code) : null,
+      flexibleTiming: Number(row.flexible_timing) === 1,
+      mediaUrls: safeJsonParse<string[]>(String(row.media_urls_json), []),
+      scheduledAt: row.scheduled_at ? String(row.scheduled_at) : null,
+      publishedAt: row.published_at ? String(row.published_at) : null,
+      postizPostId: row.postiz_post_id ? String(row.postiz_post_id) : null,
+      status: row.status as CampaignPostStatus,
+      auditStatus: row.audit_status ? String(row.audit_status) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  insertCampaignPost(input: {
+    campaignId: string;
+    socialAccountId: string;
+    dayNumber: number;
+    title: string;
+    content: string;
+    contentPillar: ContentPillar;
+    hookCode?: string | null;
+    flexibleTiming?: boolean;
+    mediaUrls?: string[];
+    scheduledAt?: string | null;
+    status?: CampaignPostStatus;
+    auditStatus?: string | null;
+  }): CampaignPostRecord {
+    const id = newId('cpost');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO campaign_posts
+         (id, campaign_id, social_account_id, day_number, title, content, content_pillar, hook_code, flexible_timing, media_urls_json, scheduled_at, status, audit_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.campaignId,
+        input.socialAccountId,
+        input.dayNumber,
+        input.title,
+        input.content,
+        input.contentPillar,
+        input.hookCode ?? null,
+        input.flexibleTiming ? 1 : 0,
+        JSON.stringify(input.mediaUrls ?? []),
+        input.scheduledAt ?? null,
+        input.status ?? 'idea',
+        input.auditStatus ?? null,
+        ts,
+        ts,
+      );
+    return this.getCampaignPost(id)!;
+  }
+
+  getCampaignPost(id: string): CampaignPostRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT cp.*, sa.handle, sa.account_type
+         FROM campaign_posts cp
+         JOIN social_accounts sa ON sa.id = cp.social_account_id
+         WHERE cp.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapCampaignPostRow(row) : null;
+  }
+
+  listCampaignPosts(filter?: {
+    campaignId?: string;
+    handle?: string;
+    status?: CampaignPostStatus;
+    pillar?: ContentPillar;
+  }): CampaignPostRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.campaignId) {
+      where.push('cp.campaign_id = ?');
+      args.push(filter.campaignId);
+    }
+    if (filter?.handle) {
+      where.push('LOWER(sa.handle) = LOWER(?)');
+      args.push(cleanXHandle(filter.handle));
+    }
+    if (filter?.status) {
+      where.push('cp.status = ?');
+      args.push(filter.status);
+    }
+    if (filter?.pillar) {
+      where.push('cp.content_pillar = ?');
+      args.push(filter.pillar);
+    }
+    const sql = `
+      SELECT cp.*, sa.handle, sa.account_type
+      FROM campaign_posts cp
+      JOIN social_accounts sa ON sa.id = cp.social_account_id
+      ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY cp.day_number ASC, cp.created_at ASC
+    `;
+    const rows = this.db.prepare(sql).all(...args) as Record<string, unknown>[];
+    return rows.map((r) => this.mapCampaignPostRow(r));
+  }
+
+  updateCampaignPost(
+    id: string,
+    patch: {
+      title?: string;
+      content?: string;
+      hookCode?: string | null;
+      mediaUrls?: string[];
+      scheduledAt?: string | null;
+      publishedAt?: string | null;
+      postizPostId?: string | null;
+      status?: CampaignPostStatus;
+      auditStatus?: string | null;
+      lastError?: string | null;
+    },
+  ): CampaignPostRecord | null {
+    const existing = this.getCampaignPost(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE campaign_posts
+         SET title = ?, content = ?, hook_code = ?, media_urls_json = ?, scheduled_at = ?,
+             published_at = ?, postiz_post_id = ?, status = ?, audit_status = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.title ?? existing.title,
+        patch.content ?? existing.content,
+        patch.hookCode !== undefined ? patch.hookCode : existing.hookCode,
+        JSON.stringify(patch.mediaUrls ?? existing.mediaUrls),
+        patch.scheduledAt !== undefined ? patch.scheduledAt : existing.scheduledAt,
+        patch.publishedAt !== undefined ? patch.publishedAt : existing.publishedAt,
+        patch.postizPostId !== undefined ? patch.postizPostId : existing.postizPostId,
+        patch.status ?? existing.status,
+        patch.auditStatus !== undefined ? patch.auditStatus : existing.auditStatus,
+        patch.lastError !== undefined ? patch.lastError : existing.lastError,
+        ts,
+        id,
+      );
+    return this.getCampaignPost(id);
+  }
+
+  // ---- Conversations & Reply Suggestions ----
+
+  private mapSuggestionRow(row: Record<string, unknown>): ReplySuggestionRecord {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      socialAccountId: String(row.social_account_id),
+      suggestedText: String(row.suggested_text),
+      alternativeSuggestions: safeJsonParse<ReplyOption[]>(
+        String(row.alternative_suggestions_json),
+        [],
+      ),
+      status: row.status as ReplySuggestionRecord['status'],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private mapConversationRow(row: Record<string, unknown>): ConversationRecord {
+    return {
+      id: String(row.id),
+      socialAccountId: String(row.social_account_id),
+      accountHandle: `@${String(row.account_handle)}`,
+      sourcePostId: String(row.source_post_id),
+      parentPostId: row.parent_post_id ? String(row.parent_post_id) : null,
+      parentPostText: row.parent_post_text ? String(row.parent_post_text) : null,
+      authorHandle: String(row.author_handle),
+      authorFollowers: Number(row.author_followers) || 0,
+      originalPostUrl: String(row.original_post_url),
+      originalPostText: String(row.original_post_text),
+      conversationType: row.conversation_type as ConversationType,
+      inboundCategory: row.inbound_category ? (row.inbound_category as InboundCategory) : null,
+      inboundRelevance: row.inbound_relevance
+        ? (row.inbound_relevance as InboundRelevanceClass)
+        : null,
+      recommendedAction: row.recommended_action
+        ? (row.recommended_action as 'reply' | 'quote_tweet' | 'skip')
+        : null,
+      priority: (row.priority as ConversationRecord['priority']) ?? 'normal',
+      topic: row.topic ? String(row.topic) : null,
+      relevanceScore: Number(row.relevance_score) || 0,
+      scoreBreakdown: safeJsonParse<Record<string, number>>(String(row.score_breakdown_json), {}),
+      whyRelevant: row.why_relevant ? String(row.why_relevant) : null,
+      status: row.status as ConversationStatus,
+      remindAt: row.remind_at ? String(row.remind_at) : null,
+      discoveredAt: String(row.discovered_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertConversation(input: {
+    socialAccountId: string;
+    sourcePostId: string;
+    parentPostId?: string | null;
+    parentPostText?: string | null;
+    authorHandle: string;
+    authorFollowers?: number;
+    originalPostUrl: string;
+    originalPostText: string;
+    conversationType: ConversationType;
+    inboundCategory?: InboundCategory | null;
+    inboundRelevance?: InboundRelevanceClass | null;
+    recommendedAction?: 'reply' | 'quote_tweet' | 'skip' | null;
+    priority?: 'high' | 'normal' | 'low';
+    topic?: string | null;
+    relevanceScore: number;
+    scoreBreakdown?: Record<string, number>;
+    whyRelevant?: string | null;
+  }): { record: ConversationRecord; inserted: boolean } {
+    const existing = this.db
+      .prepare(
+        `SELECT id FROM conversations
+         WHERE social_account_id = ? AND source_post_id = ? AND conversation_type = ?`,
+      )
+      .get(input.socialAccountId, input.sourcePostId, input.conversationType) as
+      | { id?: string }
+      | undefined;
+
+    if (existing?.id) {
+      return { record: this.getConversation(existing.id)!, inserted: false };
+    }
+
+    const id = newId('conv');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO conversations
+         (id, social_account_id, source_post_id, parent_post_id, parent_post_text, author_handle, author_followers,
+          original_post_url, original_post_text, conversation_type, inbound_category, inbound_relevance, recommended_action, priority, topic, relevance_score,
+          score_breakdown_json, why_relevant, status, discovered_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
+      )
+      .run(
+        id,
+        input.socialAccountId,
+        input.sourcePostId,
+        input.parentPostId ?? null,
+        input.parentPostText ?? null,
+        cleanXHandle(input.authorHandle),
+        input.authorFollowers ?? 0,
+        input.originalPostUrl,
+        input.originalPostText,
+        input.conversationType,
+        input.inboundCategory ?? null,
+        input.inboundRelevance ?? null,
+        input.recommendedAction ?? null,
+        input.priority ?? 'normal',
+        input.topic ?? null,
+        input.relevanceScore,
+        JSON.stringify(input.scoreBreakdown ?? {}),
+        input.whyRelevant ?? null,
+        ts,
+        ts,
+      );
+    return { record: this.getConversation(id)!, inserted: true };
+  }
+
+  getConversation(id: string): ConversationRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT c.*, sa.handle AS account_handle
+         FROM conversations c
+         JOIN social_accounts sa ON sa.id = c.social_account_id
+         WHERE c.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const conv = this.mapConversationRow(row);
+    const sugRow = this.db
+      .prepare('SELECT * FROM reply_suggestions WHERE conversation_id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    conv.suggestion = sugRow ? this.mapSuggestionRow(sugRow) : null;
+    return conv;
+  }
+
+  upsertReplySuggestion(input: {
+    conversationId: string;
+    socialAccountId: string;
+    suggestedText: string;
+    alternativeSuggestions: ReplyOption[];
+    status?: ReplySuggestionRecord['status'];
+  }): ReplySuggestionRecord {
+    const ts = nowIso();
+    const existing = this.db
+      .prepare('SELECT id FROM reply_suggestions WHERE conversation_id = ?')
+      .get(input.conversationId) as { id?: string } | undefined;
+
+    if (existing?.id) {
+      this.db
+        .prepare(
+          `UPDATE reply_suggestions
+           SET suggested_text = ?, alternative_suggestions_json = ?, status = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.suggestedText,
+          JSON.stringify(input.alternativeSuggestions),
+          input.status ?? 'pending',
+          ts,
+          existing.id,
+        );
+      const row = this.db
+        .prepare('SELECT * FROM reply_suggestions WHERE id = ?')
+        .get(existing.id) as Record<string, unknown>;
+      return this.mapSuggestionRow(row);
+    }
+
+    const id = newId('rsug');
+    this.db
+      .prepare(
+        `INSERT INTO reply_suggestions
+         (id, conversation_id, social_account_id, suggested_text, alternative_suggestions_json, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.socialAccountId,
+        input.suggestedText,
+        JSON.stringify(input.alternativeSuggestions),
+        input.status ?? 'pending',
+        ts,
+        ts,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM reply_suggestions WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    return this.mapSuggestionRow(row);
+  }
+
+  listConversations(filter?: {
+    conversationType?: ConversationType | ConversationType[];
+    handle?: string;
+    status?: ConversationStatus | ConversationStatus[];
+    priority?: 'high' | 'normal' | 'low';
+    limit?: number;
+  }): ConversationRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+
+    if (filter?.conversationType) {
+      const types = Array.isArray(filter.conversationType)
+        ? filter.conversationType
+        : [filter.conversationType];
+      where.push(`c.conversation_type IN (${types.map(() => '?').join(', ')})`);
+      args.push(...types);
+    }
+    if (filter?.handle) {
+      where.push('LOWER(sa.handle) = LOWER(?)');
+      args.push(cleanXHandle(filter.handle));
+    }
+    if (filter?.status) {
+      const statuses = Array.isArray(filter.status) ? filter.status : [filter.status];
+      where.push(`c.status IN (${statuses.map(() => '?').join(', ')})`);
+      args.push(...statuses);
+    }
+    if (filter?.priority) {
+      where.push('c.priority = ?');
+      args.push(filter.priority);
+    }
+
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 30));
+    const sql = `
+      SELECT c.*, sa.handle AS account_handle
+      FROM conversations c
+      JOIN social_accounts sa ON sa.id = c.social_account_id
+      ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY
+        CASE c.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
+        c.relevance_score DESC,
+        c.discovered_at DESC
+      LIMIT ?
+    `;
+    const rows = this.db.prepare(sql).all(...args, limit) as Record<string, unknown>[];
+    return rows.map((r) => {
+      const conv = this.mapConversationRow(r);
+      const sugRow = this.db
+        .prepare('SELECT * FROM reply_suggestions WHERE conversation_id = ?')
+        .get(conv.id) as Record<string, unknown> | undefined;
+      conv.suggestion = sugRow ? this.mapSuggestionRow(sugRow) : null;
+      return conv;
+    });
+  }
+
+  updateConversationStatus(
+    id: string,
+    status: ConversationStatus,
+    options?: { remindAt?: string | null; editedSuggestionText?: string },
+  ): ConversationRecord | null {
+    const existing = this.getConversation(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare('UPDATE conversations SET status = ?, remind_at = ?, updated_at = ? WHERE id = ?')
+      .run(status, options?.remindAt ?? existing.remindAt, ts, id);
+
+    if (options?.editedSuggestionText && existing.suggestion) {
+      this.db
+        .prepare('UPDATE reply_suggestions SET suggested_text = ?, updated_at = ? WHERE conversation_id = ?')
+        .run(options.editedSuggestionText, ts, id);
+    }
+    if (status === 'copied' || status === 'published' || status === 'skipped') {
+      this.db
+        .prepare('UPDATE reply_suggestions SET status = ?, updated_at = ? WHERE conversation_id = ?')
+        .run(status, ts, id);
+    }
+
+    // Record CRM + multi-turn history whenever Sam marks a reply as published manually
+    if (status === 'published' && existing.status !== 'published') {
+      const sentText = options?.editedSuggestionText ?? existing.suggestion?.suggestedText ?? '';
+      if (sentText) {
+        this.appendConversationTurn({
+          conversationId: existing.id,
+          threadRootPostId: existing.parentPostId ?? existing.sourcePostId,
+          speaker: 'us',
+          postId: null,
+          authorHandle: cleanXHandle(existing.accountHandle),
+          text: sentText,
+        });
+      }
+      this.recordPersonInteraction({
+        handle: existing.authorHandle,
+        followers: existing.authorFollowers,
+        direction: 'outbound_sent',
+        topic: existing.topic ?? undefined,
+        cooldownHours: 48,
+      });
+    }
+    return this.getConversation(id);
+  }
+
+  // ---- Notifications & Dedup ----
+
+  hasNotificationBeenSent(conversationId: string, notificationType: string): boolean {
+    const row = this.db
+      .prepare('SELECT id FROM notifications WHERE conversation_id = ? AND notification_type = ?')
+      .get(conversationId, notificationType) as { id?: string } | undefined;
+    return Boolean(row?.id);
+  }
+
+  recordNotification(input: {
+    conversationId: string;
+    telegramMessageId?: string | null;
+    notificationType: string;
+    status?: NotificationRecord['status'];
+  }): NotificationRecord {
+    const id = newId('notif');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO notifications (id, conversation_id, telegram_message_id, notification_type, status, sent_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_id, notification_type)
+         DO UPDATE SET telegram_message_id = excluded.telegram_message_id, status = excluded.status, sent_at = excluded.sent_at`,
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.telegramMessageId ?? null,
+        input.notificationType,
+        input.status ?? 'sent',
+        ts,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM notifications WHERE conversation_id = ? AND notification_type = ?')
+      .get(input.conversationId, input.notificationType) as Record<string, unknown>;
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      telegramMessageId: row.telegram_message_id ? String(row.telegram_message_id) : null,
+      notificationType: String(row.notification_type),
+      status: row.status as NotificationRecord['status'],
+      sentAt: String(row.sent_at),
+    };
+  }
+
+  // ---- Engagement Metrics ----
+
+  recordEngagementMetric(input: {
+    socialAccountId: string;
+    postId: string;
+    impressions?: number;
+    likes?: number;
+    replies?: number;
+    reposts?: number;
+    quotes?: number;
+    bookmarks?: number;
+    profileVisits?: number;
+    followersCount?: number;
+    collectedAt?: string;
+  }): EngagementMetricRecord {
+    const id = newId('met');
+    const ts = input.collectedAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO engagement_metrics
+         (id, social_account_id, post_id, impressions, likes, replies, reposts, quotes, bookmarks, profile_visits, followers_count, collected_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.socialAccountId,
+        input.postId,
+        input.impressions ?? 0,
+        input.likes ?? 0,
+        input.replies ?? 0,
+        input.reposts ?? 0,
+        input.quotes ?? 0,
+        input.bookmarks ?? 0,
+        input.profileVisits ?? 0,
+        input.followersCount ?? 0,
+        ts,
+      );
+    return {
+      id,
+      socialAccountId: input.socialAccountId,
+      postId: input.postId,
+      impressions: input.impressions ?? 0,
+      likes: input.likes ?? 0,
+      replies: input.replies ?? 0,
+      reposts: input.reposts ?? 0,
+      quotes: input.quotes ?? 0,
+      bookmarks: input.bookmarks ?? 0,
+      profileVisits: input.profileVisits ?? 0,
+      followersCount: input.followersCount ?? 0,
+      collectedAt: ts,
+    };
+  }
+
+  listLatestMetricsByAccount(socialAccountId: string): EngagementMetricRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT em.*
+         FROM engagement_metrics em
+         INNER JOIN (
+           SELECT post_id, MAX(collected_at) AS max_ts
+           FROM engagement_metrics
+           WHERE social_account_id = ?
+           GROUP BY post_id
+         ) latest ON latest.post_id = em.post_id AND latest.max_ts = em.collected_at
+         WHERE em.social_account_id = ?
+         ORDER BY em.collected_at DESC`,
+      )
+      .all(socialAccountId, socialAccountId) as Record<string, unknown>[];
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      socialAccountId: String(r.social_account_id),
+      postId: String(r.post_id),
+      impressions: Number(r.impressions) || 0,
+      likes: Number(r.likes) || 0,
+      replies: Number(r.replies) || 0,
+      reposts: Number(r.reposts) || 0,
+      quotes: Number(r.quotes) || 0,
+      bookmarks: Number(r.bookmarks) || 0,
+      profileVisits: Number(r.profile_visits) || 0,
+      followersCount: Number(r.followers_count) || 0,
+      collectedAt: String(r.collected_at),
+    }));
+  }
+
+  // ---- Sync Cursors & Failure Tracking (never confuse error with empty result) ----
+
+  getCursor(cursorKey: string): SyncCursorRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM sync_cursors WHERE cursor_key = ?')
+      .get(cursorKey) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      cursorKey: String(row.cursor_key),
+      lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+      lastSeenId: row.last_seen_id ? String(row.last_seen_id) : null,
+      lastSuccessAt: row.last_success_at ? String(row.last_success_at) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      consecutiveFailures: Number(row.consecutive_failures) || 0,
+    };
+  }
+
+  markCursorSuccess(cursorKey: string, lastSeenAt: string, lastSeenId?: string | null): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO sync_cursors (cursor_key, last_seen_at, last_seen_id, last_success_at, last_error, consecutive_failures)
+         VALUES (?, ?, ?, ?, NULL, 0)
+         ON CONFLICT(cursor_key)
+         DO UPDATE SET last_seen_at = excluded.last_seen_at,
+                       last_seen_id = COALESCE(excluded.last_seen_id, sync_cursors.last_seen_id),
+                       last_success_at = excluded.last_success_at,
+                       last_error = NULL,
+                       consecutive_failures = 0`,
+      )
+      .run(cursorKey, lastSeenAt, lastSeenId ?? null, ts);
+  }
+
+  markCursorFailure(cursorKey: string, errorMessage: string): void {
+    const existing = this.getCursor(cursorKey);
+    const failures = (existing?.consecutiveFailures ?? 0) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO sync_cursors (cursor_key, last_seen_at, last_seen_id, last_success_at, last_error, consecutive_failures)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(cursor_key)
+         DO UPDATE SET last_error = excluded.last_error,
+                       consecutive_failures = excluded.consecutive_failures`,
+      )
+      .run(
+        cursorKey,
+        existing?.lastSeenAt ?? null,
+        existing?.lastSeenId ?? null,
+        existing?.lastSuccessAt ?? null,
+        errorMessage.slice(0, 400),
+        failures,
+      );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Uploaded Postiz Media Assets (tracks Postiz {id, path} for MediaDto)
+  // ---------------------------------------------------------------------------
+  upsertMediaAsset(input: {
+    id: string;
+    path: string;
+    name: string;
+    sourceUrl?: string | null;
+  }): MediaAssetRecord {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO media_assets (id, path, name, source_url, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(path)
+         DO UPDATE SET id = excluded.id,
+                       name = excluded.name,
+                       source_url = COALESCE(excluded.source_url, media_assets.source_url)`,
+      )
+      .run(input.id, input.path, input.name, input.sourceUrl ?? null, ts);
+    return this.getMediaAssetByPath(input.path)!;
+  }
+
+  getMediaAssetByPath(mediaPath: string): MediaAssetRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM media_assets WHERE path = ?')
+      .get(mediaPath) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      path: String(row.path),
+      name: String(row.name),
+      sourceUrl: row.source_url ? String(row.source_url) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listMediaAssets(limit = 50): MediaAssetRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM media_assets ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      path: String(row.path),
+      name: String(row.name),
+      sourceUrl: row.source_url ? String(row.source_url) : null,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Relationship CRM (`people`) & Multi-Turn Thread History (`conversation_turns`)
+  // ---------------------------------------------------------------------------
+
+  private mapPersonRow(row: Record<string, unknown>): PersonRecord {
+    return {
+      handle: String(row.handle),
+      displayName: String(row.display_name ?? ''),
+      followers: Number(row.followers) || 0,
+      isMutual: Boolean(row.is_mutual),
+      warmthTier: (row.warmth_tier as WarmthTier) ?? 'stranger',
+      ourRepliesCount: Number(row.our_replies_count) || 0,
+      theirRepliesCount: Number(row.their_replies_count) || 0,
+      replyBackRate: Number(row.reply_back_rate) || 0,
+      topics: safeJsonParse<string[]>(String(row.topics_json ?? '[]'), []),
+      notes: String(row.notes ?? ''),
+      lastInteractedAt: row.last_interacted_at ? String(row.last_interacted_at) : null,
+      cooldownUntil: row.cooldown_until ? String(row.cooldown_until) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private computeWarmthTier(params: {
+    existingTier?: WarmthTier;
+    explicitTier?: WarmthTier;
+    isMutual: boolean;
+    ourReplies: number;
+    theirReplies: number;
+  }): WarmthTier {
+    if (params.explicitTier) return params.explicitTier;
+    if (params.existingTier === 'vip') return 'vip';
+    if (params.theirReplies >= 3 && params.isMutual) return 'advocate';
+    if (params.isMutual) return 'mutual';
+    if (params.theirReplies >= 1 && params.ourReplies >= 1) return 'warm';
+    if (params.theirReplies >= 1 || params.ourReplies >= 1) return 'engaged';
+    return 'stranger';
+  }
+
+  getPerson(handle: string): PersonRecord | null {
+    const clean = cleanXHandle(handle).toLowerCase();
+    if (!clean) return null;
+    const row = this.db.prepare('SELECT * FROM people WHERE handle = ?').get(clean) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapPersonRow(row) : null;
+  }
+
+  upsertPerson(input: {
+    handle: string;
+    displayName?: string;
+    followers?: number;
+    isMutual?: boolean;
+    warmthTier?: WarmthTier;
+    ourRepliesCount?: number;
+    theirRepliesCount?: number;
+    topics?: string[];
+    notes?: string;
+    lastInteractedAt?: string | null;
+    cooldownUntil?: string | null;
+  }): PersonRecord {
+    const handle = cleanXHandle(input.handle).toLowerCase();
+    if (!handle) throw new Error('Invalid handle for CRM person.');
+    const existing = this.getPerson(handle);
+    const ts = nowIso();
+
+    const displayName = input.displayName !== undefined ? input.displayName : (existing?.displayName ?? '');
+    const followers = input.followers !== undefined && input.followers > 0
+      ? input.followers
+      : (existing?.followers ?? 0);
+    const isMutual = input.isMutual !== undefined ? input.isMutual : (existing?.isMutual ?? false);
+    const ourReplies = input.ourRepliesCount !== undefined ? input.ourRepliesCount : (existing?.ourRepliesCount ?? 0);
+    const theirReplies =
+      input.theirRepliesCount !== undefined ? input.theirRepliesCount : (existing?.theirRepliesCount ?? 0);
+    const replyBackRate =
+      ourReplies > 0
+        ? Math.min(1, Math.round((theirReplies / ourReplies) * 100) / 100)
+        : theirReplies > 0
+          ? 1
+          : 0;
+    const warmthTier = this.computeWarmthTier({
+      existingTier: existing?.warmthTier,
+      explicitTier: input.warmthTier,
+      isMutual,
+      ourReplies,
+      theirReplies,
+    });
+    const mergedTopics = [
+      ...new Set([...(existing?.topics ?? []), ...(input.topics ?? [])].map((t) => t.trim()).filter(Boolean)),
+    ].slice(0, 12);
+    const notes = input.notes !== undefined ? input.notes : (existing?.notes ?? '');
+    const lastInteractedAt =
+      input.lastInteractedAt !== undefined ? input.lastInteractedAt : (existing?.lastInteractedAt ?? null);
+    const cooldownUntil =
+      input.cooldownUntil !== undefined ? input.cooldownUntil : (existing?.cooldownUntil ?? null);
+
+    this.db
+      .prepare(
+        `INSERT INTO people
+         (handle, display_name, followers, is_mutual, warmth_tier, our_replies_count, their_replies_count,
+          reply_back_rate, topics_json, notes, last_interacted_at, cooldown_until, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(handle)
+         DO UPDATE SET display_name = excluded.display_name,
+                       followers = excluded.followers,
+                       is_mutual = excluded.is_mutual,
+                       warmth_tier = excluded.warmth_tier,
+                       our_replies_count = excluded.our_replies_count,
+                       their_replies_count = excluded.their_replies_count,
+                       reply_back_rate = excluded.reply_back_rate,
+                       topics_json = excluded.topics_json,
+                       notes = excluded.notes,
+                       last_interacted_at = excluded.last_interacted_at,
+                       cooldown_until = excluded.cooldown_until,
+                       updated_at = excluded.updated_at`,
+      )
+      .run(
+        handle,
+        displayName,
+        followers,
+        isMutual ? 1 : 0,
+        warmthTier,
+        ourReplies,
+        theirReplies,
+        replyBackRate,
+        JSON.stringify(mergedTopics),
+        notes,
+        lastInteractedAt,
+        cooldownUntil,
+        existing?.createdAt ?? ts,
+        ts,
+      );
+
+    return this.getPerson(handle)!;
+  }
+
+  recordPersonInteraction(input: {
+    handle: string;
+    displayName?: string;
+    followers?: number;
+    direction: 'outbound_sent' | 'inbound_received';
+    topic?: string;
+    cooldownHours?: number;
+    now?: Date;
+  }): PersonRecord {
+    const clean = cleanXHandle(input.handle).toLowerCase();
+    const existing = this.getPerson(clean);
+    const now = input.now ?? new Date();
+    const ourReplies = (existing?.ourRepliesCount ?? 0) + (input.direction === 'outbound_sent' ? 1 : 0);
+    const theirReplies = (existing?.theirRepliesCount ?? 0) + (input.direction === 'inbound_received' ? 1 : 0);
+    // Outbound reply sets 48h cooldown; inbound reply from them clears cooldown immediately so we can answer!
+    const cooldownUntil =
+      input.direction === 'outbound_sent'
+        ? new Date(now.getTime() + (input.cooldownHours ?? 48) * 3_600_000).toISOString()
+        : null;
+
+    return this.upsertPerson({
+      handle: clean,
+      displayName: input.displayName,
+      followers: input.followers,
+      ourRepliesCount: ourReplies,
+      theirRepliesCount: theirReplies,
+      topics: input.topic ? [input.topic] : undefined,
+      lastInteractedAt: now.toISOString(),
+      cooldownUntil,
+    });
+  }
+
+  listPeople(filter?: {
+    warmthTier?: WarmthTier;
+    mutualOnly?: boolean;
+    search?: string;
+    limit?: number;
+  }): PersonRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.warmthTier) {
+      where.push('warmth_tier = ?');
+      args.push(filter.warmthTier);
+    }
+    if (filter?.mutualOnly) {
+      where.push('is_mutual = 1');
+    }
+    if (filter?.search?.trim()) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      where.push('(LOWER(handle) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(notes) LIKE ? OR LOWER(topics_json) LIKE ?)');
+      args.push(q, q, q, q);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 40));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM people
+         ${whereSql}
+         ORDER BY
+           CASE warmth_tier
+             WHEN 'vip' THEN 6
+             WHEN 'advocate' THEN 5
+             WHEN 'mutual' THEN 4
+             WHEN 'warm' THEN 3
+             WHEN 'engaged' THEN 2
+             ELSE 1
+           END DESC,
+           their_replies_count DESC,
+           COALESCE(last_interacted_at, updated_at) DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPersonRow(r));
+  }
+
+  private mapTurnRow(row: Record<string, unknown>): ConversationTurnRecord {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      threadRootPostId: row.thread_root_post_id ? String(row.thread_root_post_id) : null,
+      turnNumber: Number(row.turn_number) || 1,
+      speaker: row.speaker === 'us' ? 'us' : 'them',
+      postId: row.post_id ? String(row.post_id) : null,
+      authorHandle: String(row.author_handle),
+      text: String(row.text),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  appendConversationTurn(input: {
+    conversationId: string;
+    threadRootPostId?: string | null;
+    speaker: 'them' | 'us';
+    postId?: string | null;
+    authorHandle: string;
+    text: string;
+    createdAt?: string;
+  }): ConversationTurnRecord {
+    // Deduplicate if same postId already recorded for this conversation
+    if (input.postId) {
+      const dup = this.db
+        .prepare('SELECT * FROM conversation_turns WHERE conversation_id = ? AND post_id = ?')
+        .get(input.conversationId, input.postId) as Record<string, unknown> | undefined;
+      if (dup) return this.mapTurnRow(dup);
+    }
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(turn_number), 0) AS max_turn FROM conversation_turns WHERE conversation_id = ?')
+      .get(input.conversationId) as { max_turn?: number };
+    const nextTurn = (Number(maxRow?.max_turn) || 0) + 1;
+    const id = newId('turn');
+    const ts = input.createdAt ?? nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO conversation_turns
+         (id, conversation_id, thread_root_post_id, turn_number, speaker, post_id, author_handle, text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.threadRootPostId ?? null,
+        nextTurn,
+        input.speaker,
+        input.postId ?? null,
+        cleanXHandle(input.authorHandle).toLowerCase(),
+        input.text,
+        ts,
+      );
+
+    const inserted = this.db.prepare('SELECT * FROM conversation_turns WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapTurnRow(inserted);
+  }
+
+  listConversationTurns(filter: {
+    conversationId?: string;
+    threadRootPostId?: string;
+    authorHandle?: string;
+    limit?: number;
+  }): ConversationTurnRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter.conversationId) {
+      where.push('conversation_id = ?');
+      args.push(filter.conversationId);
+    }
+    if (filter.threadRootPostId) {
+      where.push('thread_root_post_id = ?');
+      args.push(filter.threadRootPostId);
+    }
+    if (filter.authorHandle) {
+      where.push('LOWER(author_handle) = ?');
+      args.push(cleanXHandle(filter.authorHandle).toLowerCase());
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(100, Math.max(1, filter.limit ?? 30));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM conversation_turns
+         ${whereSql}
+         ORDER BY created_at ASC, turn_number ASC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTurnRow(r));
+  }
+
+  /**
+   * Finds recent thread turns involving a handle (or parent post ID) so multi-turn
+   * back-and-forth replies carry full context from previous turns.
+   */
+  findPriorThreadContext(handle: string, parentPostId?: string | null, limit = 8): ConversationTurnRecord[] {
+    if (parentPostId) {
+      const byRoot = this.db
+        .prepare(
+          `SELECT * FROM conversation_turns
+           WHERE thread_root_post_id = ? OR post_id = ?
+           ORDER BY created_at ASC, turn_number ASC
+           LIMIT ?`,
+        )
+        .all(parentPostId, parentPostId, limit) as Array<Record<string, unknown>>;
+      if (byRoot.length > 0) return byRoot.map((r) => this.mapTurnRow(r));
+    }
+    const clean = cleanXHandle(handle).toLowerCase();
+    if (!clean) return [];
+    const recentConv = this.db
+      .prepare(
+        `SELECT id FROM conversations
+         WHERE LOWER(author_handle) = ? AND status IN ('published', 'copied', 'new', 'saved')
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .get(clean) as { id?: string } | undefined;
+    if (!recentConv?.id) return [];
+    return this.listConversationTurns({ conversationId: recentConv.id, limit });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Human-Approved Jittered Dispatch Queue (`dispatch_queue`, Phase C)
+  // ---------------------------------------------------------------------------
+
+  private mapDispatchRow(row: Record<string, unknown>): DispatchQueueRecord {
+    return {
+      id: String(row.id),
+      conversationId: String(row.conversation_id),
+      socialAccountId: String(row.social_account_id),
+      accountHandle: `@${String(row.account_handle ?? '')}`,
+      actionType: row.action_type === 'quote_tweet' ? 'quote_tweet' : 'reply',
+      targetPostId: String(row.target_post_id),
+      targetPostUrl: String(row.target_post_url),
+      replyText: String(row.reply_text),
+      approvedBy: row.approved_by === 'mcp' ? 'mcp' : 'telegram',
+      approvedAt: String(row.approved_at),
+      scheduledSendAt: String(row.scheduled_send_at),
+      sentAt: row.sent_at ? String(row.sent_at) : null,
+      sentPostId: row.sent_post_id ? String(row.sent_post_id) : null,
+      status: (row.status as DispatchStatus) ?? 'queued',
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  enqueueDispatch(input: {
+    conversationId: string;
+    socialAccountId: string;
+    actionType: DispatchActionType;
+    targetPostId: string;
+    targetPostUrl: string;
+    replyText: string;
+    approvedBy: 'telegram' | 'mcp';
+    scheduledSendAt: string;
+    approvedAt?: string;
+  }): DispatchQueueRecord {
+    const existing = this.db
+      .prepare('SELECT id FROM dispatch_queue WHERE conversation_id = ? AND action_type = ?')
+      .get(input.conversationId, input.actionType) as { id?: string } | undefined;
+    const ts = nowIso();
+    const approvedAt = input.approvedAt ?? ts;
+
+    if (existing?.id) {
+      this.db
+        .prepare(
+          `UPDATE dispatch_queue
+           SET reply_text = ?, approved_by = ?, approved_at = ?, scheduled_send_at = ?,
+               status = 'queued', last_error = NULL, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(input.replyText, input.approvedBy, approvedAt, input.scheduledSendAt, ts, existing.id);
+      return this.getDispatchItem(existing.id)!;
+    }
+
+    const id = newId('disp');
+    this.db
+      .prepare(
+        `INSERT INTO dispatch_queue
+         (id, conversation_id, social_account_id, action_type, target_post_id, target_post_url,
+          reply_text, approved_by, approved_at, scheduled_send_at, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.socialAccountId,
+        input.actionType,
+        input.targetPostId,
+        input.targetPostUrl,
+        input.replyText,
+        input.approvedBy,
+        approvedAt,
+        input.scheduledSendAt,
+        ts,
+        ts,
+      );
+    return this.getDispatchItem(id)!;
+  }
+
+  getDispatchItem(id: string): DispatchQueueRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT dq.*, sa.handle AS account_handle
+         FROM dispatch_queue dq
+         JOIN social_accounts sa ON sa.id = dq.social_account_id
+         WHERE dq.id = ?`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapDispatchRow(row) : null;
+  }
+
+  listDispatchQueue(filter?: {
+    status?: DispatchStatus | DispatchStatus[];
+    socialAccountId?: string;
+    dueBeforeIso?: string;
+    limit?: number;
+  }): DispatchQueueRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.status) {
+      const list = Array.isArray(filter.status) ? filter.status : [filter.status];
+      where.push(`dq.status IN (${list.map(() => '?').join(',')})`);
+      args.push(...list);
+    }
+    if (filter?.socialAccountId) {
+      where.push('dq.social_account_id = ?');
+      args.push(filter.socialAccountId);
+    }
+    if (filter?.dueBeforeIso) {
+      where.push('dq.scheduled_send_at <= ?');
+      args.push(filter.dueBeforeIso);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(100, Math.max(1, filter?.limit ?? 30));
+    const rows = this.db
+      .prepare(
+        `SELECT dq.*, sa.handle AS account_handle
+         FROM dispatch_queue dq
+         JOIN social_accounts sa ON sa.id = dq.social_account_id
+         ${whereSql}
+         ORDER BY dq.scheduled_send_at ASC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDispatchRow(r));
+  }
+
+  updateDispatchItem(
+    id: string,
+    patch: {
+      status?: DispatchStatus;
+      scheduledSendAt?: string;
+      sentAt?: string | null;
+      sentPostId?: string | null;
+      lastError?: string | null;
+    },
+  ): DispatchQueueRecord | null {
+    const existing = this.getDispatchItem(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE dispatch_queue
+         SET status = ?, scheduled_send_at = ?, sent_at = ?, sent_post_id = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.scheduledSendAt ?? existing.scheduledSendAt,
+        patch.sentAt !== undefined ? patch.sentAt : existing.sentAt,
+        patch.sentPostId !== undefined ? patch.sentPostId : existing.sentPostId,
+        patch.lastError !== undefined ? patch.lastError : existing.lastError,
+        ts,
+        id,
+      );
+    return this.getDispatchItem(id);
+  }
+
+  countSentDispatchesSince(socialAccountId: string, sinceIso: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM dispatch_queue
+         WHERE social_account_id = ? AND status = 'sent' AND sent_at >= ?`,
+      )
+      .get(socialAccountId, sinceIso) as { c?: number };
+    return Number(row?.c) || 0;
+  }
+
+  cancelQueuedDispatches(id?: string): number {
+    const ts = nowIso();
+    if (id) {
+      const res = this.db
+        .prepare(`UPDATE dispatch_queue SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'queued'`)
+        .run(ts, id);
+      return Number(res.changes) || 0;
+    }
+    const res = this.db
+      .prepare(`UPDATE dispatch_queue SET status = 'cancelled', updated_at = ? WHERE status = 'queued'`)
+      .run(ts);
+    return Number(res.changes) || 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 48h Phoenix Closed-Loop Feedback (`performance_feedback`, Phase D)
+  // ---------------------------------------------------------------------------
+
+  private mapFeedbackRow(row: Record<string, unknown>): PerformanceFeedbackRecord {
+    return {
+      id: String(row.id),
+      socialAccountId: String(row.social_account_id),
+      accountHandle: `@${String(row.account_handle ?? '')}`,
+      sourceType: row.source_type as FeedbackSourceType,
+      sourceId: String(row.source_id),
+      postId: row.post_id ? String(row.post_id) : null,
+      hookCode: row.hook_code ? String(row.hook_code) : null,
+      contentPillar: row.content_pillar ? String(row.content_pillar) : null,
+      targetAuthorHandle: row.target_author_handle ? String(row.target_author_handle) : null,
+      authorRepliedBack: Boolean(row.author_replied_back),
+      bookmarks: Number(row.bookmarks) || 0,
+      replies: Number(row.replies) || 0,
+      quotes: Number(row.quotes) || 0,
+      impressions: Number(row.impressions) || 0,
+      profileClicks: Number(row.profile_clicks) || 0,
+      phoenixScore: Number(row.phoenix_score) || 0,
+      measuredAt: String(row.measured_at),
+    };
+  }
+
+  upsertPerformanceFeedback(input: {
+    socialAccountId: string;
+    sourceType: FeedbackSourceType;
+    sourceId: string;
+    postId?: string | null;
+    hookCode?: string | null;
+    contentPillar?: string | null;
+    targetAuthorHandle?: string | null;
+    authorRepliedBack?: boolean;
+    bookmarks?: number;
+    replies?: number;
+    quotes?: number;
+    impressions?: number;
+    profileClicks?: number;
+    phoenixScore: number;
+    measuredAt?: string;
+  }): PerformanceFeedbackRecord {
+    const id = newId('fbk');
+    const measuredAt = input.measuredAt ?? nowIso();
+    const targetAuthor = input.targetAuthorHandle
+      ? cleanXHandle(input.targetAuthorHandle).toLowerCase()
+      : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO performance_feedback
+         (id, social_account_id, source_type, source_id, post_id, hook_code, content_pillar,
+          target_author_handle, author_replied_back, bookmarks, replies, quotes, impressions,
+          profile_clicks, phoenix_score, measured_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(social_account_id, source_type, source_id)
+         DO UPDATE SET post_id = COALESCE(excluded.post_id, performance_feedback.post_id),
+                       hook_code = COALESCE(excluded.hook_code, performance_feedback.hook_code),
+                       content_pillar = COALESCE(excluded.content_pillar, performance_feedback.content_pillar),
+                       target_author_handle = COALESCE(excluded.target_author_handle, performance_feedback.target_author_handle),
+                       author_replied_back = MAX(performance_feedback.author_replied_back, excluded.author_replied_back),
+                       bookmarks = excluded.bookmarks,
+                       replies = excluded.replies,
+                       quotes = excluded.quotes,
+                       impressions = excluded.impressions,
+                       profile_clicks = excluded.profile_clicks,
+                       phoenix_score = excluded.phoenix_score,
+                       measured_at = excluded.measured_at`,
+      )
+      .run(
+        id,
+        input.socialAccountId,
+        input.sourceType,
+        input.sourceId,
+        input.postId ?? null,
+        input.hookCode ?? null,
+        input.contentPillar ?? null,
+        targetAuthor,
+        input.authorRepliedBack ? 1 : 0,
+        input.bookmarks ?? 0,
+        input.replies ?? 0,
+        input.quotes ?? 0,
+        input.impressions ?? 0,
+        input.profileClicks ?? 0,
+        input.phoenixScore,
+        measuredAt,
+      );
+
+    const row = this.db
+      .prepare(
+        `SELECT pf.*, sa.handle AS account_handle
+         FROM performance_feedback pf
+         JOIN social_accounts sa ON sa.id = pf.social_account_id
+         WHERE pf.social_account_id = ? AND pf.source_type = ? AND pf.source_id = ?`,
+      )
+      .get(input.socialAccountId, input.sourceType, input.sourceId) as Record<string, unknown>;
+    return this.mapFeedbackRow(row);
+  }
+
+  listPerformanceFeedback(filter?: {
+    socialAccountId?: string;
+    sourceType?: FeedbackSourceType;
+    limit?: number;
+  }): PerformanceFeedbackRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.socialAccountId) {
+      where.push('pf.social_account_id = ?');
+      args.push(filter.socialAccountId);
+    }
+    if (filter?.sourceType) {
+      where.push('pf.source_type = ?');
+      args.push(filter.sourceType);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 100));
+    const rows = this.db
+      .prepare(
+        `SELECT pf.*, sa.handle AS account_handle
+         FROM performance_feedback pf
+         JOIN social_accounts sa ON sa.id = pf.social_account_id
+         ${whereSql}
+         ORDER BY pf.phoenix_score DESC, pf.measured_at DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapFeedbackRow(r));
+  }
+}

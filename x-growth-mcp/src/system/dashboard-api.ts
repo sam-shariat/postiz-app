@@ -82,7 +82,8 @@ import {
   syncPlaybookWatchlistToAccounts,
 } from './playbooks.js';
 import { analyzeReplyStyleCorpus, DEFAULT_HARVEST_REPLY_QUERY, harvestGoodXReplies } from './reply-patterns.js';
-import { runInboundSchedulerTick } from './scheduler.js';
+import { runInboundSchedulerTick, type SchedulerTelemetrySnapshot, type WorkflowJobName } from './scheduler.js';
+import { buildWeeklySelfTuningDigest, LAST_WEEKLY_DIGEST_AT_KEY, sendWeeklySelfTuningDigest } from './digest.js';
 import {
   resolveXUserAccessToken,
   syncWatchlistFromEngagements,
@@ -361,7 +362,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     ok: true,
     server: {
       version: MCP_SERVER_VERSION,
-      tools: 31,
+      tools: 32,
       generatedAt: now.toISOString(),
       notificationsPaused: store.isNotificationsPaused(),
       autoDispatchEnabled: isAutoDispatchEnabled(),
@@ -464,6 +465,8 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       voiceDnaByHandle,
       recentPosts: recentCorpusPosts,
     },
+    weeklyDigest: buildWeeklySelfTuningDigest(store),
+    scheduler: null as SchedulerTelemetrySnapshot | null,
   };
 }
 
@@ -549,7 +552,39 @@ export async function handleDashboardApiRequest(params: {
       if (deps.vectorStore) {
         payload.vectorDb = await deps.vectorStore.getStatus();
       }
+      const scheduler = deps.getScheduler?.() ?? null;
+      if (scheduler?.getTelemetry) {
+        try {
+          payload.scheduler = await scheduler.getTelemetry();
+        } catch {
+          // Keep null telemetry cleanly if Redis is transiently reconnecting
+        }
+      } else {
+        payload.scheduler = {
+          mode: 'interval',
+          workspaceId: 'default',
+          redisConfigured: Boolean(process.env.REDIS_URL?.trim()),
+          redisConnected: false,
+          queueName: 'xgrowth-workflows',
+          dlqName: 'xgrowth-dlq',
+          autoDispatchEnabled: isAutoDispatchEnabled(),
+          weeklyDigestCron: process.env.WEEKLY_TUNING_CRON?.trim() || '0 9 * * 0',
+          lastWeeklyDigestAt: store.getSetting(LAST_WEEKLY_DIGEST_AT_KEY),
+          counts: { waiting: 0, active: 0, delayed: 0, completed: 0, failed: 0, dlq: 0 },
+          repeatableJobs: [],
+          recentRuns: [],
+          dlqJobs: [],
+        };
+      }
       sendJson(res, 200, payload);
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/scheduler/telemetry' && method === 'GET') {
+      const scheduler = deps.getScheduler?.() ?? null;
+      const telemetry = scheduler?.getTelemetry ? await scheduler.getTelemetry() : null;
+      const weeklyDigest = buildWeeklySelfTuningDigest(store);
+      sendJson(res, 200, { ok: true, telemetry, weeklyDigest });
       return true;
     }
 
@@ -1766,6 +1801,93 @@ export async function handleDashboardApiRequest(params: {
         limit: 5,
       });
       sendJson(res, 200, { ok: true, ...match });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/scheduler/run') {
+      const jobName = String(body.jobName ?? '').trim() as WorkflowJobName;
+      const VALID_JOBS = new Set<WorkflowJobName>([
+        'inbound_scan',
+        'outbound_discover',
+        'github_poll',
+        'metrics_and_vectors',
+        'dispatch_tick',
+        'weekly_tuning_digest',
+      ]);
+      if (!VALID_JOBS.has(jobName)) {
+        sendJson(res, 400, { ok: false, error: 'Valid jobName is required.' });
+        return true;
+      }
+      if (jobName === 'dispatch_tick' && !isAutoDispatchEnabled()) {
+        sendJson(res, 403, { ok: false, error: 'Auto-Dispatch is disabled (Copilot-only guard).' });
+        return true;
+      }
+      const scheduler = deps.getScheduler?.() ?? null;
+      if (!scheduler?.runJobNow) {
+        sendJson(res, 400, { ok: false, error: 'Background scheduler is not running in this server instance.' });
+        return true;
+      }
+      const accountHandle =
+        typeof body.accountHandle === 'string' && body.accountHandle.trim()
+          ? cleanXHandle(body.accountHandle)
+          : undefined;
+      const result = await scheduler.runJobNow(jobName, {
+        accountHandle,
+        extra: typeof body.sendTelegram === 'boolean' ? { sendTelegram: body.sendTelegram } : undefined,
+      });
+      sendJson(res, 200, { ...result });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/scheduler/dlq/retry') {
+      const dlqJobId = String(body.dlqJobId ?? '').trim();
+      if (!dlqJobId) {
+        sendJson(res, 400, { ok: false, error: 'dlqJobId is required.' });
+        return true;
+      }
+      const scheduler = deps.getScheduler?.() ?? null;
+      if (!scheduler?.retryDlqJob) {
+        sendJson(res, 400, { ok: false, error: 'DLQ retry requires active BullMQ scheduler.' });
+        return true;
+      }
+      const result = await scheduler.retryDlqJob(dlqJobId);
+      sendJson(res, result.ok ? 200 : 404, result);
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/scheduler/dlq/clear') {
+      const scheduler = deps.getScheduler?.() ?? null;
+      if (!scheduler?.clearDlq) {
+        sendJson(res, 400, { ok: false, error: 'DLQ clear requires active BullMQ scheduler.' });
+        return true;
+      }
+      const cleared = await scheduler.clearDlq();
+      sendJson(res, 200, { ok: true, cleared });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/scheduler/digest') {
+      const sendTelegram = body.sendTelegram === true;
+      const handle = typeof body.handle === 'string' && body.handle.trim() ? cleanXHandle(body.handle) : undefined;
+      const windowDays = typeof body.windowDays === 'number' ? body.windowDays : 7;
+      if (sendTelegram) {
+        const resDigest = await sendWeeklySelfTuningDigest({
+          store,
+          bot: deps.getTelegramBot?.() ?? null,
+          sendTelegram: true,
+          handle,
+          windowDays,
+          now: deps.now?.() ?? new Date(),
+        });
+        sendJson(res, 200, { ok: true, ...resDigest });
+        return true;
+      }
+      const digest = buildWeeklySelfTuningDigest(store, {
+        handle,
+        windowDays,
+        now: deps.now?.() ?? new Date(),
+      });
+      sendJson(res, 200, { ok: true, digest, telegramSent: false });
       return true;
     }
 

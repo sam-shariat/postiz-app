@@ -16,7 +16,10 @@ import {
   resolveGitHubWebhookSecret,
   verifyGitHubWebhookSignature,
 } from '../system/github.js';
-import { startGrowthScheduler } from '../system/scheduler.js';
+import {
+  startGrowthSchedulerWithRedis,
+  type GrowthSchedulerHandle,
+} from '../system/scheduler.js';
 import { resolveVertexConfig } from '../system/vertex.js';
 import {
   createDefaultDeps,
@@ -353,6 +356,8 @@ const isDirectRun =
 if (isDirectRun) {
   loadLocalDotEnvIfNeeded();
   const deps = createDefaultDeps();
+  let activeScheduler: GrowthSchedulerHandle | null = null;
+  deps.getScheduler = () => activeScheduler;
   const port = Number(process.env.PORT ?? process.env.X_GROWTH_MCP_PORT ?? 3099) || 3099;
   const host = process.env.X_GROWTH_MCP_HOST?.trim() || '0.0.0.0';
   const server = createXGrowthHttpServer({ deps });
@@ -370,7 +375,7 @@ if (isDirectRun) {
     if (process.env.X_GROWTH_AUTO_SCHEDULER === '1' && deps.store && deps.provider) {
       const inboundMin = Number(process.env.INBOUND_SCAN_INTERVAL_MINUTES ?? 30);
       const outboundHrs = Number(process.env.OUTBOUND_DISCOVER_INTERVAL_HOURS ?? 6);
-      startGrowthScheduler(
+      void startGrowthSchedulerWithRedis(
         {
           store: deps.store,
           provider: deps.provider,
@@ -382,8 +387,16 @@ if (isDirectRun) {
         {
           inboundIntervalMinutes: Number.isFinite(inboundMin) ? inboundMin : 30,
           outboundIntervalHours: Number.isFinite(outboundHrs) ? outboundHrs : 6,
+          redisUrl: process.env.REDIS_URL?.trim() || undefined,
+          weeklyDigestCron: process.env.WEEKLY_TUNING_CRON?.trim() || '0 9 * * 0',
         },
-      );
+      )
+        .then((handle) => {
+          activeScheduler = handle;
+        })
+        .catch((err) => {
+          console.error('[x-growth-scheduler] startup error:', err instanceof Error ? err.message : String(err));
+        });
     }
   });
 }

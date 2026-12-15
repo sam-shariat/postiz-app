@@ -68,6 +68,11 @@ import {
 } from '../system/watchlist-sync.js';
 import { sniffMediaType, type PostizClient } from '../system/postiz.js';
 import type { XDataProvider } from '../system/provider.js';
+import type { GrowthSchedulerHandle, WorkflowJobName } from '../system/scheduler.js';
+import {
+  buildWeeklySelfTuningDigest,
+  sendWeeklySelfTuningDigest,
+} from '../system/digest.js';
 import type { GrowthTelegramBot } from '../system/telegram-bot.js';
 import { analyzeAccountFromTweets } from './profile.js';
 
@@ -77,6 +82,7 @@ export interface SocialSystemToolDeps {
   provider: XDataProvider;
   getPostizClient: () => PostizClient | null;
   getTelegramBot: () => GrowthTelegramBot | null;
+  getScheduler?: () => GrowthSchedulerHandle | null;
   getGeminiApiKey: () => string;
   geminiJson?: typeof callGeminiJson;
   now: () => Date;
@@ -1994,6 +2000,111 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             : ['- No historical corpus ingested yet (`action="ingest_corpus"`).']),
         ].join('\n');
         return ok(md, { learning: rep, corpusCounts });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 16. Phase 4 — BullMQ Workflow Queues, DLQ & Weekly Self-Tuning Digest
+  // =========================================================================
+  server.registerTool(
+    'x_queue_and_digest',
+    {
+      title: 'BullMQ Workflow Queues, DLQ & Weekly Self-Tuning Digest',
+      description:
+        'Inspects Redis/BullMQ scheduler queues, triggers workflow ticks (inbound_scan, outbound_discover, github_poll, metrics_and_vectors, weekly_tuning_digest), retries/clears dead-letter queue (DLQ) jobs, or builds/sends the Weekly Self-Tuning Digest (skip notes, edit diffs, 48h Phoenix winners). Keeps Auto-Pilot OFF unless explicitly enabled.',
+      inputSchema: {
+        action: z
+          .enum(['telemetry', 'trigger_job', 'retry_dlq', 'clear_dlq', 'weekly_digest'])
+          .default('telemetry'),
+        job_name: z
+          .enum(['inbound_scan', 'outbound_discover', 'github_poll', 'metrics_and_vectors', 'dispatch_tick', 'weekly_tuning_digest'])
+          .optional()
+          .describe('Workflow job to enqueue when action="trigger_job".'),
+        dlq_job_id: z.string().optional().describe('DLQ job id for action="retry_dlq".'),
+        handle: z.string().optional().describe('Optional @handle filter for digest or outbound trigger.'),
+        window_days: z.number().int().min(1).max(90).optional().describe('Lookback days for weekly_digest (default 7).'),
+        send_telegram: z.boolean().optional().describe('Send the digest to Telegram when action="weekly_digest".'),
+      },
+    },
+    async (args) => {
+      try {
+        const scheduler = deps.getScheduler?.() ?? null;
+        if (args.action === 'weekly_digest') {
+          if (args.send_telegram) {
+            const sent = await sendWeeklySelfTuningDigest({
+              store: deps.store,
+              bot: deps.getTelegramBot(),
+              sendTelegram: true,
+              handle: args.handle,
+              windowDays: args.window_days,
+              now: deps.now(),
+            });
+            return ok(
+              `${sent.digest.summaryMarkdown}\n\n- **Telegram:** ${sent.telegramSent ? `Sent (messageId=${sent.messageId})` : `Not sent (${sent.skippedReason ?? 'failed'})`}`,
+              sent as unknown as Record<string, unknown>,
+            );
+          }
+          const digest = buildWeeklySelfTuningDigest(deps.store, {
+            handle: args.handle,
+            windowDays: args.window_days,
+            now: deps.now(),
+          });
+          return ok(digest.summaryMarkdown, { digest });
+        }
+
+        if (args.action === 'trigger_job') {
+          if (!args.job_name) return fail('job_name is required for action="trigger_job".');
+          if (!scheduler?.runJobNow) {
+            return fail('Background scheduler is not active in this process (MCP HTTP server starts it when X_GROWTH_AUTO_SCHEDULER=1).');
+          }
+          const res = await scheduler.runJobNow(args.job_name as WorkflowJobName, {
+            accountHandle: args.handle,
+          });
+          return ok(
+            `Triggered \`${args.job_name}\` via **${res.mode}** (jobId=\`${res.jobId}\`, queued=${res.queued}).`,
+            res as unknown as Record<string, unknown>,
+          );
+        }
+
+        if (args.action === 'retry_dlq') {
+          if (!args.dlq_job_id) return fail('dlq_job_id is required for action="retry_dlq".');
+          if (!scheduler?.retryDlqJob) return fail('DLQ retry requires an active Redis/BullMQ scheduler.');
+          const res = await scheduler.retryDlqJob(args.dlq_job_id);
+          if (!res.ok) return fail(res.error ?? 'Failed to retry DLQ job.');
+          return ok(`Requeued DLQ job \`${args.dlq_job_id}\` as \`${res.requeuedJobId}\`.`, res as unknown as Record<string, unknown>);
+        }
+
+        if (args.action === 'clear_dlq') {
+          if (!scheduler?.clearDlq) return fail('DLQ clear requires an active Redis/BullMQ scheduler.');
+          const cleared = await scheduler.clearDlq();
+          return ok(`Cleared **${cleared}** job(s) from dead-letter queue.`, { cleared });
+        }
+
+        const telemetry = scheduler?.getTelemetry ? await scheduler.getTelemetry() : null;
+        if (!telemetry) {
+          return ok(
+            '## Scheduler Queue Telemetry\n- Scheduler is currently offline or running via standalone stdio MCP (`X_GROWTH_AUTO_SCHEDULER=1` runs on the HTTP worker).',
+            { telemetry: null },
+          );
+        }
+        const md = [
+          `## BullMQ & Scheduler Telemetry (\`${telemetry.mode}\`)`,
+          `- **Redis:** ${telemetry.redisConnected ? 'Connected' : telemetry.redisConfigured ? 'Configured / Reconnecting' : 'Not configured'} · **Copilot Gate:** ${telemetry.autoDispatchEnabled ? 'Auto-Dispatch ON' : 'Copilot Only (Auto-Pilot OFF)'}`,
+          `- **Counts:** waiting=${telemetry.counts.waiting} · active=${telemetry.counts.active} · delayed=${telemetry.counts.delayed} · completed=${telemetry.counts.completed} · dlq=${telemetry.counts.dlq}`,
+          `- **Weekly Digest Cron:** \`${telemetry.weeklyDigestCron}\` (last sent: ${telemetry.lastWeeklyDigestAt ?? 'never'})`,
+          '',
+          '### Repeatable Schedules',
+          ...(telemetry.repeatableJobs.length > 0
+            ? telemetry.repeatableJobs.map(
+                (j) =>
+                  `- **${j.name}**: ${j.pattern ? `cron \`${j.pattern}\`` : `every ${Math.round((j.everyMs ?? 0) / 60_000)}m`}${j.nextRunAt ? ` · next ${j.nextRunAt}` : ''}`,
+              )
+            : ['- None registered']),
+        ].join('\n');
+        return ok(md, { telemetry });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

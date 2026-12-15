@@ -104,7 +104,18 @@ import {
 } from './engagement.js';
 import { PostizClient } from './postiz.js';
 import type { XDataProvider } from './provider.js';
-import { runInboundSchedulerTick, runOutboundSchedulerTick } from './scheduler.js';
+import {
+  runInboundSchedulerTick,
+  runOutboundSchedulerTick,
+  startGrowthSchedulerWithRedis,
+} from './scheduler.js';
+import { parseRedisConnectionOptions } from './bullmq-scheduler.js';
+import {
+  buildWeeklySelfTuningDigest,
+  formatWeeklyDigestTelegramHtml,
+  LAST_WEEKLY_DIGEST_AT_KEY,
+  sendWeeklySelfTuningDigest,
+} from './digest.js';
 import { buildConversationTelegramCard, GrowthTelegramBot } from './telegram-bot.js';
 
 function makeTweet(overrides: Partial<XTweet> & { id: string; text: string }): XTweet {
@@ -1531,7 +1542,7 @@ describe('Interactive Command Center Dashboard & API', () => {
         accounts: Array<{ handle: string }>;
       };
       assert.equal(state.ok, true);
-      assert.equal(state.server.tools, 31);
+      assert.equal(state.server.tools, 32);
       assert.equal(state.accounts.length, 2);
 
       // 4. Pause toggle
@@ -1690,6 +1701,27 @@ describe('Interactive Command Center Dashboard & API', () => {
         body: JSON.stringify({ conversationId: conv.id }),
       });
       assert.equal(((await regenRes.json()) as { ok: boolean }).ok, true);
+
+      // Phase 4 Scheduler Telemetry, Digest & Copilot guard endpoints
+      const schRes = await fetch(`${base}/api/dashboard/scheduler/telemetry`, { headers: authHeaders });
+      assert.equal(schRes.status, 200);
+      const schData = (await schRes.json()) as { ok: boolean; weeklyDigest: { autonomy: { autoDispatchEnabled: boolean } } };
+      assert.equal(schData.ok, true);
+      assert.equal(schData.weeklyDigest.autonomy.autoDispatchEnabled, false);
+
+      const digRes = await fetch(`${base}/api/dashboard/scheduler/digest`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ sendTelegram: false }),
+      });
+      assert.equal(digRes.status, 200);
+
+      const blockedDisp = await fetch(`${base}/api/dashboard/scheduler/run`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ jobName: 'dispatch_tick' }),
+      });
+      assert.equal(blockedDisp.status, 403);
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       store.close();
@@ -2894,6 +2926,163 @@ describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Histori
       assert.equal(ingested.originalsCount, 1);
       assert.equal(ingested.repliesCount, 1);
     } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest', () => {
+  it('parses redis:// and rediss:// URLs cleanly with BullMQ worker-required options', () => {
+    const plain = parseRedisConnectionOptions('redis://postiz-redis:6379');
+    assert.equal(plain.host, 'postiz-redis');
+    assert.equal(plain.port, 6379);
+    assert.equal(plain.maxRetriesPerRequest, null);
+    assert.equal(plain.enableReadyCheck, false);
+    assert.equal(plain.tls, undefined);
+
+    const tls = parseRedisConnectionOptions('rediss://user1:secret%21@cache.example.com:6380/3');
+    assert.equal(tls.host, 'cache.example.com');
+    assert.equal(tls.port, 6380);
+    assert.equal(tls.username, 'user1');
+    assert.equal(tls.password, 'secret!');
+    assert.equal(tls.db, 3);
+    assert.ok(tls.tls);
+  });
+
+  it('builds Weekly Self-Tuning Digest from skip notes, edit diffs & Phoenix scores, delivers via Telegram /digest', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const samy = store.upsertAccount({ handle: 'samywalters', accountType: 'personal' });
+      const conv = store.upsertConversation({
+        socialAccountId: samy.id,
+        sourcePostId: 'p_digest_1',
+        authorHandle: 'spammer',
+        originalPostUrl: 'https://x.com/spammer/status/p_digest_1',
+        originalPostText: 'GM fren join our airdrop giveaway right now',
+        conversationType: 'outbound',
+        topic: 'airdrop',
+        relevanceScore: 35,
+      });
+      store.updateConversationStatus(conv.record.id, 'skipped', {
+        skipReasonCode: 'low_value_author',
+        skipNote: 'Always ignore engagement-bait giveaway accounts',
+      });
+
+      const conv2 = store.upsertConversation({
+        socialAccountId: samy.id,
+        sourcePostId: 'p_digest_2',
+        authorHandle: 'basebuilder',
+        originalPostUrl: 'https://x.com/basebuilder/status/p_digest_2',
+        originalPostText: 'Base smart wallets cut onboarding dropoff below 15%',
+        conversationType: 'outbound',
+        topic: 'base',
+        relevanceScore: 88,
+      });
+      const aiReply = 'Indeed! Moreover, Base smart wallets optimize onboarding.';
+      store.upsertReplySuggestion({
+        conversationId: conv2.record.id,
+        socialAccountId: samy.id,
+        suggestedText: aiReply,
+        alternativeSuggestions: [
+          { style: 'insightful', text: aiReply, charCount: aiReply.length, auditStatus: 'pass' },
+        ],
+      });
+      store.updateConversationStatus(conv2.record.id, 'published', {
+        editedSuggestionText: 'session keys did most of that work on our Base flows too',
+      });
+
+      recordFeedbackOutcome(store, {
+        handle: 'samywalters',
+        sourceType: 'campaign_post',
+        sourceId: 'camp_digest_1',
+        hookCode: 'num_specific',
+        contentPillar: 'defi_education',
+        bookmarks: 6,
+        replies: 4,
+        quotes: 2,
+      });
+
+      const digest = buildWeeklySelfTuningDigest(store, { windowDays: 7 });
+      assert.equal(digest.autonomy.autoDispatchEnabled, false);
+      assert.equal(digest.activity.skippedInWindow, 1);
+      assert.equal(digest.activity.editedInWindow, 1);
+      assert.ok(digest.topSkipReasons.some((r) => r.reasonCode === 'low_value_author' && r.count === 1));
+      assert.ok(digest.recentSkipNotes.some((n) => n.note.includes('engagement-bait giveaway')));
+      assert.ok(digest.learnedEditPatterns.some((e) => e.humanSnippet.includes('session keys')));
+      assert.ok(digest.phoenix.topHooks.some((h) => h.key === 'num_specific'));
+
+      const sentTexts: string[] = [];
+      const bot = new GrowthTelegramBot({
+        botToken: '123:abc',
+        authorizedChatId: '999',
+        store,
+        fetchImpl: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+          if (parsed.text) sentTexts.push(parsed.text);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), { status: 200 });
+        },
+      });
+
+      const cmdHtml = await bot.handleCommand('/digest', '999');
+      assert.ok(cmdHtml?.includes('Weekly Self-Tuning Digest'));
+      assert.ok(cmdHtml?.includes('Copilot Only'));
+      assert.ok(formatWeeklyDigestTelegramHtml(digest).includes('Top Skip Drivers'));
+
+      const res = await sendWeeklySelfTuningDigest({ store, bot, sendTelegram: true });
+      assert.equal(res.telegramSent, true);
+      assert.equal(res.messageId, 777);
+      assert.equal(sentTexts.length, 1);
+      assert.equal(store.getSetting(LAST_WEEKLY_DIGEST_AT_KEY), res.digest.generatedAt);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('falls back cleanly when REDIS_URL is absent, records run telemetry, and blocks dispatch_tick in Copilot mode', async () => {
+    const store = new GrowthStore(':memory:');
+    const prevAuto = process.env.X_AUTO_DISPATCH_APPROVED;
+    const prevRedis = process.env.REDIS_URL;
+    process.env.X_AUTO_DISPATCH_APPROVED = '0';
+    delete process.env.REDIS_URL;
+    try {
+      store.upsertAccount({ handle: 'samywalters', accountType: 'personal' });
+      const stubProvider: XDataProvider = {
+        name: 'stub',
+        searchTweets: async () => [],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async () => [],
+        fetchInboundInteractions: async () => [],
+      };
+      const handle = await startGrowthSchedulerWithRedis(
+        {
+          store,
+          provider: stubProvider,
+          getTelegramBot: () => null,
+          getGeminiApiKey: () => '',
+        },
+        {
+          inboundIntervalMinutes: 30,
+          outboundIntervalHours: 6,
+        },
+      );
+      try {
+        assert.equal(handle.mode, 'interval');
+        const digestRun = await handle.runJobNow!('weekly_tuning_digest', { extra: { sendTelegram: false } });
+        assert.equal(digestRun.ok, true);
+        const dispatchRun = await handle.runJobNow!('dispatch_tick');
+        assert.ok(dispatchRun.summary?.includes('Copilot-only'));
+        const telemetry = await handle.getTelemetry!();
+        assert.equal(telemetry.autoDispatchEnabled, false);
+        assert.equal(telemetry.mode, 'interval');
+        assert.ok(telemetry.recentRuns.length >= 2);
+      } finally {
+        await handle.stop();
+      }
+    } finally {
+      if (prevAuto === undefined) delete process.env.X_AUTO_DISPATCH_APPROVED;
+      else process.env.X_AUTO_DISPATCH_APPROVED = prevAuto;
+      if (prevRedis === undefined) delete process.env.REDIS_URL;
+      else process.env.REDIS_URL = prevRedis;
       store.close();
     }
   });

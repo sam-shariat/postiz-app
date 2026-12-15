@@ -10,6 +10,10 @@ import {
   buildClosedLoopOptimizationReport,
   formatOptimizationTelegramHtml,
 } from './optimizer.js';
+import {
+  buildWeeklySelfTuningDigest,
+  formatWeeklyDigestTelegramHtml,
+} from './digest.js';
 
 export interface TelegramInlineButton {
   text: string;
@@ -320,6 +324,10 @@ export class GrowthTelegramBot {
       const report = buildClosedLoopOptimizationReport(this.store);
       return formatOptimizationTelegramHtml(report);
     }
+    if (cmd === '/digest') {
+      const digest = buildWeeklySelfTuningDigest(this.store);
+      return formatWeeklyDigestTelegramHtml(digest);
+    }
     if (cmd === '/crm') {
       const people = this.store.listPeople({ limit: 10 });
       if (people.length === 0) {
@@ -355,10 +363,10 @@ export class GrowthTelegramBot {
         `• Tracked community contacts: <b>${crmTotal}</b>`,
         `• Alerts status: <b>${this.store.isNotificationsPaused() ? 'PAUSED' : 'ACTIVE'}</b>`,
         '',
-        'Commands: /today · /queue · /mentions · /crm · /dispatch · /optimize · /stats · /pause · /resume',
+        'Commands: /today · /queue · /mentions · /crm · /dispatch · /optimize · /digest · /stats · /pause · /resume',
       ].join('\n');
     }
-    return 'Unknown command. Try /today, /queue, /mentions, /crm, /dispatch, /optimize, /stats, /pause, or /resume.';
+    return 'Unknown command. Try /today, /queue, /mentions, /crm, /dispatch, /optimize, /digest, /stats, /pause, or /resume.';
   }
 
   /**
@@ -461,6 +469,7 @@ export class GrowthTelegramBot {
     console.error('[x-growth-telegram] long-polling bot started');
 
     const pollLoop = async () => {
+      let consecutiveErrors = 0;
       while (this.running) {
         try {
           const updates = await this.apiCall<
@@ -474,6 +483,7 @@ export class GrowthTelegramBot {
               };
             }>
           >('getUpdates', { offset: this.offset, timeout: 25, allowed_updates: ['message', 'callback_query'] });
+          consecutiveErrors = 0;
 
           for (const u of updates) {
             this.offset = Math.max(this.offset, u.update_id + 1);
@@ -489,11 +499,13 @@ export class GrowthTelegramBot {
             }
           }
         } catch (err) {
-          console.error(
-            '[x-growth-telegram] poll error:',
-            err instanceof Error ? err.message : String(err),
-          );
-          await new Promise((r) => setTimeout(r, 5_000));
+          consecutiveErrors += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (consecutiveErrors === 1 || consecutiveErrors % 5 === 0) {
+            console.error(`[x-growth-telegram] poll error (#${consecutiveErrors}):`, msg);
+          }
+          const delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(3, consecutiveErrors - 1)));
+          await new Promise((r) => setTimeout(r, delayMs));
         }
       }
     };

@@ -618,8 +618,11 @@ export async function harvestAccountTimelineViaBrowser(params: {
           try {
             const rawStr = JSON.stringify(json);
             const rtMatches = rawStr.match(/"retweeted_status_result"/g);
-            if (rtMatches && parsed.length > 0) {
-              skippedRetweetsCount += Math.max(0, rtMatches.length);
+            if (rtMatches) {
+              skippedRetweetsCount += rtMatches.length;
+              if (parsed.length === 0) {
+                graphqlResponsesCaptured += 1;
+              }
             }
           } catch {}
         })

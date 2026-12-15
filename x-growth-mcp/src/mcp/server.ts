@@ -38,6 +38,7 @@ import { PostizClient } from '../system/postiz.js';
 import { ApifyXDataProvider, type XDataProvider } from '../system/provider.js';
 import { GrowthTelegramBot } from '../system/telegram-bot.js';
 import { PgVectorStore, resolveVectorDatabaseUrl } from '../system/vectors.js';
+import type { GrowthSchedulerHandle } from '../system/scheduler.js';
 
 export const MCP_SERVER_NAME = 'x-growth-mcp';
 export const MCP_SERVER_VERSION = '2.0.0';
@@ -54,6 +55,7 @@ export interface XGrowthMcpDeps {
   provider?: XDataProvider;
   getPostizClient?: () => PostizClient | null;
   getTelegramBot?: () => GrowthTelegramBot | null;
+  getScheduler?: () => GrowthSchedulerHandle | null;
   now?: () => Date;
 }
 
@@ -225,6 +227,7 @@ export function createXGrowthMcpServer(customDeps?: Partial<XGrowthMcpDeps>): Mc
     provider,
     getPostizClient: customDeps?.getPostizClient ?? defaults.getPostizClient!,
     getTelegramBot: customDeps?.getTelegramBot ?? defaults.getTelegramBot!,
+    getScheduler: customDeps?.getScheduler ?? (() => null),
     now: customDeps?.now ?? defaults.now!,
   };
 
@@ -1043,6 +1046,7 @@ Return STRICT JSON: { "variations": [ { "label": "Number / Example", "text": "..
     provider: deps.provider,
     getPostizClient: deps.getPostizClient,
     getTelegramBot: deps.getTelegramBot,
+    getScheduler: deps.getScheduler,
     getGeminiApiKey: deps.getGeminiApiKey,
     geminiJson: deps.geminiJson,
     now: deps.now,

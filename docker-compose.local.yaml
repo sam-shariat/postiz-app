@@ -104,6 +104,8 @@ services:
       INBOUND_SCAN_INTERVAL_MINUTES: '${INBOUND_SCAN_INTERVAL_MINUTES:-30}'
       OUTBOUND_DISCOVER_INTERVAL_HOURS: '${OUTBOUND_DISCOVER_INTERVAL_HOURS:-6}'
       METRICS_COLLECT_INTERVAL_HOURS: '${METRICS_COLLECT_INTERVAL_HOURS:-6}'
+      REDIS_URL: '${REDIS_URL:-redis://postiz-redis:6379}'
+      WEEKLY_TUNING_CRON: '${WEEKLY_TUNING_CRON:-0 9 * * 0}'
       X_GROWTH_VECTOR_DATABASE_URL: '${X_GROWTH_VECTOR_DATABASE_URL:-postgresql://xgrowth:xgrowth-password@xgrowth-pgvector:5432/xgrowth_vectors}'
       VERTEX_PROJECT_ID: '${VERTEX_PROJECT_ID:-gen-lang-client-0779167118}'
       VERTEX_LOCATION: '${VERTEX_LOCATION:-us-central1}'
@@ -129,6 +131,8 @@ services:
       - postiz-local-net
     depends_on:
       xgrowth-pgvector:
+        condition: service_healthy
+      postiz-redis:
         condition: service_healthy
 
   # Optional: Named Cloudflare Tunnel (routes public HTTPS domains to

@@ -582,7 +582,13 @@ function renderTopbar() {
     ? '<span class="pill lime">Phase C Auto-Dispatch</span>'
     : '<span class="pill">Copy-Only</span>');
   if (s.schedulerEnabled) {
-    pills.push('<span class="pill blue">Cron ' + s.inboundIntervalMinutes + 'm/' + s.outboundIntervalHours + 'h</span>');
+    const sch = STATE.scheduler || {};
+    if (sch.mode === 'bullmq' && sch.redisConnected) {
+      const dlqN = (sch.counts && sch.counts.dlq) || 0;
+      pills.push('<span class="pill blue">BullMQ · Redis' + (dlqN > 0 ? (' (' + dlqN + ' DLQ)') : '') + '</span>');
+    } else {
+      pills.push('<span class="pill blue">Cron ' + s.inboundIntervalMinutes + 'm/' + s.outboundIntervalHours + 'h</span>');
+    }
   }
   const vdb = STATE.vectorDb || {};
   if (s.vertexEnabled) {
@@ -2401,6 +2407,8 @@ function renderLearningTab() {
       </div>
     </div>
 
+    \${renderSchedulerAndDigestCards()}
+
     <div class="section-title">
       <span>Account Post &amp; Reply Corpus (Voice Cloning + Anti-Repetition RAG)</span>
       <div class="row">
@@ -2582,6 +2590,164 @@ async function syncVectorsNow() {
     const r = await api('/api/dashboard/vectors/sync', { method: 'POST', body: '{}' });
     toast('PgVector synced: ' + r.syncedPosts + ' posts, ' + r.syncedSkips + ' skips (' + r.totalVectors + ' total vectors)');
     await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+function renderSchedulerAndDigestCards() {
+  const sch = STATE.scheduler || {};
+  const counts = sch.counts || {};
+  const reps = sch.repeatableJobs || [];
+  const runs = sch.recentRuns || [];
+  const dlqJobs = sch.dlqJobs || [];
+  const wd = STATE.weeklyDigest || {};
+  const wdAct = wd.activity || {};
+  const wdAuto = wd.autonomy || {};
+
+  const engineBadge = sch.mode === 'bullmq'
+    ? (sch.redisConnected ? '<span class="pill ok">BullMQ · Redis Connected</span>' : '<span class="pill warn">BullMQ · Reconnecting</span>')
+    : '<span class="pill">In-Process Fallback</span>';
+
+  const schedRows = reps.length
+    ? reps.map((r) => \`<tr>
+        <td><code>\${esc(r.name)}</code></td>
+        <td class="muted">\${r.pattern ? ('cron ' + esc(r.pattern)) : ('every ' + Math.round((r.everyMs || 0) / 60000) + 'm')}</td>
+        <td class="muted">\${r.nextRunAt ? esc(fmtRel(r.nextRunAt)) : 'managed'}</td>
+      </tr>\`).join('')
+    : '<tr><td colspan="3" class="muted">No repeatable schedules registered.</td></tr>';
+
+  const runRows = runs.length
+    ? runs.slice(0, 6).map((r) => \`<tr>
+        <td><code>\${esc(r.jobName)}</code></td>
+        <td><span class="pill \${r.status === 'completed' ? 'ok' : 'danger'}">\${esc(r.status)}</span></td>
+        <td class="muted">\${esc(r.summary || '')}</td>
+        <td class="mono muted">\${r.durationMs || 0}ms · \${esc(fmtRel(r.finishedAt))}</td>
+      </tr>\`).join('')
+    : '<tr><td colspan="4" class="muted">No background job runs logged yet.</td></tr>';
+
+  const dlqHtml = dlqJobs.length
+    ? dlqJobs.map((d) => \`
+        <div class="subcard row between" style="margin-top:6px;">
+          <div>
+            <span class="pill danger">\${esc(d.jobName)}</span>
+            <span class="muted"> · \${d.attemptsMade} retries failed · \${esc(fmtRel(d.failedAt))}</span>
+            <div class="muted" style="margin-top:3px;">\${esc((d.failedReason || '').slice(0, 140))}</div>
+          </div>
+          <button class="xs primary" onclick="retryDlqJob('\${esc(d.id)}')">Retry</button>
+        </div>\`).join('')
+    : '<div class="muted" style="margin-top:6px;">Dead-letter queue is empty (0 permanent failures).</div>';
+
+  return \`
+    <div class="grid2" style="margin-top:12px;">
+      <div class="card">
+        <div class="row between" style="margin-bottom:8px;">
+          <div>
+            <strong>BullMQ Workflow Engine &amp; Dead-Letter Queue</strong>
+            <div class="muted">Retries: 3 attempts (exponential backoff 15s) · Auto-Pilot: <strong>\${sch.autoDispatchEnabled ? 'ENABLED' : 'OFF (Copilot Only)'}</strong></div>
+          </div>
+          \${engineBadge}
+        </div>
+        <div class="row" style="gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+          <span class="pill">Waiting: \${counts.waiting || 0}</span>
+          <span class="pill blue">Active: \${counts.active || 0}</span>
+          <span class="pill">Delayed: \${counts.delayed || 0}</span>
+          <span class="pill ok">Done: \${counts.completed || 0}</span>
+          <span class="pill \${(counts.dlq || 0) > 0 ? 'danger' : ''}">DLQ: \${counts.dlq || 0}</span>
+        </div>
+        <div class="row" style="gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+          <button class="xs primary" onclick="triggerSchedulerJob('inbound_scan')">Run Inbound</button>
+          <button class="xs primary" onclick="triggerSchedulerJob('outbound_discover')">Run Outbound</button>
+          <button class="xs" onclick="triggerSchedulerJob('github_poll')">Poll GitHub</button>
+          <button class="xs" onclick="triggerSchedulerJob('metrics_and_vectors')">Collect 48h + Sync Vectors</button>
+        </div>
+        <div class="table-wrap" style="margin-bottom:10px;">
+          <table><thead><tr><th>Schedule</th><th>Cadence</th><th>Next Run</th></tr></thead><tbody>\${schedRows}</tbody></table>
+        </div>
+        <div class="table-wrap">
+          <table><thead><tr><th>Recent Job</th><th>Status</th><th>Summary</th><th>Timing</th></tr></thead><tbody>\${runRows}</tbody></table>
+        </div>
+        <div class="row between" style="margin-top:10px;">
+          <strong style="font-size:12px;">Dead-Letter Queue (\${dlqJobs.length})</strong>
+          \${dlqJobs.length > 0 ? '<button class="xs danger" onclick="clearDlq()">Clear DLQ</button>' : ''}
+        </div>
+        \${dlqHtml}
+      </div>
+
+      <div class="card">
+        <div class="row between" style="margin-bottom:8px;">
+          <div>
+            <strong>Weekly Self-Tuning Digest (\${wd.windowDays || 7}d Loop)</strong>
+            <div class="muted">Cron: <code>\${esc(sch.weeklyDigestCron || '0 9 * * 0')}</code> · Last sent: \${sch.lastWeeklyDigestAt ? esc(fmtRel(sch.lastWeeklyDigestAt)) : 'never'}</div>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button class="xs" onclick="sendWeeklyDigest(false)">Refresh</button>
+            <button class="xs jade" onclick="sendWeeklyDigest(true)">Send to Telegram</button>
+          </div>
+        </div>
+        <div class="row" style="gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+          <span class="pill ok">\${wdAct.approvedOrPublishedInWindow || 0} approved (\${wd.windowDays || 7}d)</span>
+          <span class="pill warn">\${wdAct.skippedInWindow || 0} skipped</span>
+          <span class="pill blue">\${wdAct.editedInWindow || 0} edited</span>
+          <span class="pill">Zero-edit: \${wdAuto.zeroEditRatePct || 0}%</span>
+        </div>
+        <div class="subcard" style="margin-bottom:8px;">
+          <div class="kpi-label" style="margin-bottom:4px;">Top Skip Drivers Feeding Ranker</div>
+          \${(wd.topSkipReasons && wd.topSkipReasons.length)
+            ? wd.topSkipReasons.slice(0, 4).map((r) => '<div class="row between"><span>' + esc(r.label) + '</span><span class="mono">' + r.count + '</span></div>').join('')
+            : '<div class="muted">No skips logged in this 7d window.</div>'}
+        </div>
+        <div class="subcard" style="margin-bottom:8px;">
+          <div class="kpi-label" style="margin-bottom:4px;">48h Phoenix Hook Winners</div>
+          \${(wd.phoenix && wd.phoenix.topHooks && wd.phoenix.topHooks.length)
+            ? wd.phoenix.topHooks.slice(0, 3).map((h) => '<div class="row between"><code>' + esc(h.key) + '</code><span class="mono">avg ' + h.avgPhoenixScore + ' (' + h.totalBookmarks + 'bm)</span></div>').join('')
+            : '<div class="muted">Publish posts/replies and run 48h collector to populate hook rankings.</div>'}
+        </div>
+        <div class="subcard">
+          <div class="kpi-label" style="margin-bottom:4px;">Next-Week Self-Tuning Hints</div>
+          \${(wd.phoenix && wd.phoenix.recommendations && wd.phoenix.recommendations.length)
+            ? wd.phoenix.recommendations.slice(0, 4).map((r) => '<div class="muted" style="margin-bottom:3px;">• ' + esc(r) + '</div>').join('')
+            : '<div class="muted">Digest ready.</div>'}
+        </div>
+      </div>
+    </div>
+  \`;
+}
+
+async function triggerSchedulerJob(jobName) {
+  toast('Queueing ' + jobName + '...');
+  try {
+    const r = await api('/api/dashboard/scheduler/run', { method: 'POST', body: JSON.stringify({ jobName }) });
+    toast(jobName + ' ' + (r.queued ? 'queued (' + r.mode + ')' : 'ran (' + r.mode + ')'));
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function retryDlqJob(dlqJobId) {
+  try {
+    const r = await api('/api/dashboard/scheduler/dlq/retry', { method: 'POST', body: JSON.stringify({ dlqJobId }) });
+    toast('Requeued failed job (' + r.requeuedJobId + ')');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function clearDlq() {
+  try {
+    const r = await api('/api/dashboard/scheduler/dlq/clear', { method: 'POST', body: '{}' });
+    toast('Cleared ' + r.cleared + ' DLQ item(s)');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function sendWeeklyDigest(sendTelegram) {
+  toast(sendTelegram ? 'Sending Weekly Digest to Telegram...' : 'Refreshing Weekly Digest...');
+  try {
+    const r = await api('/api/dashboard/scheduler/digest', { method: 'POST', body: JSON.stringify({ sendTelegram: !!sendTelegram }) });
+    if (r.digest) STATE.weeklyDigest = r.digest;
+    if (sendTelegram) {
+      toast(r.telegramSent ? 'Weekly Digest sent to Telegram' : ('Digest built (Telegram: ' + (r.skippedReason || 'skipped') + ')'));
+    } else {
+      toast('Weekly Digest refreshed');
+    }
+    renderCurrentTab();
   } catch (err) { toast(err.message, 'err'); }
 }
 

@@ -92,29 +92,33 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Setova Social Growth OS · Command Center</title>
+  <title>Setova Social Growth OS · Workbench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg:#080B09; --surface:#101512; --surface2:#161E19; --inset:#0A0E0C;
-      --line:rgba(242,245,239,.085); --line-strong:rgba(242,245,239,.17);
-      --ink:#F3F6F0; --ink2:#D4DDD7; --muted:#889A90;
+      --bg:#090C0A; --rail:#0C100D; --surface:#111613; --surface2:#171F1A; --inset:#0A0E0B;
+      --line:rgba(242,245,239,.08); --line-strong:rgba(242,245,239,.16);
+      --ink:#F2F5EF; --ink2:#D0DBD4; --muted:#7D8E84;
       --lime:#D8FF40; --jade:#3FBF8A; --amber:#FBBF24; --red:#F87171; --blue:#60A5FA; --purple:#C084FC;
     }
     * { box-sizing:border-box; }
     body {
       margin:0;
-      background:radial-gradient(ellipse 80% 420px at 50% -140px, rgba(216,255,64,.06), transparent 70%), var(--bg);
+      background:var(--bg);
       color:var(--ink);
-      font:13.5px/1.52 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
-      padding-bottom:84px; -webkit-font-smoothing:antialiased;
+      font:13.5px/1.52 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+      -webkit-font-smoothing:antialiased;
     }
     details.accordion {
-      background:var(--surface); border:1px solid var(--line); border-radius:14px;
+      background:var(--surface); border:1px solid var(--line); border-radius:12px;
       padding:14px 18px; margin-top:14px;
     }
     details.accordion > summary {
-      cursor:pointer; font-weight:700; font-size:14.5px; list-style:none;
+      cursor:pointer; font-weight:700; font-size:14px; list-style:none;
       display:flex; align-items:center; justify-content:space-between; user-select:none;
+      font-family:"Space Grotesk","Inter",sans-serif;
     }
     details.accordion > summary::-webkit-details-marker { display:none; }
     details.accordion > summary::after { content:"▾"; color:var(--muted); font-size:13px; transition:transform .15s; }
@@ -122,21 +126,62 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
     details.accordion[open] > summary { margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid var(--line); }
     a { color:var(--jade); text-decoration:none; }
     a:hover { text-decoration:underline; }
-    code { font-family:ui-monospace,Menlo,monospace; background:rgba(255,255,255,.06); padding:1px 5px; border-radius:4px; font-size:12px; }
+    code { font-family:"JetBrains Mono",ui-monospace,Menlo,monospace; background:rgba(255,255,255,.06); padding:1px 5px; border-radius:4px; font-size:11.8px; }
 
-    /* Topbar */
-    .topbar {
-      position:sticky; top:0; z-index:40; backdrop-filter:blur(16px);
-      background:rgba(8,11,9,.9); border-bottom:1px solid var(--line);
+    /* Shell Architecture: Persistent Left Rail + Operational Top Strip + Workspace */
+    .app-shell { display:flex; min-height:100vh; }
+    .sidebar {
+      width:240px; flex-shrink:0; background:var(--rail); border-right:1px solid var(--line);
+      display:flex; flex-direction:column; position:sticky; top:0; height:100vh; overflow-y:auto;
+      z-index:50; transition:transform .18s ease;
     }
-    .topbar-inner {
-      max-width:1300px; margin:0 auto; padding:11px 22px;
-      display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;
+    .sidebar-head {
+      padding:16px 16px 14px; border-bottom:1px solid var(--line);
+      display:flex; align-items:center; justify-content:space-between; gap:10px;
     }
     .brand { display:flex; align-items:center; gap:10px; }
-    .brand-dot { width:9px; height:9px; border-radius:999px; background:var(--lime); box-shadow:0 0 12px var(--lime); }
-    .brand-title { font-weight:700; font-size:15px; letter-spacing:-.02em; }
-    .brand-sub { color:var(--muted); font-size:11.5px; }
+    .brand-dot { width:8px; height:8px; border-radius:999px; background:var(--lime); flex-shrink:0; }
+    .brand-title { font-family:"Space Grotesk","Inter",sans-serif; font-weight:700; font-size:14.5px; letter-spacing:-.025em; }
+    .brand-sub { color:var(--muted); font-size:11px; margin-top:2px; font-family:"JetBrains Mono",ui-monospace,monospace; }
+    .nav-scroll { flex:1; padding:10px 10px 14px; }
+    .nav-group { font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.1em; color:var(--muted); padding:12px 10px 5px; }
+    .tab-btn {
+      width:100%; display:flex; align-items:center; justify-content:space-between;
+      border:1px solid transparent; border-radius:8px; background:transparent;
+      color:var(--muted); padding:8px 10px; font-weight:500; font-size:13px; text-align:left;
+      margin-bottom:2px; transition:background .12s, color .12s, border-color .12s;
+    }
+    .tab-btn:hover { color:var(--ink); background:rgba(255,255,255,.035); border-color:transparent; }
+    .tab-btn.active {
+      color:#090C0A; background:var(--lime); border-color:var(--lime); font-weight:700;
+    }
+    .tab-cnt {
+      display:inline-block; padding:1px 6px; border-radius:999px; font-size:10.5px;
+      background:rgba(255,255,255,.08); color:var(--ink2);
+      font-family:"JetBrains Mono",ui-monospace,monospace; font-variant-numeric:tabular-nums;
+    }
+    .tab-btn.active .tab-cnt { background:rgba(9,12,10,.16); color:#090C0A; }
+    .sidebar-foot {
+      padding:10px 12px 14px; border-top:1px solid var(--line);
+    }
+    .quick-voice {
+      display:flex; align-items:center; justify-content:space-between; width:100%;
+      padding:6px 8px; border-radius:7px; background:var(--inset); border:1px solid var(--line);
+      color:var(--ink2); font-size:12px; margin-top:5px; text-align:left;
+    }
+    .quick-voice:hover { border-color:var(--lime); color:var(--ink); background:var(--surface2); }
+
+    .main-col { flex:1; min-width:0; display:flex; flex-direction:column; padding-bottom:84px; }
+    .topbar {
+      position:sticky; top:0; z-index:40; backdrop-filter:blur(12px);
+      background:rgba(9,12,10,.9); border-bottom:1px solid var(--line);
+    }
+    .topbar-inner {
+      padding:10px 22px;
+      display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;
+    }
+    .nav-mobile-btn { display:none; }
+    .nav-backdrop { display:none; position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:45; }
 
     .pills { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
     .pill {
@@ -154,45 +199,38 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
     .actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
     button, .btn {
       display:inline-flex; align-items:center; justify-content:center; gap:5px;
-      padding:7px 12px; border-radius:9px; border:1px solid var(--line-strong);
+      padding:7px 12px; border-radius:8px; border:1px solid var(--line-strong);
       background:var(--surface2); color:var(--ink); font:600 12.2px/1.2 inherit;
       cursor:pointer; transition:border-color .14s, background .14s, transform .08s;
     }
-    button:hover, .btn:hover { border-color:rgba(242,245,239,.34); background:#1B241F; text-decoration:none; }
+    button:hover, .btn:hover { border-color:rgba(242,245,239,.34); background:#1D2620; text-decoration:none; }
     button:active { transform:translateY(0.5px); }
     button:disabled { opacity:.48; cursor:not-allowed; }
-    button.primary { background:var(--lime); color:#080B09; border-color:var(--lime); }
+    button.primary { background:var(--lime); color:#090C0A; border-color:var(--lime); }
     button.primary:hover { background:#E3FF6B; }
     button.jade { background:rgba(63,191,138,.14); color:var(--jade); border-color:rgba(63,191,138,.36); }
     button.jade:hover { background:rgba(63,191,138,.24); }
+    button.purple { background:rgba(192,132,252,.14); color:var(--purple); border-color:rgba(192,132,252,.36); }
+    button.purple:hover { background:rgba(192,132,252,.24); }
     button.danger { background:rgba(248,113,113,.12); color:var(--red); border-color:rgba(248,113,113,.34); }
     button.danger:hover { background:rgba(248,113,113,.22); }
-    button.sm { padding:5px 9.5px; font-size:11.8px; border-radius:8px; }
+    button.sm { padding:5px 9.5px; font-size:11.8px; border-radius:7px; }
     button.xs { padding:3px 7.5px; font-size:11px; border-radius:6px; }
     button.ghost { background:transparent; border-color:var(--line); color:var(--muted); }
     button.ghost:hover { color:var(--ink); border-color:var(--line-strong); }
 
-    /* Tabs */
-    .tabs-wrap { max-width:1300px; margin:0 auto; padding:0 22px; border-top:1px solid var(--line); display:flex; gap:2px; overflow-x:auto; }
-    .tab-btn {
-      border:none; border-bottom:2px solid transparent; border-radius:0; background:transparent;
-      color:var(--muted); padding:10px 13px; font-weight:600; font-size:12.8px; white-space:nowrap;
-    }
-    .tab-btn:hover { color:var(--ink); background:transparent; }
-    .tab-btn.active { color:var(--lime); border-bottom-color:var(--lime); }
-    .tab-cnt {
-      display:inline-block; padding:1px 6px; border-radius:999px; font-size:10.8px;
-      background:rgba(255,255,255,.07); color:var(--ink2); margin-left:4px;
-      font-variant-numeric:tabular-nums;
-    }
-    .tab-btn.active .tab-cnt { background:rgba(216,255,64,.16); color:var(--lime); }
-
     /* Layout */
-    .wrap { max-width:1300px; margin:20px auto 0; padding:0 22px; }
-    .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }
-    .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
-    .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:14px; }
-    @media (max-width:560px) { .grid2 { grid-template-columns:1fr; } .topbar-inner, .wrap, .tabs-wrap { padding-inline:14px; } }
+    .wrap { max-width:1180px; width:100%; margin:20px auto 0; padding:0 24px; }
+    .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; }
+    .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:12px; }
+    .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(410px,1fr)); gap:14px; }
+    @media (max-width:960px) {
+      .sidebar { position:fixed; left:0; top:0; bottom:0; transform:translateX(-100%); }
+      .sidebar.open { transform:translateX(0); }
+      .nav-backdrop.open { display:block; }
+      .nav-mobile-btn { display:inline-flex; }
+    }
+    @media (max-width:560px) { .grid2 { grid-template-columns:1fr; } .topbar-inner, .wrap { padding-inline:14px; } }
 
     .card {
       background:linear-gradient(180deg, rgba(255,255,255,.018), rgba(255,255,255,0)), var(--surface);
@@ -319,47 +357,70 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <div>
-          <div class="brand-title">Setova Social Growth OS</div>
-          <div class="brand-sub" id="subMeta">Loading live status...</div>
+  <div class="nav-backdrop" id="navBackdrop" onclick="toggleMobileNav(false)"></div>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <div>
+            <div class="brand-title">Setova Growth OS</div>
+            <div class="brand-sub" id="subMeta">Loading live status...</div>
+          </div>
         </div>
+        <button class="xs ghost nav-mobile-btn" onclick="toggleMobileNav(false)" aria-label="Close navigation">✕</button>
       </div>
 
-      <div class="pills" id="statusPills"></div>
+      <nav class="nav-scroll" id="tabsNav" aria-label="Primary workbench sections">
+        <div class="nav-group">Daily Desk</div>
+        <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')"><span>Overview</span></button>
+        <button class="tab-btn" data-tab="inbound" onclick="switchTab('inbound')"><span>Inbound</span><span class="tab-cnt" id="cnt-inbound">0</span></button>
+        <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')"><span>Outbound</span><span class="tab-cnt" id="cnt-outbound">0</span></button>
+        <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')"><span>Dispatch &amp; Optimizer</span><span class="tab-cnt" id="cnt-dispatch">0</span></button>
 
-      <div class="actions">
-        <button class="sm jade" id="btnScanInbound" onclick="runScanInbound()">Scan Inbound</button>
-        <button class="sm jade" id="btnDiscoverOutbound" onclick="runDiscoverOutbound()">Discover Outbound</button>
-        <button class="sm" id="btnSyncPostiz" onclick="runSyncPostiz()">Sync Postiz</button>
-        <button class="sm" id="btnPauseToggle" onclick="togglePause()">Pause All</button>
-        <button class="sm ghost" onclick="loadState(true)">Refresh</button>
-        <a class="btn sm ghost" id="postizLink" href="https://postiz.ai-cdn.xyz" target="_blank" rel="noreferrer">Postiz ↗</a>
-        <button class="sm ghost" onclick="logout()">Sign Out</button>
+        <div class="nav-group">Studio &amp; Content</div>
+        <button class="tab-btn" data-tab="voices" onclick="switchTab('voices')"><span>Voices</span><span class="tab-cnt" id="cnt-voices">0</span></button>
+        <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')"><span>Campaigns</span><span class="tab-cnt" id="cnt-campaigns">0</span></button>
+        <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')"><span>Playbooks</span><span class="tab-cnt" id="cnt-playbooks">0</span></button>
+        <button class="tab-btn" data-tab="github" onclick="switchTab('github')"><span>GitHub</span><span class="tab-cnt" id="cnt-github">0</span></button>
+
+        <div class="nav-group">Intelligence &amp; System</div>
+        <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')"><span>CRM</span><span class="tab-cnt" id="cnt-crm">0</span></button>
+        <button class="tab-btn" data-tab="learning" onclick="switchTab('learning')"><span>Voice &amp; Learning</span><span class="tab-cnt" id="cnt-learning">0</span></button>
+        <button class="tab-btn" data-tab="config" onclick="switchTab('config')"><span>Config &amp; Prompts</span></button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="nav-group" style="padding:0 0 4px;">Voice Studios</div>
+        <div id="sidebarVoices"></div>
       </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="row">
+            <button class="sm ghost nav-mobile-btn" onclick="toggleMobileNav(true)">☰ Menu</button>
+            <div class="pills" id="statusPills"></div>
+          </div>
+
+          <div class="actions">
+            <button class="sm jade" id="btnScanInbound" onclick="runScanInbound()">Scan Inbound</button>
+            <button class="sm jade" id="btnDiscoverOutbound" onclick="runDiscoverOutbound()">Discover Outbound</button>
+            <button class="sm" id="btnSyncPostiz" onclick="runSyncPostiz()">Sync Postiz</button>
+            <button class="sm" id="btnPauseToggle" onclick="togglePause()">Pause All</button>
+            <button class="sm ghost" onclick="loadState(true)">Refresh</button>
+            <a class="btn sm ghost" id="postizLink" href="https://postiz.ai-cdn.xyz" target="_blank" rel="noreferrer">Postiz ↗</a>
+            <button class="sm ghost" onclick="logout()">Sign Out</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="wrap" id="appRoot">
+        <div class="empty">Loading Command Center...</div>
+      </main>
     </div>
-
-    <nav class="tabs-wrap" id="tabsNav">
-      <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">Overview</button>
-      <button class="tab-btn" data-tab="inbound" onclick="switchTab('inbound')">Inbound <span class="tab-cnt" id="cnt-inbound">0</span></button>
-      <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')">Outbound <span class="tab-cnt" id="cnt-outbound">0</span></button>
-      <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')">Campaigns <span class="tab-cnt" id="cnt-campaigns">0</span></button>
-      <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')">Playbooks <span class="tab-cnt" id="cnt-playbooks">0</span></button>
-      <button class="tab-btn" data-tab="voices" onclick="switchTab('voices')">Voices <span class="tab-cnt" id="cnt-voices">0</span></button>
-      <button class="tab-btn" data-tab="github" onclick="switchTab('github')">GitHub <span class="tab-cnt" id="cnt-github">0</span></button>
-      <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')">CRM <span class="tab-cnt" id="cnt-crm">0</span></button>
-      <button class="tab-btn" data-tab="learning" onclick="switchTab('learning')">Voice &amp; Learning <span class="tab-cnt" id="cnt-learning">0</span></button>
-      <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')">Dispatch &amp; Optimizer <span class="tab-cnt" id="cnt-dispatch">0</span></button>
-      <button class="tab-btn" data-tab="config" onclick="switchTab('config')">Config &amp; Prompts</button>
-    </nav>
-  </header>
-
-  <main class="wrap" id="appRoot">
-    <div class="empty">Loading Command Center...</div>
-  </main>
+  </div>
 
   <div class="toast" id="toast"></div>
 
@@ -483,12 +544,20 @@ async function loadState(showToast = false) {
   }
 }
 
+function toggleMobileNav(open) {
+  const sb = document.getElementById('sidebar');
+  const bd = document.getElementById('navBackdrop');
+  if (sb) sb.classList.toggle('open', Boolean(open));
+  if (bd) bd.classList.toggle('open', Boolean(open));
+}
+
 function switchTab(tab) {
   ACTIVE_TAB = tab;
   localStorage.setItem('xgrowth_tab', tab);
   document.querySelectorAll('.tab-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.tab === tab);
   });
+  toggleMobileNav(false);
   renderCurrentTab();
 }
 
@@ -545,6 +614,11 @@ function renderTopbar() {
   document.getElementById('cnt-crm').textContent = STATE.people.length;
   document.getElementById('cnt-learning').textContent = corpusTotal;
   document.getElementById('cnt-dispatch').textContent = queuedDisp;
+
+  const sv = document.getElementById('sidebarVoices');
+  if (sv) {
+    sv.innerHTML = STATE.accounts.map((a) => '<button class="quick-voice" onclick="FILTERS.voiceEditHandle=\\'' + esc(a.rawHandle) + '\\'; switchTab(\\'voices\\');"><span>' + esc(a.handle) + '</span><span class="pill ' + (a.accountType === 'personal' ? 'lime' : 'blue') + '" style="padding:1px 6px;font-size:10px;">' + esc(a.accountType === 'personal' ? 'FOUNDER' : 'BRAND') + '</span></button>').join('');
+  }
 
   document.querySelectorAll('.tab-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.tab === ACTIVE_TAB);
@@ -2352,6 +2426,54 @@ function renderLearningTab() {
       </div>
     </div>
 
+    <div class="card" style="margin-bottom:14px;">
+      <div class="row between" style="margin-bottom:8px;">
+        <div>
+          <strong>VM Chromium Browser Harvester (Get All 430+ Posts &amp; Replies)</strong>
+          <div class="muted">When X Search drops older replies, use the VM's headless Chromium to scroll <code>x.com/&lt;handle&gt;/with_replies</code> and intercept X GraphQL feeds directly.</div>
+        </div>
+        <div class="row">
+          \${(STATE.browserSessions || []).map((bs) => '<span class="pill ' + (bs.configured ? 'ok' : 'warn') + '">' + esc(bs.handle) + ': ' + (bs.configured ? (bs.verifiedUsername ? 'Verified' : 'Cookies Saved') : 'No Session') + '</span>').join('')}
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="subcard">
+          <div class="kpi-label" style="margin-bottom:6px;">Connect X Browser Session (Fast 10s Cookie Bridge)</div>
+          <div class="muted" style="margin-bottom:8px;">On <code>x.com</code> open Chrome DevTools → Application → Cookies → copy <code>auth_token</code> and <code>ct0</code> (or paste Cookie-Editor JSON).</div>
+          <div class="row" style="margin-bottom:6px;">
+            <select id="brSessAcct">\${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}</select>
+            <input type="text" id="brAuthToken" placeholder="auth_token cookie value" style="flex:1;min-width:140px;" />
+            <input type="text" id="brCt0" placeholder="ct0 cookie value" style="flex:1;min-width:140px;" />
+          </div>
+          <div class="row">
+            <input type="text" id="brCookieJson" placeholder="Or paste raw cookies JSON array [...]" style="flex:1;min-width:200px;" />
+            <button class="sm primary" onclick="saveBrowserSessionCookies()">Save Session</button>
+            <button class="sm jade" onclick="verifyBrowserSession()">Verify Login</button>
+          </div>
+        </div>
+        <div class="subcard">
+          <div class="kpi-label" style="margin-bottom:6px;">Harvest Full Timeline via VM Chromium</div>
+          <div class="muted" style="margin-bottom:8px;">Scrolls main timeline + <code>/with_replies</code> and auto-indexes new posts into 768d <code>pgvector</code>.</div>
+          <div class="row" style="margin-bottom:8px;">
+            <input type="text" id="brHarvestHandle" value="samywalters" placeholder="@handle to harvest" style="flex:1;min-width:140px;" />
+            <select id="brHarvestRole"><option value="own">Own Account</option><option value="reference">Reference Voice</option></select>
+            <input type="number" id="brHarvestMax" value="500" min="50" max="1000" style="width:85px;" />
+            <button class="sm primary" id="btnBrHarvest" onclick="runBrowserCorpusHarvest()">Harvest via VM Browser</button>
+          </div>
+          <details>
+            <summary class="muted" style="cursor:pointer;font-size:12px;">Or attempt 1-time X username/password login inside VM</summary>
+            <div class="row" style="margin-top:8px;">
+              <input type="text" id="brLoginUser" placeholder="X username" style="flex:1;min-width:110px;" />
+              <input type="password" id="brLoginPass" placeholder="Password" style="flex:1;min-width:110px;" />
+              <input type="text" id="brLoginVerify" placeholder="Email/Phone if asked" style="flex:1;min-width:120px;" />
+              <button class="xs" onclick="attemptBrowserLogin()">Run Login</button>
+            </div>
+            <div id="brChallengeBox" style="margin-top:8px;"></div>
+          </details>
+        </div>
+      </div>
+    </div>
+
     <div class="grid2">\${dnaCards}</div>
 
     <div class="card" style="margin-top:14px;">
@@ -2456,6 +2578,81 @@ async function syncVectorsNow() {
     toast('PgVector synced: ' + r.syncedPosts + ' posts, ' + r.syncedSkips + ' skips (' + r.totalVectors + ' total vectors)');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
+}
+
+async function saveBrowserSessionCookies() {
+  const handle = document.getElementById('brSessAcct').value;
+  const authToken = document.getElementById('brAuthToken').value.trim();
+  const ct0 = document.getElementById('brCt0').value.trim();
+  const cookiesJson = document.getElementById('brCookieJson').value.trim();
+  try {
+    const r = await api('/api/dashboard/browser/save-session', {
+      method: 'POST',
+      body: JSON.stringify({ handle, authToken, ct0, cookiesJson }),
+    });
+    toast('Saved VM browser cookies for ' + r.status.handle + ' (' + r.status.cookieCount + ' cookie(s))');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function verifyBrowserSession() {
+  const handle = document.getElementById('brSessAcct').value;
+  toast('Verifying X browser login in VM Chromium...');
+  try {
+    const r = await api('/api/dashboard/browser/verify-session', {
+      method: 'POST',
+      body: JSON.stringify({ handle }),
+    });
+    toast(r.message || 'Verified');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function attemptBrowserLogin() {
+  const handle = document.getElementById('brSessAcct').value;
+  const username = document.getElementById('brLoginUser').value.trim();
+  const password = document.getElementById('brLoginPass').value;
+  const emailOrPhone = document.getElementById('brLoginVerify').value.trim();
+  if (!username || !password) return toast('Enter username and password first', 'err');
+  toast('Running VM Chromium login flow...');
+  try {
+    const r = await api('/api/dashboard/browser/login', {
+      method: 'POST',
+      body: JSON.stringify({ handle, username, password, emailOrPhone }),
+    });
+    if (r.authenticated) {
+      toast(r.message);
+      await loadState();
+    } else {
+      toast(r.message, 'err');
+      const box = document.getElementById('brChallengeBox');
+      if (box && r.screenshotBase64) {
+        box.innerHTML = '<div class="muted" style="margin-bottom:4px;">' + esc(r.message) + '</div><img src="data:image/jpeg;base64,' + r.screenshotBase64 + '" style="max-width:100%;border-radius:8px;border:1px solid var(--line);" />';
+      }
+    }
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function runBrowserCorpusHarvest() {
+  const handle = document.getElementById('brHarvestHandle').value.trim();
+  const corpusRole = document.getElementById('brHarvestRole').value;
+  const maxPosts = Number(document.getElementById('brHarvestMax').value) || 500;
+  if (!handle) return toast('Enter an X handle first', 'err');
+  const btn = document.getElementById('btnBrHarvest');
+  if (btn) { btn.disabled = true; btn.textContent = 'Scrolling X...'; }
+  toast('VM Chromium scrolling @' + handle.replace(/^@/, '') + ' timeline & /with_replies (30-60s)...');
+  try {
+    const r = await api('/api/dashboard/browser/ingest-corpus', {
+      method: 'POST',
+      body: JSON.stringify({ handle, corpusRole, maxPosts, includeReplies: true }),
+    });
+    toast(r.handle + ': +' + r.insertedCount + ' new (' + r.updatedCount + ' refreshed, ' + r.graphqlResponsesCaptured + ' GraphQL batches) · ' + r.originalsCount + ' orig / ' + r.repliesCount + ' replies');
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Harvest via VM Browser'; }
+  }
 }
 
 /* ==================== TAB 6: DISPATCH & OPTIMIZER ==================== */
@@ -2695,14 +2892,17 @@ function renderConfigTab() {
           <textarea id="cfgPostRules" style="min-height:54px;">\${esc(pc.postExtraRules)}</textarea>
         </label>
         <div class="row" style="margin-bottom:10px;">
-          <label class="field" style="margin:0;width:150px;"><span>Max Reply Chars</span>
+          <label class="field" style="margin:0;width:140px;"><span>Max Reply Chars</span>
             <input type="number" id="cfgMaxChars" value="\${pc.maxReplyChars}" min="80" max="240" style="width:100%;" />
           </label>
-          <label class="row muted" style="margin-top:14px;font-size:12.5px;">
-            <input type="checkbox" id="cfgProdPersonal" \${pc.includeProductFactsOnPersonal ? 'checked' : ''} />
-            Include Setova product facts on @samywalters replies (keep OFF for pure Web3/AI builder voice)
+          <label class="field" style="margin:0;flex:1;min-width:170px;"><span>Allowed Languages (<code>en</code> or comma list, <code>all</code> disables filter)</span>
+            <input type="text" id="cfgAllowedLangs" value="\${esc((pc.allowedLanguages || ['en']).join(', '))}" style="width:100%;" />
           </label>
         </div>
+        <label class="row muted" style="margin-bottom:10px;font-size:12.5px;">
+          <input type="checkbox" id="cfgProdPersonal" \${pc.includeProductFactsOnPersonal ? 'checked' : ''} />
+          Include Setova product facts on @samywalters replies (keep OFF for pure Web3/AI builder voice)
+        </label>
         <label class="field">
           <span>Outbound Discovery Topics (comma-separated)</span>
           <input type="text" id="cfgTopics" value="\${esc(cfg.outboundTopics.join(', '))}" style="width:100%;" />
@@ -2846,6 +3046,7 @@ async function savePromptConfig() {
         replyExtraRules: document.getElementById('cfgReplyRules').value,
         postExtraRules: document.getElementById('cfgPostRules').value,
         maxReplyChars: Number(document.getElementById('cfgMaxChars').value) || 165,
+        allowedLanguages: document.getElementById('cfgAllowedLangs') ? document.getElementById('cfgAllowedLangs').value : 'en',
         includeProductFactsOnPersonal: document.getElementById('cfgProdPersonal').checked,
         outboundTopics: document.getElementById('cfgTopics').value,
         ...(rOv ? { customReplyPromptOverride: rOv.value } : {}),

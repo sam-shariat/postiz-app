@@ -10,6 +10,7 @@ import type {
   VoiceReplyPosture,
   VoiceStyleSettings,
 } from './db.js';
+import { harvestAccountTimelineViaBrowser } from './browser-harvester.js';
 import type { XDataProvider } from './provider.js';
 import { hashVectorText, type PgVectorStore } from './vectors.js';
 import { embedTextsWithVertex, resolveVertexConfig, type VertexConfig } from './vertex.js';
@@ -334,6 +335,65 @@ export function computeAccountVoiceDna(
   };
 }
 
+async function finalizeCorpusSyncAndVectors(params: {
+  store: GrowthStore;
+  cleanHandle: string;
+  acct: SocialAccountRecord | null;
+  vectorStore?: PgVectorStore | null;
+  vertexConfig?: VertexConfig;
+}) {
+  const allPosts = params.store.listAccountPosts({ accountHandle: params.cleanHandle, limit: 1000 });
+  const voiceDna = computeAccountVoiceDna(params.cleanHandle, allPosts);
+  const finalBounds = params.store.getAccountPostDateBounds(params.cleanHandle);
+
+  if (params.acct && voiceDna.topWinners.length > 0) {
+    params.store.upsertAccount({
+      handle: params.acct.handle,
+      voiceProfile: {
+        historicalWinners: voiceDna.topWinners.slice(0, 5).map((w) => ({
+          url: w.url,
+          text: w.text,
+          phoenixScore: w.phoenixScore,
+        })),
+        lastAnalyzedAt: new Date().toISOString(),
+      },
+    });
+  }
+
+  let vectorsIndexedCount = 0;
+  const vertexCfg = params.vertexConfig ?? resolveVertexConfig();
+  if (params.vectorStore && vertexCfg.enabled && allPosts.length > 0) {
+    try {
+      const existingHashes = await params.vectorStore.getExistingHashes('account_post');
+      const unindexed = allPosts.filter((p) => existingHashes.get(p.id) !== hashVectorText(p.cleanText));
+      if (unindexed.length > 0) {
+        const vecs = await embedTextsWithVertex(
+          unindexed.map((p) => p.cleanText),
+          { config: vertexCfg, taskType: 'RETRIEVAL_DOCUMENT', dimensionality: 768 },
+        );
+        vectorsIndexedCount = await params.vectorStore.upsertVectors(
+          unindexed.map((p, idx) => ({
+            id: `vec_post_${p.id}`,
+            sourceKind: 'account_post' as const,
+            sourceId: p.id,
+            accountHandle: p.accountHandle,
+            postType: p.postType,
+            postedAt: p.postedAt,
+            phoenixScore: p.phoenixScore,
+            textPreview: p.cleanText,
+            textHash: hashVectorText(p.cleanText),
+            embedding: vecs[idx]!,
+          })),
+        );
+      }
+    } catch {
+      // Vector indexing is best-effort
+    }
+  }
+
+  return { voiceDna, finalBounds, vectorsIndexedCount };
+}
+
 /**
  * Ingests historical originals, quotes, AND replies for any X account (`own` or `reference`)
  * using multi-window backwards `until:` pagination so repeating an ingest reaches deeper into history
@@ -507,55 +567,13 @@ export async function ingestAccountCorpus(params: {
     cursorUntilMs = nextUntilMs;
   }
 
-  const allPosts = params.store.listAccountPosts({ accountHandle: clean, limit: 500 });
-  const voiceDna = computeAccountVoiceDna(clean, allPosts);
-  const finalBounds = params.store.getAccountPostDateBounds(clean);
-
-  // Automatically sync Voice DNA winners back onto own connected account
-  if (acct && voiceDna.topWinners.length > 0) {
-    params.store.upsertAccount({
-      handle: acct.handle,
-      voiceProfile: {
-        historicalWinners: voiceDna.topWinners.slice(0, 5).map((w) => ({
-          url: w.url,
-          text: w.text,
-          phoenixScore: w.phoenixScore,
-        })),
-        lastAnalyzedAt: new Date().toISOString(),
-      },
-    });
-  }
-
-  let vectorsIndexedCount = 0;
-  const vertexCfg = params.vertexConfig ?? resolveVertexConfig();
-  if (params.vectorStore && vertexCfg.enabled && allPosts.length > 0) {
-    try {
-      const existingHashes = await params.vectorStore.getExistingHashes('account_post');
-      const unindexed = allPosts.filter((p) => existingHashes.get(p.id) !== hashVectorText(p.cleanText));
-      if (unindexed.length > 0) {
-        const vecs = await embedTextsWithVertex(
-          unindexed.map((p) => p.cleanText),
-          { config: vertexCfg, taskType: 'RETRIEVAL_DOCUMENT', dimensionality: 768 },
-        );
-        vectorsIndexedCount = await params.vectorStore.upsertVectors(
-          unindexed.map((p, idx) => ({
-            id: `vec_post_${p.id}`,
-            sourceKind: 'account_post' as const,
-            sourceId: p.id,
-            accountHandle: p.accountHandle,
-            postType: p.postType,
-            postedAt: p.postedAt,
-            phoenixScore: p.phoenixScore,
-            textPreview: p.cleanText,
-            textHash: hashVectorText(p.cleanText),
-            embedding: vecs[idx]!,
-          })),
-        );
-      }
-    } catch {
-      // Vector indexing is best-effort so X ingestion never fails on transient Vertex/Postgres hiccups
-    }
-  }
+  const { voiceDna, finalBounds, vectorsIndexedCount } = await finalizeCorpusSyncAndVectors({
+    store: params.store,
+    cleanHandle: clean,
+    acct,
+    vectorStore: params.vectorStore,
+    vertexConfig: params.vertexConfig,
+  });
 
   return {
     handle: `@${clean}`,
@@ -573,6 +591,149 @@ export async function ingestAccountCorpus(params: {
     oldestPostedAt: finalBounds.oldestPostedAt,
     newestPostedAt: finalBounds.latestPostedAt,
     voiceDna,
+  };
+}
+
+/**
+ * Ingests an explicit array of XTweet items (used by VM Playwright Browser Harvester or external feeders)
+ * through the exact same deduplication, Voice DNA calculation, and 768d pgvector pipeline.
+ */
+export async function ingestTweetsIntoCorpus(params: {
+  store: GrowthStore;
+  handle: string;
+  corpusRole?: AccountCorpusRole;
+  tweets: XTweet[];
+  backfillMode?: BackfillMode;
+  slicesRun?: number;
+  vectorStore?: PgVectorStore | null;
+  vertexConfig?: VertexConfig;
+}): Promise<IngestCorpusResult> {
+  const clean = cleanXHandle(params.handle);
+  if (!clean) throw new Error(`Invalid X handle: "${params.handle}"`);
+  const corpusRole: AccountCorpusRole = params.corpusRole ?? 'own';
+  const acct = corpusRole === 'own' ? params.store.getAccountByHandle(clean) : null;
+
+  let fetchedCount = 0;
+  let insertedCount = 0;
+  let updatedCount = 0;
+  let skippedFilteredCount = 0;
+  const seen = new Set<string>();
+
+  for (const t of params.tweets) {
+    if (t.isRetweet || seen.has(t.id)) {
+      skippedFilteredCount += 1;
+      continue;
+    }
+    if (t.authorHandle && cleanXHandle(t.authorHandle).toLowerCase() !== clean.toLowerCase()) {
+      skippedFilteredCount += 1;
+      continue;
+    }
+    seen.add(t.id);
+    fetchedCount += 1;
+
+    const cleanText = cleanCorpusText(t);
+    if (!cleanText || cleanText.length < 4) {
+      skippedFilteredCount += 1;
+      continue;
+    }
+    const postType: AccountPostType = t.isReply ? 'reply' : t.isQuote ? 'quote' : 'original';
+    const postedAt =
+      t.createdAtMs > 0
+        ? new Date(t.createdAtMs).toISOString()
+        : t.createdAt || new Date().toISOString();
+
+    const res = params.store.upsertAccountPost({
+      accountHandle: clean,
+      socialAccountId: acct?.id ?? null,
+      corpusRole,
+      xPostId: t.id,
+      postType,
+      inReplyToHandle: t.inReplyToHandle ?? null,
+      inReplyToText: t.quotedText ?? null,
+      url: t.url || `https://x.com/${clean}/status/${t.id}`,
+      text: t.text,
+      cleanText,
+      likes: t.likes,
+      replies: t.replies,
+      reposts: t.reposts,
+      quotes: t.quotes,
+      bookmarks: t.bookmarks,
+      views: t.views,
+      postedAt,
+    });
+    if (res.inserted) insertedCount += 1;
+    else updatedCount += 1;
+  }
+
+  const { voiceDna, finalBounds, vectorsIndexedCount } = await finalizeCorpusSyncAndVectors({
+    store: params.store,
+    cleanHandle: clean,
+    acct,
+    vectorStore: params.vectorStore,
+    vertexConfig: params.vertexConfig,
+  });
+
+  return {
+    handle: `@${clean}`,
+    corpusRole,
+    backfillMode: params.backfillMode ?? 'deep',
+    slicesRun: params.slicesRun ?? 1,
+    fetchedCount,
+    insertedCount,
+    updatedCount,
+    skippedFilteredCount,
+    originalsCount: voiceDna.originalsCount,
+    repliesCount: voiceDna.repliesCount,
+    quotesCount: voiceDna.quotesCount,
+    vectorsIndexedCount,
+    oldestPostedAt: finalBounds.oldestPostedAt,
+    newestPostedAt: finalBounds.latestPostedAt,
+    voiceDna,
+  };
+}
+
+export async function ingestAccountCorpusFromBrowser(params: {
+  store: GrowthStore;
+  handle: string;
+  sessionHandle?: string;
+  corpusRole?: AccountCorpusRole;
+  maxPosts?: number;
+  includeReplies?: boolean;
+  vectorStore?: PgVectorStore | null;
+  vertexConfig?: VertexConfig;
+}): Promise<
+  IngestCorpusResult & {
+    graphqlResponsesCaptured: number;
+    scrollStepsExecuted: number;
+    urlsVisited: string[];
+  }
+> {
+  const targetClean = cleanXHandle(params.handle);
+  if (!targetClean) throw new Error(`Invalid handle: "${params.handle}"`);
+  const sessionOwner = params.sessionHandle
+    ? cleanXHandle(params.sessionHandle)
+    : targetClean;
+  const harvested = await harvestAccountTimelineViaBrowser({
+    store: params.store,
+    handle: targetClean,
+    includeReplies: params.includeReplies,
+    maxPosts: params.maxPosts ?? 500,
+  });
+  const ingested = await ingestTweetsIntoCorpus({
+    store: params.store,
+    handle: targetClean,
+    corpusRole: params.corpusRole ?? (sessionOwner.toLowerCase() === targetClean.toLowerCase() ? 'own' : 'reference'),
+    tweets: harvested.tweets,
+    backfillMode: 'deep',
+    slicesRun: harvested.scrollStepsExecuted,
+    vectorStore: params.vectorStore,
+    vertexConfig: params.vertexConfig,
+  });
+  return {
+    ...ingested,
+    graphqlResponsesCaptured: harvested.graphqlResponsesCaptured,
+    scrollStepsExecuted: harvested.scrollStepsExecuted,
+    urlsVisited: harvested.urlsVisited,
   };
 }
 

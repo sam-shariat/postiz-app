@@ -214,6 +214,7 @@ export interface CustomPromptConfig {
   postExtraRules: string;
   includeProductFactsOnPersonal: boolean;
   maxReplyChars: number;
+  allowedLanguages: string[];
   customReplyPromptOverride: string;
   customGitHubPromptOverride: string;
   customPlaybookPromptOverride: string;
@@ -360,6 +361,7 @@ export const DEFAULT_CUSTOM_PROMPT_CONFIG: CustomPromptConfig = {
     'Lead with a sharp concrete observation, metric, or builder lesson in under 12 words. Zero AI clichés, zero hashtags, zero links in tweet 1.',
   includeProductFactsOnPersonal: false,
   maxReplyChars: 165,
+  allowedLanguages: ['en'],
   customReplyPromptOverride: '',
   customGitHubPromptOverride: '',
   customPlaybookPromptOverride: '',
@@ -1223,7 +1225,18 @@ export class GrowthStore {
   }
 
   setCustomPromptConfig(patch: Partial<CustomPromptConfig>): CustomPromptConfig {
-    const merged: CustomPromptConfig = { ...this.getCustomPromptConfig(), ...patch };
+    const cleanPatch = { ...patch };
+    if (patch.allowedLanguages !== undefined) {
+      const norm = Array.from(
+        new Set(
+          patch.allowedLanguages
+            .map((l) => l.trim().toLowerCase().slice(0, 8))
+            .filter(Boolean),
+        ),
+      );
+      cleanPatch.allowedLanguages = norm.length > 0 ? norm : ['en'];
+    }
+    const merged: CustomPromptConfig = { ...this.getCustomPromptConfig(), ...cleanPatch };
     this.setSetting('custom_prompt_config', JSON.stringify(merged));
     return merged;
   }

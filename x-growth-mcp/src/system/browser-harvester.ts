@@ -1,0 +1,704 @@
+import fs from 'node:fs';
+import { cleanXHandle, type XTweet } from '../apify.js';
+import type { GrowthStore } from './db.js';
+
+export interface StoredXCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Lax' | 'Strict' | 'None';
+  expires?: number;
+}
+
+export interface StoredBrowserSession {
+  handle: string;
+  cookies: StoredXCookie[];
+  verifiedUsername: string | null;
+  updatedAt: string;
+  lastError: string | null;
+}
+
+export interface BrowserSessionPublicStatus {
+  handle: string;
+  configured: boolean;
+  hasAuthToken: boolean;
+  hasCt0: boolean;
+  cookieCount: number;
+  verifiedUsername: string | null;
+  updatedAt: string | null;
+  lastError: string | null;
+  chromiumAvailable: boolean;
+}
+
+const SESSION_KEY_PREFIX = 'x_browser_session_';
+
+export function resolveChromiumExecutablePath(): string | null {
+  const candidates = [
+    process.env.PLAYWRIGHT_EXECUTABLE_PATH?.trim(),
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter((p): p is string => Boolean(p));
+
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // keep checking candidates
+    }
+  }
+  return null;
+}
+
+export function normalizeXCookiesInput(input: {
+  authToken?: string;
+  ct0?: string;
+  cookiesJson?: string | unknown[];
+}): StoredXCookie[] {
+  const out: StoredXCookie[] = [];
+  const seen = new Set<string>();
+
+  const pushCookie = (raw: Partial<StoredXCookie>) => {
+    const name = String(raw.name ?? '').trim();
+    const value = String(raw.value ?? '').trim();
+    if (!name || !value) return;
+    const domain = String(raw.domain ?? '.x.com').trim() || '.x.com';
+    const key = `${name}:${domain}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      name,
+      value,
+      domain: domain.startsWith('.') ? domain : `.${domain.replace(/^\.+/, '')}`,
+      path: String(raw.path ?? '/').trim() || '/',
+      httpOnly: raw.httpOnly !== undefined ? Boolean(raw.httpOnly) : name === 'auth_token',
+      secure: raw.secure !== undefined ? Boolean(raw.secure) : true,
+      sameSite: raw.sameSite === 'Strict' || raw.sameSite === 'None' ? raw.sameSite : 'Lax',
+      ...(typeof raw.expires === 'number' && Number.isFinite(raw.expires) ? { expires: raw.expires } : {}),
+    });
+  };
+
+  if (input.cookiesJson) {
+    try {
+      const parsed =
+        typeof input.cookiesJson === 'string'
+          ? (JSON.parse(input.cookiesJson) as unknown)
+          : input.cookiesJson;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as Record<string, unknown>;
+          const domain = String(obj.domain ?? '.x.com');
+          if (!/x\.com|twitter\.com/i.test(domain)) continue;
+          pushCookie({
+            name: String(obj.name ?? ''),
+            value: String(obj.value ?? ''),
+            domain: domain.replace('twitter.com', 'x.com'),
+            path: typeof obj.path === 'string' ? obj.path : '/',
+            httpOnly: typeof obj.httpOnly === 'boolean' ? obj.httpOnly : undefined,
+            secure: typeof obj.secure === 'boolean' ? obj.secure : true,
+          });
+        }
+      }
+    } catch {
+      throw new Error('Invalid cookiesJson format: expected a JSON array of browser cookies.');
+    }
+  }
+
+  if (input.authToken?.trim()) {
+    pushCookie({ name: 'auth_token', value: input.authToken.trim(), domain: '.x.com', httpOnly: true, secure: true });
+  }
+  if (input.ct0?.trim()) {
+    pushCookie({ name: 'ct0', value: input.ct0.trim(), domain: '.x.com', httpOnly: false, secure: true });
+  }
+
+  return out;
+}
+
+export function saveXBrowserSession(
+  store: GrowthStore,
+  handle: string,
+  input: {
+    authToken?: string;
+    ct0?: string;
+    cookiesJson?: string | unknown[];
+    verifiedUsername?: string | null;
+    lastError?: string | null;
+  },
+): BrowserSessionPublicStatus {
+  const clean = cleanXHandle(handle);
+  if (!clean) throw new Error(`Invalid handle: "${handle}"`);
+
+  const cookies = normalizeXCookiesInput(input);
+  const key = `${SESSION_KEY_PREFIX}${clean.toLowerCase()}`;
+  if (cookies.length === 0) {
+    store.setSetting(key, '');
+    return getXBrowserSessionStatus(store, clean);
+  }
+
+  const hasAuth = cookies.some((c) => c.name === 'auth_token');
+  const hasCt0 = cookies.some((c) => c.name === 'ct0');
+  if (!hasAuth || !hasCt0) {
+    throw new Error('Both `auth_token` and `ct0` X cookies are required for authenticated VM browsing.');
+  }
+
+  const session: StoredBrowserSession = {
+    handle: clean,
+    cookies,
+    verifiedUsername: input.verifiedUsername ?? null,
+    updatedAt: new Date().toISOString(),
+    lastError: input.lastError ?? null,
+  };
+  store.setSetting(key, JSON.stringify(session));
+  return getXBrowserSessionStatus(store, clean);
+}
+
+export function getXBrowserSession(store: GrowthStore, handle: string): StoredBrowserSession | null {
+  const clean = cleanXHandle(handle);
+  if (!clean) return null;
+  const raw = store.getSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as StoredBrowserSession;
+    if (!parsed || !Array.isArray(parsed.cookies) || parsed.cookies.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function getXBrowserSessionStatus(store: GrowthStore, handle: string): BrowserSessionPublicStatus {
+  const clean = cleanXHandle(handle);
+  const s = getXBrowserSession(store, clean);
+  const chromiumAvailable = Boolean(resolveChromiumExecutablePath());
+  if (!s) {
+    return {
+      handle: `@${clean}`,
+      configured: false,
+      hasAuthToken: false,
+      hasCt0: false,
+      cookieCount: 0,
+      verifiedUsername: null,
+      updatedAt: null,
+      lastError: null,
+      chromiumAvailable,
+    };
+  }
+  return {
+    handle: `@${clean}`,
+    configured: true,
+    hasAuthToken: s.cookies.some((c) => c.name === 'auth_token'),
+    hasCt0: s.cookies.some((c) => c.name === 'ct0'),
+    cookieCount: s.cookies.length,
+    verifiedUsername: s.verifiedUsername ?? null,
+    updatedAt: s.updatedAt ?? null,
+    lastError: s.lastError ?? null,
+    chromiumAvailable,
+  };
+}
+
+/**
+ * Recursively extracts structured XTweet objects from X Web App GraphQL payloads
+ * (`UserTweets`, `UserTweetsAndReplies`, `TweetDetail`, `HomeTimeline`).
+ */
+export function extractTweetsFromGraphQlPayload(
+  payload: unknown,
+  options?: { targetAuthorFilter?: string },
+): XTweet[] {
+  const results = new Map<string, XTweet>();
+  const targetLower = options?.targetAuthorFilter
+    ? cleanXHandle(options.targetAuthorFilter).toLowerCase()
+    : null;
+
+  const tryParseTweetResult = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    const obj = node as Record<string, unknown>;
+    const tweetObj =
+      obj.__typename === 'TweetWithVisibilityResults' && obj.tweet && typeof obj.tweet === 'object'
+        ? (obj.tweet as Record<string, unknown>)
+        : obj;
+
+    const legacy = tweetObj.legacy as Record<string, unknown> | undefined;
+    const restId = String(tweetObj.rest_id ?? legacy?.id_str ?? '').trim();
+    if (!/^\d{10,25}$/.test(restId) || !legacy) return;
+
+    // Extract author from core.user_results.result
+    const core = tweetObj.core as Record<string, unknown> | undefined;
+    const userRes = (core?.user_results as Record<string, unknown> | undefined)?.result as
+      | Record<string, unknown>
+      | undefined;
+    const userLegacy = userRes?.legacy as Record<string, unknown> | undefined;
+    const userCore = userRes?.core as Record<string, unknown> | undefined;
+    const authorHandle = cleanXHandle(
+      String(userLegacy?.screen_name ?? userCore?.screen_name ?? ''),
+    );
+    const authorName = String(userLegacy?.name ?? userCore?.name ?? authorHandle).trim();
+    if (!authorHandle) return;
+
+    const isRetweet = Boolean(legacy.retweeted_status_result || String(legacy.full_text ?? '').startsWith('RT @'));
+    if (isRetweet) return;
+
+    if (targetLower && authorHandle.toLowerCase() !== targetLower) {
+      return;
+    }
+
+    // Long posts >280 chars live inside note_tweet.note_tweet_results.result.text
+    const noteTweet = tweetObj.note_tweet as Record<string, unknown> | undefined;
+    const noteText = String(
+      ((noteTweet?.note_tweet_results as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined)
+        ?.text ?? '',
+    ).trim();
+    const rawText = (noteText || String(legacy.full_text ?? '')).trim();
+    if (!rawText) return;
+
+    const createdAt = String(legacy.created_at ?? '');
+    const createdAtMs = Date.parse(createdAt);
+    const viewsObj = tweetObj.views as Record<string, unknown> | undefined;
+    const inReplyToHandle = legacy.in_reply_to_screen_name
+      ? cleanXHandle(String(legacy.in_reply_to_screen_name))
+      : null;
+    const inReplyToId = legacy.in_reply_to_status_id_str
+      ? String(legacy.in_reply_to_status_id_str).trim()
+      : null;
+
+    const quotedResult = (tweetObj.quoted_status_result as Record<string, unknown> | undefined)?.result as
+      | Record<string, unknown>
+      | undefined;
+    const quotedLegacy = quotedResult?.legacy as Record<string, unknown> | undefined;
+    const quotedCore = (quotedResult?.core as Record<string, unknown> | undefined)?.user_results as
+      | Record<string, unknown>
+      | undefined;
+    const quotedAuthor = cleanXHandle(
+      String(
+        ((quotedCore?.result as Record<string, unknown> | undefined)?.legacy as Record<string, unknown> | undefined)
+          ?.screen_name ?? '',
+      ),
+    );
+
+    const parsed: XTweet = {
+      id: restId,
+      url: `https://x.com/${authorHandle}/status/${restId}`,
+      text: rawText,
+      createdAt,
+      createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+      authorHandle,
+      authorName: authorName || authorHandle,
+      authorFollowers: Number(userLegacy?.followers_count ?? 0) || 0,
+      likes: Number(legacy.favorite_count ?? 0) || 0,
+      replies: Number(legacy.reply_count ?? 0) || 0,
+      reposts: Number(legacy.retweet_count ?? 0) || 0,
+      quotes: Number(legacy.quote_count ?? 0) || 0,
+      bookmarks: Number(legacy.bookmark_count ?? 0) || 0,
+      views: Number(viewsObj?.count ?? 0) || 0,
+      isReply: Boolean(inReplyToId || inReplyToHandle),
+      isRetweet: false,
+      isQuote: Boolean(legacy.is_quote_status || quotedLegacy),
+      quotedText: quotedLegacy?.full_text ? String(quotedLegacy.full_text).trim() : null,
+      quotedAuthor: quotedAuthor || null,
+      inReplyToHandle,
+      inReplyToId,
+    };
+    results.set(restId, parsed);
+  };
+
+  const stack: unknown[] = [payload];
+  const visited = new Set<unknown>();
+  let steps = 0;
+  while (stack.length > 0 && steps < 25_000) {
+    steps += 1;
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || visited.has(cur)) continue;
+    visited.add(cur);
+
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+
+    const rec = cur as Record<string, unknown>;
+    if (rec.__typename === 'Tweet' || rec.__typename === 'TweetWithVisibilityResults' || (rec.rest_id && rec.legacy)) {
+      tryParseTweetResult(rec);
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+
+  return [...results.values()];
+}
+
+async function launchXBrowserContext(cookies: StoredXCookie[]) {
+  const { chromium } = await import('playwright-core');
+  const executablePath = resolveChromiumExecutablePath();
+  if (!executablePath) {
+    throw new Error(
+      'Chromium binary not found on host/container (checked PLAYWRIGHT_EXECUTABLE_PATH and /usr/bin/chromium-browser).',
+    );
+  }
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+    ],
+  });
+  const context = await browser.newContext({
+    viewport: { width: 1366, height: 900 },
+    locale: 'en-US',
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  });
+  if (cookies.length > 0) {
+    await context.addCookies(cookies);
+  }
+  return { browser, context };
+}
+
+/**
+ * Verifies whether stored X session cookies actually authenticate against x.com/home without hitting a login redirect.
+ */
+export async function verifyXBrowserSession(
+  store: GrowthStore,
+  handle: string,
+): Promise<{
+  ok: boolean;
+  authenticated: boolean;
+  currentUrl: string;
+  message: string;
+  status: BrowserSessionPublicStatus;
+}> {
+  const clean = cleanXHandle(handle);
+  const session = getXBrowserSession(store, clean);
+  if (!session) {
+    return {
+      ok: false,
+      authenticated: false,
+      currentUrl: '',
+      message: 'No browser cookies saved yet for this account.',
+      status: getXBrowserSessionStatus(store, clean),
+    };
+  }
+
+  const { browser, context } = await launchXBrowserContext(session.cookies);
+  try {
+    const page = await context.newPage();
+    await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 25_000 });
+    await page.waitForTimeout(2_500);
+    const currentUrl = page.url();
+    const isLoginGate = /\/i\/flow\/login|\/login/i.test(currentUrl);
+    const hasComposeOrTimeline = await page
+      .locator('[data-testid="primaryColumn"], [data-testid="SideNav_NewTweet_Button"]')
+      .count()
+      .then((n) => n > 0)
+      .catch(() => false);
+
+    const authenticated = !isLoginGate && hasComposeOrTimeline;
+    session.verifiedUsername = authenticated ? clean : null;
+    session.lastError = authenticated ? null : `Redirected or blocked at ${currentUrl}`;
+    session.updatedAt = new Date().toISOString();
+    store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+
+    return {
+      ok: authenticated,
+      authenticated,
+      currentUrl,
+      message: authenticated
+        ? `Authenticated browser session verified for @${clean}.`
+        : `Session cookies expired or challenged at ${currentUrl}. Refresh auth_token & ct0.`,
+      status: getXBrowserSessionStatus(store, clean),
+    };
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * One-time credential login helper on the VM Chromium browser.
+ * If X raises a CAPTCHA / anti-bot / 2FA challenge, immediately stops and returns
+ * `{ challengeRequired: true, screenshotBase64 }` rather than bypassing anything.
+ */
+export async function attemptXBrowserCredentialLogin(params: {
+  store: GrowthStore;
+  handle: string;
+  username: string;
+  password: string;
+  emailOrPhone?: string;
+}): Promise<{
+  ok: boolean;
+  authenticated: boolean;
+  challengeRequired: boolean;
+  message: string;
+  screenshotBase64?: string;
+  status: BrowserSessionPublicStatus;
+}> {
+  const clean = cleanXHandle(params.handle);
+  const { browser, context } = await launchXBrowserContext([]);
+  try {
+    const page = await context.newPage();
+    await page.goto('https://x.com/i/flow/login', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await page.waitForTimeout(2_500);
+
+    const userInput = page.locator('input[autocomplete="username"], input[name="text"]').first();
+    if ((await userInput.count()) === 0) {
+      const shot = (await page.screenshot({ type: 'jpeg', quality: 65 })).toString('base64');
+      return {
+        ok: false,
+        authenticated: false,
+        challengeRequired: true,
+        message: 'X login form did not render (possible block/challenge on VM IP). Use the 10-second auth_token + ct0 cookie import instead.',
+        screenshotBase64: shot,
+        status: getXBrowserSessionStatus(params.store, clean),
+      };
+    }
+
+    await userInput.fill(params.username.trim().replace(/^@/, ''));
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(2_200);
+
+    // Occasional unusual-activity identifier step (email/phone)
+    const verifyInput = page.locator('input[data-testid="ocfEnterTextTextInput"]');
+    if ((await verifyInput.count()) > 0 && params.emailOrPhone?.trim()) {
+      await verifyInput.fill(params.emailOrPhone.trim());
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(2_000);
+    }
+
+    const passInput = page.locator('input[name="password"], input[type="password"]').first();
+    if ((await passInput.count()) === 0) {
+      const shot = (await page.screenshot({ type: 'jpeg', quality: 65 })).toString('base64');
+      return {
+        ok: false,
+        authenticated: false,
+        challengeRequired: true,
+        message: 'X requested extra verification / CAPTCHA before password step. Paste auth_token + ct0 cookies instead.',
+        screenshotBase64: shot,
+        status: getXBrowserSessionStatus(params.store, clean),
+      };
+    }
+
+    await passInput.fill(params.password);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(4_000);
+
+    const cookies = await context.cookies('https://x.com');
+    const authCookie = cookies.find((c) => c.name === 'auth_token');
+    const ct0Cookie = cookies.find((c) => c.name === 'ct0');
+
+    if (authCookie && ct0Cookie && !/\/i\/flow\/login/i.test(page.url())) {
+      const status = saveXBrowserSession(params.store, clean, {
+        cookiesJson: cookies,
+        verifiedUsername: clean,
+        lastError: null,
+      });
+      return {
+        ok: true,
+        authenticated: true,
+        challengeRequired: false,
+        message: `Logged into X in VM browser and persisted ${cookies.length} session cookies for @${clean}.`,
+        status,
+      };
+    }
+
+    const shot = (await page.screenshot({ type: 'jpeg', quality: 65 })).toString('base64');
+    return {
+      ok: false,
+      authenticated: false,
+      challengeRequired: true,
+      message: `X asked for 2FA or challenge verification at ${page.url()}. Paste auth_token & ct0 cookies from your logged-in Chrome browser instead.`,
+      screenshotBase64: shot,
+      status: getXBrowserSessionStatus(params.store, clean),
+    };
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * Scrolls `https://x.com/<handle>` and `https://x.com/<handle>/with_replies` inside headless VM Chromium
+ * while intercepting X's live GraphQL (`UserTweets` / `UserTweetsAndReplies`) JSON responses + DOM fallback,
+ * capturing hundreds of historical posts & replies that X Search hides or truncates.
+ */
+export async function harvestAccountTimelineViaBrowser(params: {
+  store: GrowthStore;
+  handle: string;
+  sessionHandle?: string;
+  includeReplies?: boolean;
+  maxPosts?: number;
+  maxScrollStepsPerTab?: number;
+}): Promise<{
+  tweets: XTweet[];
+  graphqlResponsesCaptured: number;
+  scrollStepsExecuted: number;
+  urlsVisited: string[];
+}> {
+  const clean = cleanXHandle(params.handle);
+  if (!clean) throw new Error(`Invalid handle: "${params.handle}"`);
+
+  let session =
+    (params.sessionHandle ? getXBrowserSession(params.store, params.sessionHandle) : null) ??
+    getXBrowserSession(params.store, clean);
+  if (!session) {
+    for (const acct of params.store.listAccounts()) {
+      const candidate = getXBrowserSession(params.store, acct.handle);
+      if (candidate) {
+        session = candidate;
+        break;
+      }
+    }
+  }
+  if (!session) {
+    throw new Error(
+      `No VM X browser session configured yet (checked @${clean} and connected accounts). Save auth_token + ct0 cookies first.`,
+    );
+  }
+
+  const maxPosts = Math.min(1000, Math.max(20, Math.round(params.maxPosts ?? 500)));
+  const maxSteps = Math.min(90, Math.max(8, Math.round(params.maxScrollStepsPerTab ?? 45)));
+  const includeReplies = params.includeReplies !== false;
+
+  const { browser, context } = await launchXBrowserContext(session.cookies);
+  const collected = new Map<string, XTweet>();
+  let graphqlResponsesCaptured = 0;
+  let scrollStepsExecuted = 0;
+  const urlsVisited: string[] = [];
+
+  try {
+    const page = await context.newPage();
+
+    page.on('response', (res) => {
+      const url = res.url();
+      if (!/\/i\/api\/graphql\/.*\/(UserTweets|UserTweetsAndReplies|UserMedia)/i.test(url)) return;
+      if (res.status() !== 200) return;
+      void res
+        .json()
+        .then((json: unknown) => {
+          const parsed = extractTweetsFromGraphQlPayload(json, { targetAuthorFilter: clean });
+          if (parsed.length > 0) {
+            graphqlResponsesCaptured += 1;
+            for (const t of parsed) collected.set(t.id, t);
+          }
+        })
+        .catch(() => {});
+    });
+
+    const tabs = [`https://x.com/${clean}`];
+    if (includeReplies) {
+      tabs.push(`https://x.com/${clean}/with_replies`);
+    }
+
+    for (const tabUrl of tabs) {
+      if (collected.size >= maxPosts) break;
+      urlsVisited.push(tabUrl);
+      await page.goto(tabUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await page.waitForTimeout(2_800);
+
+      if (/\/i\/flow\/login|\/login/i.test(page.url())) {
+        throw new Error(
+          `X redirected to login while visiting ${tabUrl}. Your auth_token/ct0 session cookies may have expired.`,
+        );
+      }
+
+      let staleRounds = 0;
+      for (let step = 0; step < maxSteps; step++) {
+        if (collected.size >= maxPosts) break;
+        const prevCount = collected.size;
+
+        // DOM fallback sweep in case older cards already rendered before listener attached
+        const domCards = await page
+          .evaluate((targetHandle: string) => {
+            const out: Array<{
+              id: string;
+              url: string;
+              text: string;
+              createdAt: string;
+              isReply: boolean;
+            }> = [];
+            const articles = document.querySelectorAll('article[data-testid="tweet"]');
+            articles.forEach((art) => {
+              const timeEl = art.querySelector('time');
+              const linkEl = timeEl?.closest('a') as HTMLAnchorElement | null;
+              const href = linkEl?.getAttribute('href') || '';
+              const m = href.match(/^\/([^/]+)\/status\/(\d{10,25})/);
+              if (!m) return;
+              if (m[1]!.toLowerCase() !== targetHandle.toLowerCase()) return;
+              const textEl = art.querySelector('[data-testid="tweetText"]');
+              const text = textEl?.textContent?.trim() || '';
+              if (!text) return;
+              const socialCtx = art.querySelector('[data-testid="socialContext"]')?.textContent || '';
+              if (/reposted/i.test(socialCtx)) return;
+              out.push({
+                id: m[2]!,
+                url: `https://x.com/${m[1]}/status/${m[2]}`,
+                text,
+                createdAt: timeEl?.getAttribute('datetime') || '',
+                isReply: /replying to/i.test(art.textContent || ''),
+              });
+            });
+            return out;
+          }, clean)
+          .catch(() => []);
+
+        for (const d of domCards) {
+          if (!collected.has(d.id)) {
+            const ms = Date.parse(d.createdAt);
+            collected.set(d.id, {
+              id: d.id,
+              url: d.url,
+              text: d.text,
+              createdAt: d.createdAt,
+              createdAtMs: Number.isFinite(ms) ? ms : 0,
+              authorHandle: clean,
+              authorName: clean,
+              authorFollowers: 0,
+              likes: 0,
+              replies: 0,
+              reposts: 0,
+              quotes: 0,
+              bookmarks: 0,
+              views: 0,
+              isReply: d.isReply,
+              isRetweet: false,
+              isQuote: false,
+              quotedText: null,
+              quotedAuthor: null,
+            });
+          }
+        }
+
+        scrollStepsExecuted += 1;
+        await page.evaluate(() => {
+          window.scrollBy(0, 1250);
+        });
+        await page.waitForTimeout(950 + (step % 3) * 200);
+
+        if (collected.size === prevCount) {
+          staleRounds += 1;
+          if (staleRounds >= 7) break;
+        } else {
+          staleRounds = 0;
+        }
+      }
+    }
+
+    session.verifiedUsername = clean;
+    session.lastError = null;
+    session.updatedAt = new Date().toISOString();
+    params.store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+
+    return {
+      tweets: [...collected.values()].sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, maxPosts),
+      graphqlResponsesCaptured,
+      scrollStepsExecuted,
+      urlsVisited,
+    };
+  } finally {
+    await browser.close();
+  }
+}

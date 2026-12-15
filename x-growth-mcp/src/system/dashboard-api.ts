@@ -24,11 +24,18 @@ import type {
   WarmthTier,
 } from './db.js';
 import {
+  attemptXBrowserCredentialLogin,
+  getXBrowserSessionStatus,
+  saveXBrowserSession,
+  verifyXBrowserSession,
+} from './browser-harvester.js';
+import {
   buildSemanticVoiceCloningRagBlock,
   buildVoiceCloningRagBlock,
   computeAccountVoiceDna,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
+  ingestAccountCorpusFromBrowser,
   normalizeInspirationMix,
   resolveVoiceStyleSettings,
   type BackfillMode,
@@ -382,6 +389,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       },
       lastAnalyzedAt: a.voiceProfile.lastAnalyzedAt ?? null,
     })),
+    browserSessions: accounts.map((a) => getXBrowserSessionStatus(store, a.handle)),
     cursors,
     notifications,
     inbound,
@@ -816,6 +824,11 @@ export async function handleDashboardApiRequest(params: {
       }
       if (typeof body.maxReplyChars === 'number' && Number.isFinite(body.maxReplyChars)) {
         promptPatch.maxReplyChars = Math.min(240, Math.max(80, Math.round(body.maxReplyChars)));
+      }
+      if (Array.isArray(body.allowedLanguages)) {
+        promptPatch.allowedLanguages = body.allowedLanguages.map((l) => String(l).trim().toLowerCase()).filter(Boolean);
+      } else if (typeof body.allowedLanguages === 'string') {
+        promptPatch.allowedLanguages = body.allowedLanguages.split(/[,\s]+/).map((l) => l.trim().toLowerCase()).filter(Boolean);
       }
       if (typeof body.customReplyPromptOverride === 'string') {
         promptPatch.customReplyPromptOverride = body.customReplyPromptOverride;
@@ -1544,6 +1557,64 @@ export async function handleDashboardApiRequest(params: {
         includeReplies,
       });
       sendJson(res, 200, { ok: true, ...resIngest });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/save-session') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const status = saveXBrowserSession(store, handle, {
+        authToken: typeof body.authToken === 'string' ? body.authToken : undefined,
+        ct0: typeof body.ct0 === 'string' ? body.ct0 : undefined,
+        cookiesJson: typeof body.cookiesJson === 'string' || Array.isArray(body.cookiesJson) ? body.cookiesJson : undefined,
+      });
+      sendJson(res, 200, { ok: true, status });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/verify-session') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const verified = await verifyXBrowserSession(store, handle);
+      sendJson(res, verified.ok ? 200 : 400, verified);
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/login') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const username = String(body.username ?? handle).trim();
+      const password = String(body.password ?? '');
+      if (!password) {
+        sendJson(res, 400, { ok: false, error: 'password is required.' });
+        return true;
+      }
+      const loginRes = await attemptXBrowserCredentialLogin({
+        store,
+        handle,
+        username,
+        password,
+        emailOrPhone: typeof body.emailOrPhone === 'string' ? body.emailOrPhone : undefined,
+      });
+      sendJson(res, 200, loginRes);
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/ingest-corpus') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'Valid handle is required.' });
+        return true;
+      }
+      const maxPosts = Math.min(1000, Math.max(20, Number(body.maxPosts) || 500));
+      const includeReplies = body.includeReplies !== false;
+      const corpusRole: AccountCorpusRole = body.corpusRole === 'reference' ? 'reference' : 'own';
+      const result = await ingestAccountCorpusFromBrowser({
+        store,
+        handle,
+        corpusRole,
+        maxPosts,
+        includeReplies,
+        vectorStore: deps.vectorStore,
+      });
+      sendJson(res, 200, { ok: true, ...result });
       return true;
     }
 

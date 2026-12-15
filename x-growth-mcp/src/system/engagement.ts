@@ -84,6 +84,84 @@ function clamp01(n: number): number {
   return Math.max(0, Math.min(1, n));
 }
 
+const NON_LATIN_SCRIPT_REGEX =
+  /[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+const TURKISH_CHAR_REGEX = /[ğĞşŞıİçÇöÖüÜ]/g;
+const NON_ENGLISH_LATIN_STOPWORDS = new Set([
+  'los', 'las', 'del', 'que', 'para', 'por', 'una', 'unos', 'unas', 'con', 'como', 'pero',
+  'sobre', 'entre', 'porque', 'cuando', 'donde', 'quien', 'todos', 'esta', 'este', 'estos',
+  'son', 'muy', 'mas', 'más', 'hay', 'ser', 'tiene', 'tienen', 'agentes', 'monederos',
+  'nao', 'não', 'com', 'voce', 'você', 'muito', 'tudo', 'isso', 'mais', 'dos', 'das', 'nos', 'nas', 'pelos',
+  'pour', 'avec', 'dans', 'une', 'des', 'les', 'sont', 'mais', 'chez', 'cette', 'nous', 'vous', 'sur', 'quels',
+  'und', 'nicht', 'eine', 'der', 'die', 'das', 'mit', 'fur', 'für', 'auch', 'sind', 'wie', 'oder',
+  'che', 'per', 'gli', 'della', 'nel', 'nella', 'sono', 'questo', 'questa',
+  'bir', 'icin', 'için', 'ile', 'gibi', 'ama', 'daha', 'cok', 'çok', 'degil', 'değil', 'olan',
+  'yang', 'dengan', 'untuk', 'dari', 'tidak', 'ini', 'itu', 'dan', 'atau', 'bisa',
+]);
+const ENGLISH_ANCHOR_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'this', 'that', 'you', 'are', 'is', 'was', 'will',
+  'have', 'from', 'what', 'how', 'why', 'can', 'just', 'but', 'not', 'your',
+  'they', 'about', 'into', 'our', 'more', 'when', 'here', 'there', 'only',
+]);
+
+/**
+ * Checks whether a tweet matches the configured `allowedLanguages` (default `['en']`).
+ * When English-only (`en`) is active, rejects non-Latin scripts and clear non-English Latin tweets
+ * while preserving concise English crypto/builder posts & slang cleanly.
+ */
+export function matchesAllowedLanguages(text: string, allowedLanguages: string[] = ['en']): boolean {
+  const normalized = allowedLanguages.map((l) => l.trim().toLowerCase()).filter(Boolean);
+  if (normalized.length === 0 || normalized.includes('all') || normalized.includes('*')) {
+    return true;
+  }
+  if (!normalized.includes('en')) {
+    return true;
+  }
+
+  const stripped = stripUrlsForLengthCheck(text)
+    .replace(/@[a-zA-Z0-9_]+/g, ' ')
+    .replace(/[$#][a-zA-Z0-9_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return true;
+
+  if (NON_LATIN_SCRIPT_REGEX.test(stripped)) {
+    return false;
+  }
+
+  const tokens = stripped
+    .toLowerCase()
+    .replace(/[^a-z\u00C0-\u024F\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  if (tokens.length === 0) return true;
+
+  let enHits = 0;
+  let foreignHits = 0;
+  for (const t of tokens) {
+    if (ENGLISH_ANCHOR_WORDS.has(t)) enHits += 1;
+    if (NON_ENGLISH_LATIN_STOPWORDS.has(t)) foreignHits += 1;
+  }
+
+  const turkishChars = (stripped.match(TURKISH_CHAR_REGEX) ?? []).length;
+  if (turkishChars >= 2 && enHits === 0) return false;
+  if (foreignHits >= 2 && enHits === 0) return false;
+  if (foreignHits >= 4 && foreignHits > enHits * 2) return false;
+
+  return true;
+}
+
+export function buildSearchLanguageSuffix(allowedLanguages: string[] = ['en']): string {
+  const clean = Array.from(
+    new Set(allowedLanguages.map((l) => l.trim().toLowerCase()).filter(Boolean)),
+  );
+  if (clean.includes('all') || clean.includes('*')) return '';
+  const codes = clean.filter((c) => /^[a-z]{2,3}$/.test(c));
+  if (codes.length === 0) return ' lang:en';
+  if (codes.length === 1) return ` lang:${codes[0]}`;
+  return ` (${codes.map((c) => `lang:${c}`).join(' OR ')})`;
+}
+
 /**
  * Deterministic 5-signal candidate ranker matching Handoff §4:
  * Topic relevance (30%) + Conversation potential (25%) + Freshness (20%)
@@ -874,6 +952,7 @@ export async function discoverOutboundOpportunities(params: {
   cooldownSkippedCount: number;
   botSkippedCount: number;
   mutedSkippedCount: number;
+  languageSkippedCount: number;
   lowGroxSkippedCount: number;
   queueTotalPending: number;
   added: ConversationRecord[];
@@ -906,9 +985,11 @@ export async function discoverOutboundOpportunities(params: {
       ? params.topics
       : Array.from(new Set([...baseTopics, ...playbookKeywords])).slice(0, 10);
 
-  const queries: string[] = [buildDynamicDebatesQuery(activeTopics, sinceDate, 12)];
+  const allowedLangs = params.store.getCustomPromptConfig().allowedLanguages ?? ['en'];
+  const langSuffix = buildSearchLanguageSuffix(allowedLangs);
+  const queries: string[] = [`${buildDynamicDebatesQuery(activeTopics, sinceDate, 12)}${langSuffix}`];
   if (mergedWatchlist.length > 0) {
-    queries.push(buildReplyRadarQuery(mergedWatchlist.slice(0, 14), sinceDate));
+    queries.push(`${buildReplyRadarQuery(mergedWatchlist.slice(0, 14), sinceDate)}${langSuffix}`);
   }
 
   let rawTweets: XTweet[];
@@ -937,9 +1018,14 @@ export async function discoverOutboundOpportunities(params: {
   let cooldownSkippedCount = 0;
   let botSkippedCount = 0;
   let mutedSkippedCount = 0;
+  let languageSkippedCount = 0;
   for (const t of rawTweets) {
     if (seenIds.has(t.id)) continue;
     seenIds.add(t.id);
+    if (!matchesAllowedLanguages(t.text, allowedLangs)) {
+      languageSkippedCount += 1;
+      continue;
+    }
     if (isLowQualityOutboundNoise(t, ownHandlesLower)) continue;
     const botCheck = detectSuspectedBot(t);
     if (botCheck.isBot) {
@@ -1063,6 +1149,7 @@ export async function discoverOutboundOpportunities(params: {
     cooldownSkippedCount,
     botSkippedCount,
     mutedSkippedCount,
+    languageSkippedCount,
     lowGroxSkippedCount,
     queueTotalPending,
     added,

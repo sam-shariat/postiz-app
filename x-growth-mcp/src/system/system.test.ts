@@ -17,11 +17,17 @@ import {
 } from './github.js';
 import { harvestGoodXReplies } from './reply-patterns.js';
 import {
+  extractTweetsFromGraphQlPayload,
+  getXBrowserSessionStatus,
+  saveXBrowserSession,
+} from './browser-harvester.js';
+import {
   buildSemanticVoiceCloningRagBlock,
   buildVoiceCloningRagBlock,
   computeAccountVoiceDna,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
+  ingestTweetsIntoCorpus,
   normalizeInspirationMix,
 } from './corpus.js';
 import {
@@ -85,10 +91,12 @@ import {
 } from './optimizer.js';
 import {
   buildReplyGenerationPrompt,
+  buildSearchLanguageSuffix,
   classifyInboundInteraction,
   discoverOutboundOpportunities,
   extractPostArgument,
   generateThreeReplyOptions,
+  matchesAllowedLanguages,
   scanInboundInteractions,
   scoreOutboundCandidate,
   validateReplySpecificity,
@@ -2694,6 +2702,183 @@ describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Histori
       assert.ok(feedbacks.some((f) => f.postId === '9999999999999' && f.bookmarks === 19));
     } finally {
       resetVertexTokenCache();
+      store.close();
+    }
+  });
+
+  it('Phase 3.5: enforces English-only outbound filter and parses X GraphQL payloads for VM browser timeline harvesting', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      // 1. Language filter helper + outbound discovery lang:en enforcement
+      assert.equal(matchesAllowedLanguages('building smart wallets on Base for AI agents?', ['en']), true);
+      assert.equal(matchesAllowedLanguages('Yapay zeka ajanları için Base ağında akıllı cüzdanlar nasıl çalışıyor?', ['en']), false);
+      assert.equal(matchesAllowedLanguages('これは暗号資産ウォレットとAIエージェントの未来です', ['en']), false);
+      assert.equal(matchesAllowedLanguages('El futuro de los monederos inteligentes en Base para agentes', ['en']), false);
+      assert.equal(matchesAllowedLanguages('El futuro de los monederos en Base', ['all']), true);
+      assert.equal(buildSearchLanguageSuffix(['en']), ' lang:en');
+      assert.equal(buildSearchLanguageSuffix(['all']), '');
+
+      const capturedQueries: string[] = [];
+      const langProvider: XDataProvider = {
+        name: 'mock-lang',
+        searchTweets: async ({ searchTerms }) => {
+          capturedQueries.push(...searchTerms);
+          return [
+            makeTweet({
+              id: 'tr_non_en_1',
+              authorHandle: 'tr_builder',
+              authorFollowers: 15_000,
+              text: 'Base ağında yapay zeka ajanları için cüzdan altyapısı neden bu kadar önemli?',
+              likes: 40,
+              replies: 8,
+            }),
+            makeTweet({
+              id: 'ar_non_en_1',
+              authorHandle: 'ar_builder',
+              authorFollowers: 20_000,
+              text: 'مستقبل المحافظ الذكية والعملات الرقمية على شبكة بيس؟',
+              likes: 50,
+              replies: 10,
+            }),
+            makeTweet({
+              id: 'en_good_1',
+              authorHandle: 'base_builder',
+              authorFollowers: 18_000,
+              text: 'Why do most smart wallet session keys still break when AI agents batch swaps on Base?',
+              likes: 35,
+              replies: 7,
+            }),
+          ];
+        },
+        fetchInboundInteractions: async () => [],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async () => [],
+      };
+
+      const disc = await discoverOutboundOpportunities({
+        store,
+        provider: langProvider,
+        accountHandle: 'samywalters',
+        targetAddCount: 5,
+        minScore: 10,
+      });
+      assert.ok(capturedQueries.every((q) => q.includes('lang:en')));
+      assert.equal(disc.languageSkippedCount, 2);
+      assert.equal(disc.insertedCount, 1);
+      assert.equal(disc.added[0]?.authorHandle, 'base_builder');
+
+      // 2. VM Browser cookie store (never returns secret cookie values) & X GraphQL recursive parser
+      const savedStatus = saveXBrowserSession(store, 'samywalters', {
+        authToken: 'secret-auth-tok-123',
+        ct0: 'secret-ct0-csrf-456',
+      });
+      assert.equal(savedStatus.configured, true);
+      assert.equal(savedStatus.hasAuthToken, true);
+      assert.equal(savedStatus.hasCt0, true);
+      const statusJson = JSON.stringify(getXBrowserSessionStatus(store, 'samywalters'));
+      assert.equal(statusJson.includes('secret-auth-tok-123'), false);
+      assert.equal(statusJson.includes('secret-ct0-csrf-456'), false);
+
+      const sampleGraphQl = {
+        data: {
+          user: {
+            result: {
+              timeline_v2: {
+                timeline: {
+                  instructions: [
+                    {
+                      entries: [
+                        {
+                          content: {
+                            itemContent: {
+                              tweet_results: {
+                                result: {
+                                  __typename: 'Tweet',
+                                  rest_id: '1888888888888888881',
+                                  core: {
+                                    user_results: {
+                                      result: { legacy: { screen_name: 'SamyWalters', name: 'Sam', followers_count: 1200 } },
+                                    },
+                                  },
+                                  views: { count: '4200' },
+                                  note_tweet: {
+                                    note_tweet_results: {
+                                      result: {
+                                        text: 'long note tweet about non-custodial smart wallets on Base with bounded session keys and zero seed phrase friction.',
+                                      },
+                                    },
+                                  },
+                                  legacy: {
+                                    id_str: '1888888888888888881',
+                                    full_text: 'truncated fallback text',
+                                    created_at: 'Mon Dec 14 10:00:00 +0000 2026',
+                                    favorite_count: 25,
+                                    reply_count: 4,
+                                    retweet_count: 3,
+                                    quote_count: 1,
+                                    bookmark_count: 9,
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        },
+                        {
+                          content: {
+                            itemContent: {
+                              tweet_results: {
+                                result: {
+                                  __typename: 'Tweet',
+                                  rest_id: '1888888888888888882',
+                                  core: {
+                                    user_results: {
+                                      result: { legacy: { screen_name: 'SamyWalters', name: 'Sam' } },
+                                    },
+                                  },
+                                  legacy: {
+                                    id_str: '1888888888888888882',
+                                    full_text: '@jessepollak yeah smart wallet onboarding on Base feels instant now',
+                                    in_reply_to_screen_name: 'jessepollak',
+                                    in_reply_to_status_id_str: '1888888888888888000',
+                                    created_at: 'Mon Dec 14 11:00:00 +0000 2026',
+                                    favorite_count: 7,
+                                    reply_count: 1,
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      };
+
+      const extracted = extractTweetsFromGraphQlPayload(sampleGraphQl, { targetAuthorFilter: 'samywalters' });
+      assert.equal(extracted.length, 2);
+      const longPost = extracted.find((t) => t.id === '1888888888888888881');
+      assert.ok(longPost?.text.includes('long note tweet'));
+      assert.equal(longPost?.bookmarks, 9);
+      assert.equal(longPost?.views, 4200);
+      const replyPost = extracted.find((t) => t.id === '1888888888888888882');
+      assert.equal(replyPost?.isReply, true);
+      assert.equal(replyPost?.inReplyToHandle, 'jessepollak');
+
+      const ingested = await ingestTweetsIntoCorpus({
+        store,
+        handle: 'samywalters',
+        corpusRole: 'own',
+        tweets: extracted,
+      });
+      assert.equal(ingested.insertedCount, 2);
+      assert.equal(ingested.originalsCount, 1);
+      assert.equal(ingested.repliesCount, 1);
+    } finally {
       store.close();
     }
   });

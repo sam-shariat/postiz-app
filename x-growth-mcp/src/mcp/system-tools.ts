@@ -51,6 +51,7 @@ import {
   buildVoiceProfileSummary,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
+  ingestAccountCorpusFromBrowser,
   normalizeInspirationMix,
   resolveVoiceStyleSettings,
 } from '../system/corpus.js';
@@ -1654,6 +1655,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
         action: z
           .enum([
             'ingest_corpus',
+            'browser_ingest_corpus',
             'search_corpus',
             'semantic_search',
             'sync_vectors',
@@ -1673,7 +1675,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           .enum(['deep', 'latest', 'older'])
           .optional()
           .describe('deep (multi-slice + Top winners, default), older (resume before oldest stored date), latest (recent slice only)'),
-        max_posts: z.number().int().min(15).max(500).optional().describe('Target new posts (15..500, default: 100)'),
+        max_posts: z.number().int().min(15).max(1000).optional().describe('Target posts (15..1000, default: 100 for Apify or 500 for VM browser)'),
         include_replies: z.boolean().optional().describe('Default: true (backfills both originals and replies)'),
         query: z.string().optional().describe('Text or topic to search historical posts, check overlap, or preview Voice RAG'),
         post_type: z.enum(['original', 'reply', 'quote', 'thread_part']).optional(),
@@ -1890,6 +1892,24 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             `Updated Voice Studio configuration for **@${updated.handle}**.\n- **Blend (100%):** ${resolvedMix.map((m) => `${m.weightPct}% @${m.handle}`).join(' · ')}`,
             { account: updated, inspirationMix: resolvedMix, ragPreview },
           );
+        }
+
+        if (action === 'browser_ingest_corpus') {
+          const r = await ingestAccountCorpusFromBrowser({
+            store: deps.store,
+            vectorStore: deps.vectorStore,
+            handle,
+            corpusRole: args.corpus_role ?? 'own',
+            maxPosts: args.max_posts ?? 500,
+            includeReplies: args.include_replies !== false,
+          });
+          const md = [
+            `## VM Browser Timeline Synced: ${r.handle}`,
+            `- **GraphQL Batches:** ${r.graphqlResponsesCaptured} · **Scroll Steps:** ${r.scrollStepsExecuted}`,
+            `- **Fetched:** ${r.fetchedCount} · **New:** ${r.insertedCount} · **Refreshed:** ${r.updatedCount} · **Vectors indexed:** ${r.vectorsIndexedCount}`,
+            `- **Stored Breakdown:** ${r.originalsCount} originals · ${r.repliesCount} replies · ${r.quotesCount} quotes`,
+          ].join('\n');
+          return ok(md, r as unknown as Record<string, unknown>);
         }
 
         if (action === 'search_corpus') {

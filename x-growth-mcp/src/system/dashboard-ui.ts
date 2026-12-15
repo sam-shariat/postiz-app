@@ -350,6 +350,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')">Playbooks <span class="tab-cnt" id="cnt-playbooks">0</span></button>
       <button class="tab-btn" data-tab="github" onclick="switchTab('github')">GitHub <span class="tab-cnt" id="cnt-github">0</span></button>
       <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')">CRM <span class="tab-cnt" id="cnt-crm">0</span></button>
+      <button class="tab-btn" data-tab="learning" onclick="switchTab('learning')">Voice &amp; Learning <span class="tab-cnt" id="cnt-learning">0</span></button>
       <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')">Dispatch &amp; Optimizer <span class="tab-cnt" id="cnt-dispatch">0</span></button>
       <button class="tab-btn" data-tab="config" onclick="switchTab('config')">Config &amp; Prompts</button>
     </nav>
@@ -394,11 +395,18 @@ const FILTERS = {
   promptPreviewKind: 'reply',
   voiceEditHandle: 'samywalters',
   playbookId: '',
+  corpusHandle: 'all',
+  corpusType: 'all',
+  corpusSort: 'recent',
+  corpusSearch: '',
 };
 let PLAYBOOK_DRAFTS = null;
 let SHOW_NEW_PLAYBOOK = false;
+let OVERLAP_RESULT = null;
 const DRAFT_STATE = {};
 const EXPANDED_POSTS = {};
+const SKIP_DRAWER_OPEN = {};
+const SKIP_REASON_SELECTED = {};
 const POST_EDIT_OPEN = {};
 let SHOW_ADD_POST = false;
 let SHOW_NEW_CAMPAIGN = false;
@@ -518,12 +526,16 @@ function renderTopbar() {
   const queuedDisp = STATE.dispatch.items.filter((d) => d.status === 'queued').length;
   const ghDrafts = STATE.github ? STATE.github.events.filter((e) => e.status === 'draft_ready').length : 0;
   const pbCount = STATE.playbooks ? STATE.playbooks.filter((p) => p.enabled).length : 0;
+  const corpusTotal = STATE.corpus && STATE.corpus.countsByHandle
+    ? STATE.corpus.countsByHandle.reduce((s, c) => s + (c.total || 0), 0)
+    : 0;
   document.getElementById('cnt-inbound').textContent = openIn;
   document.getElementById('cnt-outbound').textContent = openOut;
   document.getElementById('cnt-campaigns').textContent = STATE.campaigns.length;
   document.getElementById('cnt-playbooks').textContent = pbCount;
   document.getElementById('cnt-github').textContent = ghDrafts;
   document.getElementById('cnt-crm').textContent = STATE.people.length;
+  document.getElementById('cnt-learning').textContent = corpusTotal;
   document.getElementById('cnt-dispatch').textContent = queuedDisp;
 
   document.querySelectorAll('.tab-btn').forEach((b) => {
@@ -541,6 +553,7 @@ function renderCurrentTab() {
   else if (ACTIVE_TAB === 'playbooks') root.innerHTML = renderPlaybooksTab();
   else if (ACTIVE_TAB === 'github') root.innerHTML = renderGitHubTab();
   else if (ACTIVE_TAB === 'crm') root.innerHTML = renderCrmTab();
+  else if (ACTIVE_TAB === 'learning') root.innerHTML = renderLearningTab();
   else if (ACTIVE_TAB === 'dispatch') root.innerHTML = renderDispatchOptimizerTab();
   else if (ACTIVE_TAB === 'config') root.innerHTML = renderConfigTab();
 }
@@ -779,9 +792,37 @@ function renderConversationsTab(kind) {
             <div class="row">
               <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Bookmark</button>
               <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">Thread</button>
-              <button class="sm danger" onclick="updateConv('\${esc(c.id)}', 'skipped')">Skip</button>
+              <button class="sm danger" onclick="toggleSkipDrawer('\${esc(c.id)}')">Skip ▾</button>
             </div>
           </div>
+
+          \${SKIP_DRAWER_OPEN[c.id] ? \`
+            <div class="subcard" style="margin-top:10px;border-color:rgba(248,113,113,.38);">
+              <div class="row between" style="margin-bottom:7px;">
+                <strong style="font-size:12.2px;color:#FCA5A5;">Why skip this? (Teaches AI &amp; filters future discovery)</strong>
+                <button class="xs ghost" onclick="toggleSkipDrawer('\${esc(c.id)}')">Cancel</button>
+              </div>
+              <div class="row" style="margin-bottom:8px;">
+                \${[
+                  ['off_topic', 'Off-topic'],
+                  ['too_ai_or_wrong_tone', 'Too AI / wrong tone'],
+                  ['low_value_author', 'Low-value / bait author'],
+                  ['already_covered', 'Already covered'],
+                  ['too_late_stale', 'Too stale'],
+                  ['not_worth_replying', 'Nothing additive'],
+                  ['other', 'Other'],
+                ].map(([code, label]) => {
+                  const sel = (SKIP_REASON_SELECTED[c.id] || 'off_topic') === code;
+                  return '<button class="var-btn ' + (sel ? 'active' : '') + '" onclick="pickSkipReason(\\'' + esc(c.id) + '\\', \\'' + code + '\\')">' + label + '</button>';
+                }).join('')}
+              </div>
+              <div class="row">
+                <input type="text" id="skipnote-\${esc(c.id)}" placeholder="Optional note (e.g. 'avoid airdrop threads' or 'make reply shorter')" style="flex:1;min-width:220px;" />
+                <button class="sm danger" onclick="confirmSkipConv('\${esc(c.id)}')">Save Reason &amp; Skip</button>
+                <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'skipped')">Quick Skip</button>
+              </div>
+            </div>
+          \` : ''}
         </div>
       </div>\`;
   }).join('');
@@ -838,17 +879,41 @@ async function copyDraft(convId) {
   }
 }
 
-async function updateConv(convId, status) {
+async function updateConv(convId, status, extra) {
   const ta = document.getElementById('ta-' + convId);
   const editedSuggestionText = ta ? ta.value.trim() : undefined;
   try {
     await api('/api/dashboard/conversations/update', {
       method: 'POST',
-      body: JSON.stringify({ id: convId, status, editedSuggestionText }),
+      body: JSON.stringify({
+        id: convId,
+        status,
+        editedSuggestionText,
+        ...(extra || {}),
+      }),
     });
-    toast('Marked ' + status);
+    SKIP_DRAWER_OPEN[convId] = false;
+    toast(extra && extra.skipReasonCode ? ('Skipped & logged feedback (' + extra.skipReasonCode + ')') : ('Marked ' + status));
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
+}
+
+function toggleSkipDrawer(convId) {
+  SKIP_DRAWER_OPEN[convId] = !SKIP_DRAWER_OPEN[convId];
+  if (!SKIP_REASON_SELECTED[convId]) SKIP_REASON_SELECTED[convId] = 'off_topic';
+  renderCurrentTab();
+}
+
+function pickSkipReason(convId, code) {
+  SKIP_REASON_SELECTED[convId] = code;
+  renderCurrentTab();
+}
+
+function confirmSkipConv(convId) {
+  const noteEl = document.getElementById('skipnote-' + convId);
+  const skipNote = noteEl ? noteEl.value.trim() : '';
+  const skipReasonCode = SKIP_REASON_SELECTED[convId] || 'off_topic';
+  return updateConv(convId, 'skipped', { skipReasonCode, skipNote });
 }
 
 async function queueDispatch(convId, actionType) {
@@ -1833,6 +1898,251 @@ async function runWatchlistSync(mode) {
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
+}
+
+/* ==================== TAB: VOICE & LEARNING (CORPUS + RLHF) ==================== */
+function renderLearningTab() {
+  const L = STATE.learning || {
+    totalDecisions: 0, approvedOrPublishedCount: 0, editedCount: 0, skippedCount: 0,
+    approvalRatePct: 0, zeroEditRatePct: 0, avgEditDistancePct: 0, mutedAuthorsCount: 0,
+    autonomyLevel: 1, autonomyLabel: 'Level 1 · Copilot', nextMilestoneHint: '',
+    skipBreakdown: [], recentSkips: [], recentEdits: [], mutedAuthors: [],
+  };
+  const C = STATE.corpus || { countsByHandle: [], voiceDnaByHandle: {}, recentPosts: [] };
+
+  const skipBarsHtml = L.skipBreakdown && L.skipBreakdown.length
+    ? L.skipBreakdown.map((b) => \`
+        <div style="margin-bottom:8px;">
+          <div class="row between"><span>\${esc(b.label)}</span><span class="mono">\${b.count}</span></div>
+          <div class="meter danger"><div style="width:\${Math.min(100, Math.round((b.count / Math.max(L.skippedCount, 1)) * 100))}%"></div></div>
+        </div>\`).join('')
+    : '<div class="muted">No skip reasons logged yet. Click <strong>Skip ▾</strong> on any Inbound/Outbound card to teach the system what to avoid.</div>';
+
+  const recentSkipsHtml = L.recentSkips && L.recentSkips.length
+    ? L.recentSkips.slice(0, 8).map((s) => \`
+        <div class="subcard" style="margin-bottom:7px;">
+          <div class="row between">
+            <span class="pill danger">\${esc(s.skipReasonCode || 'other')}</span>
+            <span class="muted">@\${esc(s.targetAuthorHandle || 'unknown')} · \${esc(fmtRel(s.createdAt))}</span>
+          </div>
+          \${s.skipNote ? '<div style="margin-top:4px;color:var(--lime);">Note: "' + esc(s.skipNote) + '"</div>' : ''}
+          \${s.targetPostText ? '<div class="muted" style="margin-top:3px;">Post: "' + esc(s.targetPostText.slice(0, 120)) + '"</div>' : ''}
+        </div>\`).join('')
+    : '<div class="muted">No explicit skip notes yet.</div>';
+
+  const recentEditsHtml = L.recentEdits && L.recentEdits.length
+    ? L.recentEdits.slice(0, 6).map((e) => \`
+        <div class="subcard" style="margin-bottom:7px;">
+          <div class="row between"><span class="pill blue">AI → Human Rewrite</span><span class="muted">\${e.editDistancePct}% changed · \${esc(fmtRel(e.createdAt))}</span></div>
+          <div class="muted" style="margin-top:4px;"><s>\${esc((e.originalAiText || '').slice(0, 140))}</s></div>
+          <div style="margin-top:3px;color:var(--jade);">→ \${esc((e.finalHumanText || '').slice(0, 140))}</div>
+        </div>\`).join('')
+    : '<div class="muted">No manual draft edits recorded yet. Whenever you tweak a suggested reply before copying/publishing, the diff is saved automatically as voice training data.</div>';
+
+  const mutedHtml = L.mutedAuthors && L.mutedAuthors.length
+    ? L.mutedAuthors.map((m) => \`
+        <div class="row between subcard" style="margin-bottom:6px;">
+          <div>
+            <strong>@\${esc(m.handle)}</strong>
+            <span class="muted"> · \${m.skipStrikes} skip strike(s) (\${esc(m.lastSkipReason || 'low_value')})</span>
+            \${m.lastSkipNote ? '<div class="muted">"' + esc(m.lastSkipNote) + '"</div>' : ''}
+          </div>
+          <button class="xs jade" onclick="unmuteAuthor('\${esc(m.handle)}')">Unmute</button>
+        </div>\`).join('')
+    : '<div class="muted">Zero muted authors. Skipping an author twice as low-value auto-mutes them from future discovery.</div>';
+
+  const dnaCards = C.countsByHandle && C.countsByHandle.length
+    ? C.countsByHandle.map((cnt) => {
+        const dna = C.voiceDnaByHandle ? C.voiceDnaByHandle[cnt.handle] : null;
+        return \`
+          <div class="card">
+            <div class="row between">
+              <div class="row">
+                <strong>\${esc(cnt.handle)}</strong>
+                <span class="pill \${cnt.corpusRole === 'reference' ? 'purple' : 'lime'}">\${esc(cnt.corpusRole.toUpperCase())}</span>
+              </div>
+              <div class="row">
+                <span class="mono">\${cnt.total} stored (\${cnt.originals} orig · \${cnt.replies} replies)</span>
+                <button class="xs jade" onclick="ingestCorpus('\${esc(cnt.handle.replace(/^@/, ''))}', '\${esc(cnt.corpusRole)}')">↻ Refresh</button>
+              </div>
+            </div>
+            \${dna ? \`
+              <div class="grid4" style="grid-template-columns:repeat(auto-fit,minmax(120px,1fr));margin-top:10px;">
+                <div class="subcard"><div class="kpi-label">Reply Median</div><div style="font-weight:700;">\${dna.medianReplyWords}w · \${dna.medianReplyChars}c</div></div>
+                <div class="subcard"><div class="kpi-label">Lowercase / No .</div><div style="font-weight:700;">\${dna.replyLowercasePct}% / \${dna.replyNoPeriodPct}%</div></div>
+                <div class="subcard"><div class="kpi-label">Question Rate</div><div style="font-weight:700;">\${dna.replyQuestionPct}%</div></div>
+                <div class="subcard"><div class="kpi-label">Orig Median</div><div style="font-weight:700;">\${dna.medianOriginalChars} chars</div></div>
+              </div>
+              \${dna.topVocabularyTerms && dna.topVocabularyTerms.length ? '<div class="chips">' + dna.topVocabularyTerms.slice(0, 10).map((t) => '<span class="chip">' + esc(t) + '</span>').join('') + '</div>' : ''}
+            \` : ''}
+          </div>\`;
+      }).join('')
+    : '<div class="empty">No historical account posts ingested yet. Click <strong>Ingest @samywalters</strong> or <strong>Ingest @setova_xyz</strong> below to clone your real X voice &amp; prevent repeating past takes!</div>';
+
+  const corpusSearch = (FILTERS.corpusSearch || '').toLowerCase().trim();
+  const filteredPosts = (C.recentPosts || []).filter((p) => {
+    if (FILTERS.corpusHandle !== 'all' && p.accountHandle.toLowerCase() !== FILTERS.corpusHandle.toLowerCase()) return false;
+    if (FILTERS.corpusType !== 'all' && p.postType !== FILTERS.corpusType) return false;
+    if (corpusSearch && !p.cleanText.toLowerCase().includes(corpusSearch)) return false;
+    return true;
+  }).sort((a, b) => FILTERS.corpusSort === 'phoenix' ? (b.phoenixScore - a.phoenixScore) : (Date.parse(b.postedAt) - Date.parse(a.postedAt)));
+
+  const postRows = filteredPosts.length
+    ? \`<div class="table-wrap" style="margin-top:10px;"><table>
+        <thead><tr><th>Account</th><th>Type</th><th>Post / Reply Text</th><th>Phoenix Score</th><th>Posted</th></tr></thead>
+        <tbody>\${filteredPosts.slice(0, 50).map((p) => \`
+          <tr>
+            <td><strong>\${esc(p.accountHandle)}</strong></td>
+            <td><span class="pill \${p.postType === 'reply' ? 'blue' : p.postType === 'quote' ? 'purple' : 'lime'}">\${esc(p.postType)}</span></td>
+            <td>
+              <div>\${esc(p.cleanText.slice(0, 220))}\${p.cleanText.length > 220 ? '…' : ''}</div>
+              \${p.inReplyToHandle ? '<div class="muted">replied to @' + esc(p.inReplyToHandle) + '</div>' : ''}
+            </td>
+            <td class="mono">\${p.phoenixScore} <div class="muted">\${p.bookmarks}bm · \${p.replies}rep · \${p.likes}♥</div></td>
+            <td class="muted"><a href="\${esc(p.url)}" target="_blank" rel="noreferrer">\${esc(p.postedAt.slice(0, 10))} ↗</a></td>
+          </tr>\`).join('')}
+        </tbody></table></div>\`
+    : '<div class="empty" style="margin-top:10px;">No stored posts match this filter.</div>';
+
+  const overlapHtml = OVERLAP_RESULT
+    ? \`<div class="subcard" style="margin-top:10px;border-color:\${OVERLAP_RESULT.recentOverlapWarning ? 'rgba(251,191,36,.5)' : 'rgba(63,191,138,.45)'};">
+        \${OVERLAP_RESULT.recentOverlapWarning
+          ? '<strong style="color:var(--amber);">⚠ ' + OVERLAP_RESULT.recentOverlapWarning.similarityPct + '% Overlap with ' + esc(OVERLAP_RESULT.recentOverlapWarning.postedAt.slice(0, 10)) + ':</strong> "' + esc(OVERLAP_RESULT.recentOverlapWarning.text) + '"'
+          : '<strong style="color:var(--jade);">✓ Fresh Angle — zero recent duplicates in stored corpus.</strong>'}
+      </div>\`
+    : '';
+
+  return \`
+    <div class="grid4">
+      <div class="card"><div class="kpi-label">Autonomy Readiness</div><div class="kpi-val">Level \${L.autonomyLevel}/3</div><div class="kpi-sub">\${esc(L.autonomyLabel)}</div></div>
+      <div class="card"><div class="kpi-label">Approval Rate</div><div class="kpi-val">\${L.approvalRatePct}%</div><div class="kpi-sub">\${L.approvedOrPublishedCount} approved · \${L.skippedCount} skipped</div></div>
+      <div class="card"><div class="kpi-label">Zero-Edit Rate</div><div class="kpi-val">\${L.zeroEditRatePct}%</div><div class="kpi-sub">\${L.editedCount} edited (avg \${L.avgEditDistancePct}% diff)</div></div>
+      <div class="card"><div class="kpi-label">Auto-Muted Authors</div><div class="kpi-val">\${L.mutedAuthorsCount}</div><div class="kpi-sub">Blocked after 2 low-value skips</div></div>
+    </div>
+
+    <div class="card" style="margin-top:12px;padding:11px 16px;">
+      <div class="row between">
+        <span class="muted"><strong>Graduation Path:</strong> \${esc(L.nextMilestoneHint)}</span>
+        <span class="pill \${L.autonomyLevel === 3 ? 'ok' : L.autonomyLevel === 2 ? 'lime' : ''}">\${L.totalDecisions} decisions logged</span>
+      </div>
+    </div>
+
+    <div class="section-title">
+      <span>Account Post &amp; Reply Corpus (Voice Cloning + Anti-Repetition RAG)</span>
+      <div class="row">
+        <button class="sm jade" id="btnIngestSamy" onclick="ingestCorpus('samywalters', 'own')">Ingest @samywalters ($0)</button>
+        <button class="sm jade" id="btnIngestSetova" onclick="ingestCorpus('setova_xyz', 'own')">Ingest @setova_xyz ($0)</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="row between" style="margin-bottom:10px;">
+        <strong>Backfill Any X Account (Own or Reference Inspiration Voice)</strong>
+        <span class="muted">Pulls historical posts + replies via $0 Apify and trains quantitative Voice DNA automatically.</span>
+      </div>
+      <div class="row">
+        <input type="text" id="corpusHandleIn" placeholder="@handle (e.g. jessepollak or samywalters)" style="flex:1;min-width:200px;" />
+        <select id="corpusRoleIn">
+          <option value="own">Own Account</option>
+          <option value="reference">Reference Inspiration</option>
+        </select>
+        <input type="number" id="corpusMaxIn" value="100" min="20" max="200" style="width:90px;" title="Max posts" />
+        <button class="sm primary" id="btnIngestCustom" onclick="ingestCustomCorpus()">Ingest Posts &amp; Replies</button>
+      </div>
+    </div>
+
+    <div class="grid2">\${dnaCards}</div>
+
+    <div class="card" style="margin-top:14px;">
+      <strong style="display:block;margin-bottom:8px;">Check Idea Against Past Posts (Anti-Repetition Guard)</strong>
+      <div class="row">
+        <select id="overlapHandle">\${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}</select>
+        <input type="text" id="overlapText" placeholder="Type a post idea or topic to verify we haven't tweeted it recently..." style="flex:1;min-width:240px;" />
+        <button class="sm primary" onclick="checkCorpusOverlap()">Check Overlap</button>
+      </div>
+      \${overlapHtml}
+    </div>
+
+    <div class="section-title"><span>Stored Historical Posts &amp; Replies (\${filteredPosts.length})</span></div>
+    <div class="filters">
+      <select onchange="FILTERS.corpusHandle=this.value; renderCurrentTab();">
+        <option value="all" \${FILTERS.corpusHandle === 'all' ? 'selected' : ''}>All Accounts</option>
+        \${(C.countsByHandle || []).map((c) => '<option value="' + esc(c.handle) + '" ' + (FILTERS.corpusHandle === c.handle ? 'selected' : '') + '>' + esc(c.handle) + '</option>').join('')}
+      </select>
+      <select onchange="FILTERS.corpusType=this.value; renderCurrentTab();">
+        <option value="all" \${FILTERS.corpusType === 'all' ? 'selected' : ''}>All Types</option>
+        <option value="original" \${FILTERS.corpusType === 'original' ? 'selected' : ''}>Originals</option>
+        <option value="reply" \${FILTERS.corpusType === 'reply' ? 'selected' : ''}>Replies</option>
+        <option value="quote" \${FILTERS.corpusType === 'quote' ? 'selected' : ''}>Quotes</option>
+      </select>
+      <select onchange="FILTERS.corpusSort=this.value; renderCurrentTab();">
+        <option value="recent" \${FILTERS.corpusSort === 'recent' ? 'selected' : ''}>Most Recent</option>
+        <option value="phoenix" \${FILTERS.corpusSort === 'phoenix' ? 'selected' : ''}>Top Phoenix Score</option>
+      </select>
+      <input type="text" placeholder="Search stored posts..." value="\${esc(FILTERS.corpusSearch)}"
+        oninput="FILTERS.corpusSearch=this.value; renderCurrentTab();" style="flex:1;min-width:180px;" />
+    </div>
+    \${postRows}
+
+    <div class="grid2" style="margin-top:16px;">
+      <div class="card"><div class="kpi-label" style="margin-bottom:10px;">Skip Reason Breakdown</div>\${skipBarsHtml}</div>
+      <div class="card"><div class="kpi-label" style="margin-bottom:10px;">Auto-Muted Authors</div>\${mutedHtml}</div>
+    </div>
+
+    <div class="grid2" style="margin-top:14px;">
+      <div class="card"><div class="kpi-label" style="margin-bottom:10px;">Recent Skip Feedback &amp; Notes</div>\${recentSkipsHtml}</div>
+      <div class="card"><div class="kpi-label" style="margin-bottom:10px;">Recent AI → Human Rewrites</div>\${recentEditsHtml}</div>
+    </div>
+  \`;
+}
+
+async function ingestCorpus(handle, corpusRole) {
+  toast('Backfilling posts & replies for @' + handle + '...');
+  try {
+    const r = await api('/api/dashboard/corpus/ingest', {
+      method: 'POST',
+      body: JSON.stringify({ handle, corpusRole: corpusRole || 'own', maxPosts: 100, includeReplies: true }),
+    });
+    toast(r.handle + ': ' + r.insertedCount + ' new · ' + r.originalsCount + ' orig / ' + r.repliesCount + ' replies');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function ingestCustomCorpus() {
+  const handle = document.getElementById('corpusHandleIn').value.trim();
+  const corpusRole = document.getElementById('corpusRoleIn').value;
+  const maxPosts = Number(document.getElementById('corpusMaxIn').value) || 100;
+  if (!handle) return toast('Enter an X handle first', 'err');
+  try {
+    toast('Ingesting corpus for ' + handle + '...');
+    const r = await api('/api/dashboard/corpus/ingest', {
+      method: 'POST',
+      body: JSON.stringify({ handle, corpusRole, maxPosts, includeReplies: true }),
+    });
+    toast(r.handle + ': ' + r.insertedCount + ' new posts stored');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function unmuteAuthor(handle) {
+  try {
+    await api('/api/dashboard/learning/unmute-author', { method: 'POST', body: JSON.stringify({ handle }) });
+    toast('Unmuted @' + handle);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function checkCorpusOverlap() {
+  const handle = document.getElementById('overlapHandle').value;
+  const text = document.getElementById('overlapText').value.trim();
+  if (!text) return toast('Enter post text or topic first', 'err');
+  try {
+    OVERLAP_RESULT = await api('/api/dashboard/corpus/check-overlap', {
+      method: 'POST',
+      body: JSON.stringify({ handle, text }),
+    });
+    renderCurrentTab();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 /* ==================== TAB 6: DISPATCH & OPTIMIZER ==================== */

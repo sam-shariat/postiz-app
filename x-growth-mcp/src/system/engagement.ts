@@ -34,6 +34,8 @@ import {
   shouldContinueThread,
 } from './crm.js';
 import type { XDataProvider } from './provider.js';
+import { buildVoiceCloningRagBlock } from './corpus.js';
+import { buildLearningPromptBlock, evaluateNegativeSkipPenalty } from './learning.js';
 import {
   formatPlaybooksForPrompt,
   getActivePlaybooksForAccount,
@@ -635,6 +637,12 @@ export function buildReplyGenerationPrompt(params: {
         'reply',
       )
     : '';
+  const voiceRagBlock = params.store
+    ? buildVoiceCloningRagBlock(params.store, params.account.handle, `${params.tweet.text} ${params.parentPostText ?? ''}`, 'reply')
+    : '';
+  const learningBlock = params.store
+    ? buildLearningPromptBlock(params.store, params.account.id, params.tweet.text)
+    : '';
 
   if (customCfg?.customReplyPromptOverride?.trim()) {
     return renderDynamicTemplate(customCfg.customReplyPromptOverride.trim(), {
@@ -646,6 +654,8 @@ export function buildReplyGenerationPrompt(params: {
       topics_to_avoid: vp.topicsToAvoid.join('; '),
       product_block: productBlock,
       pattern_block: corpus.promptGuidelines,
+      voice_rag_block: voiceRagBlock,
+      learning_block: learningBlock,
       playbook_block: playbooksBlock,
       extra_rules: customCfg.replyExtraRules,
       crm_block: crmBlock,
@@ -674,7 +684,7 @@ ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
 ${productBlock}
 
 ${corpus.promptGuidelines}
-${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
 ${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
 TARGET POST BY @${params.tweet.authorHandle}:
 "${params.tweet.text}"
@@ -862,6 +872,7 @@ export async function discoverOutboundOpportunities(params: {
   duplicateCount: number;
   cooldownSkippedCount: number;
   botSkippedCount: number;
+  mutedSkippedCount: number;
   lowGroxSkippedCount: number;
   queueTotalPending: number;
   added: ConversationRecord[];
@@ -919,11 +930,12 @@ export async function discoverOutboundOpportunities(params: {
     throw new Error(`Outbound discovery failed (cursor preserved): ${msg}`);
   }
 
-  // Deduplicate within batch and filter noise, cooldowns, and suspected bots
+  // Deduplicate within batch and filter noise, cooldowns, suspected bots, and learned skip signals
   const seenIds = new Set<string>();
   const scored: Array<ScoredCandidate & { person: PersonRecord | null }> = [];
   let cooldownSkippedCount = 0;
   let botSkippedCount = 0;
+  let mutedSkippedCount = 0;
   for (const t of rawTweets) {
     if (seenIds.has(t.id)) continue;
     seenIds.add(t.id);
@@ -933,12 +945,23 @@ export async function discoverOutboundOpportunities(params: {
       botSkippedCount += 1;
       continue;
     }
+    const skipEval = evaluateNegativeSkipPenalty(params.store, account.id, t.text, t.authorHandle);
+    if (skipEval.skipImmediately) {
+      mutedSkippedCount += 1;
+      continue;
+    }
     const person = params.store.getPerson(t.authorHandle);
     if (isPersonOnCooldown(person, now.getTime())) {
       cooldownSkippedCount += 1;
       continue;
     }
     const candidate = scoreOutboundCandidate(t, account, weights, now.getTime(), person);
+    if (skipEval.penalty > 0) {
+      candidate.totalScore = Math.max(0, Math.round((candidate.totalScore - skipEval.penalty) * 10) / 10);
+      if (skipEval.reason) {
+        candidate.whyRelevant = `${candidate.whyRelevant} (${skipEval.reason})`;
+      }
+    }
     if (candidate.totalScore >= minScore) {
       scored.push({ ...candidate, person });
     }
@@ -1038,6 +1061,7 @@ export async function discoverOutboundOpportunities(params: {
     duplicateCount,
     cooldownSkippedCount,
     botSkippedCount,
+    mutedSkippedCount,
     lowGroxSkippedCount,
     queueTotalPending,
     added,

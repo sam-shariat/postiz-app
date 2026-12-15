@@ -17,6 +17,17 @@ import {
 } from './github.js';
 import { harvestGoodXReplies } from './reply-patterns.js';
 import {
+  buildVoiceCloningRagBlock,
+  computeAccountVoiceDna,
+  findRelevantHistoricalPosts,
+  ingestAccountCorpus,
+} from './corpus.js';
+import {
+  buildAutonomyReadinessReport,
+  buildLearningPromptBlock,
+  evaluateNegativeSkipPenalty,
+} from './learning.js';
+import {
   generatePlaybookPostOptions,
   syncPlaybookWatchlistToAccounts,
 } from './playbooks.js';
@@ -1494,7 +1505,7 @@ describe('Interactive Command Center Dashboard & API', () => {
         accounts: Array<{ handle: string }>;
       };
       assert.equal(state.ok, true);
-      assert.equal(state.server.tools, 30);
+      assert.equal(state.server.tools, 31);
       assert.equal(state.accounts.length, 2);
 
       // 4. Pause toggle
@@ -1978,6 +1989,256 @@ describe('Liked/Engaged Watchlist Auto-Sync, Dynamic Ecosystem Playbooks, and Cu
       assert.equal(engRes.estimatedApiCostUsd, 0);
       assert.deepEqual(engRes.addedHandles, ['@ai_shipper']);
       assert.ok(store.getAccountByHandle('samywalters')!.watchlist.includes('ai_shipper'));
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Historical Voice Corpus RAG', () => {
+  it('logs skip reasons + notes, auto-mutes repeat low-value authors, captures AI->human edits, and computes Autonomy Readiness', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const acct = store.getAccountByHandle('samywalters')!;
+      const c1 = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'skip1',
+        authorHandle: 'airdrop_farmer',
+        originalPostUrl: 'https://x.com/airdrop_farmer/status/skip1',
+        originalPostText: 'Drop your Base address for a guaranteed token airdrop and giveaway right now!',
+        conversationType: 'outbound',
+        relevanceScore: 70,
+      }).record;
+      const c2 = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'skip2',
+        authorHandle: 'airdrop_farmer',
+        originalPostUrl: 'https://x.com/airdrop_farmer/status/skip2',
+        originalPostText: 'Second airdrop farm post with referral links',
+        conversationType: 'outbound',
+        relevanceScore: 68,
+      }).record;
+
+      // Skip twice as low_value_author -> triggers auto-mute on 2nd strike
+      store.updateConversationStatus(c1.id, 'skipped', {
+        skipReasonCode: 'low_value_author',
+        skipNote: 'Farming wallets with fake airdrops',
+      });
+      assert.equal(store.getAuthorSignal('airdrop_farmer')?.autoMuted, false);
+      store.updateConversationStatus(c2.id, 'skipped', {
+        skipReasonCode: 'low_value_author',
+        skipNote: 'Second spammy farm post',
+      });
+      assert.equal(store.getAuthorSignal('airdrop_farmer')?.autoMuted, true);
+
+      const muteEval = evaluateNegativeSkipPenalty(
+        store,
+        acct.id,
+        'Random post by muted account',
+        'airdrop_farmer',
+      );
+      assert.equal(muteEval.skipImmediately, true);
+
+      // Similar post from another author gets a negative score penalty
+      const simEval = evaluateNegativeSkipPenalty(
+        store,
+        acct.id,
+        'Drop your Base address for another guaranteed token airdrop giveaway today!',
+        'other_user',
+      );
+      assert.equal(simEval.skipImmediately, false);
+      assert.ok(simEval.penalty >= 20);
+
+      // Edit-diff capture on publish
+      const c3 = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'pub1',
+        authorHandle: 'real_builder',
+        originalPostUrl: 'https://x.com/real_builder/status/pub1',
+        originalPostText: 'Shrinking MCP tool surfaces helped our agent pass rate hit 91%.',
+        conversationType: 'outbound',
+        relevanceScore: 88,
+      }).record;
+      store.upsertReplySuggestion({
+        conversationId: c3.id,
+        socialAccountId: acct.id,
+        suggestedText: 'Reducing the MCP tool count usually improves reliability in production workflows.',
+        alternativeSuggestions: [],
+      });
+      store.updateConversationStatus(c3.id, 'published', {
+        editedSuggestionText: 'shrinking our mcp tool count fixed more failures than any prompt tweak',
+      });
+
+      const learnBlock = buildLearningPromptBlock(store, acct.id, 'mcp tool surface reliability');
+      assert.ok(learnBlock.includes('HUMAN PREFERENCE LEARNING'));
+      assert.ok(learnBlock.includes('Farming wallets with fake airdrops'));
+      assert.ok(learnBlock.includes('User rewrote:'));
+
+      const rep = buildAutonomyReadinessReport(store, 'samywalters');
+      assert.equal(rep.skippedCount, 2);
+      assert.equal(rep.editedCount, 1);
+      assert.equal(rep.mutedAuthorsCount, 1);
+      assert.equal(rep.autonomyLevel, 1);
+
+      // Telegram `skipr:` callback records typed skip reason cleanly
+      const c4 = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'skip_tg',
+        authorHandle: 'meme_shiller',
+        originalPostUrl: 'https://x.com/meme_shiller/status/skip_tg',
+        originalPostText: 'Check out this 100x coin launch',
+        conversationType: 'outbound',
+        relevanceScore: 60,
+      }).record;
+      const bot = new GrowthTelegramBot({
+        botToken: 'test-tok',
+        authorizedChatId: '999',
+        store,
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: true }), { status: 200 }),
+      });
+      const cb = await bot.handleCallback('cb1', `skipr:${c4.id}:off_topic`, '999');
+      assert.equal(cb.handled, true);
+      assert.equal(store.getConversation(c4.id)?.status, 'skipped');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('ingests full historical posts & replies, computes Voice DNA, detects overlap, and injects Voice RAG into prompts', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = new Date();
+    const recentIso = new Date(now.getTime() - 2 * 86_400_000).toISOString();
+
+    const mockProvider: XDataProvider = {
+      name: 'mock',
+      searchTweets: async ({ searchTerms }) => {
+        const q = searchTerms[0] ?? '';
+        if (q.includes('filter:replies') && !q.includes('-filter:replies')) {
+          return [
+            makeTweet({
+              id: 'r100',
+              authorHandle: 'samywalters',
+              text: '@jessepollak wait did you keep gas sponsorship enabled for the first Base tx?',
+              isReply: true,
+              inReplyToHandle: 'jessepollak',
+              likes: 18,
+              replies: 3,
+              createdAt: recentIso,
+              createdAtMs: Date.parse(recentIso),
+            }),
+            makeTweet({
+              id: 'r101',
+              authorHandle: 'samywalters',
+              text: '@wilsoncusack smart wallet session keys fixed onboarding dropoff completely on Base',
+              isReply: true,
+              inReplyToHandle: 'wilsoncusack',
+              likes: 25,
+              replies: 4,
+              bookmarks: 5,
+              createdAt: recentIso,
+              createdAtMs: Date.parse(recentIso),
+            }),
+          ];
+        }
+        return [
+          makeTweet({
+            id: 'o100',
+            authorHandle: 'samywalters',
+            text: 'just shipped smart wallet session keys on Base.\n\nzero seed phrases on first launch, bounded spend limits onchain.',
+            isReply: false,
+            likes: 80,
+            bookmarks: 22,
+            replies: 9,
+            quotes: 3,
+            createdAt: recentIso,
+            createdAtMs: Date.parse(recentIso),
+          }),
+        ];
+      },
+      fetchInboundInteractions: async () => [],
+      fetchTweetsByIds: async () => [],
+      fetchUserRecentPosts: async () => [],
+    };
+
+    try {
+      const ingest = await ingestAccountCorpus({
+        store,
+        provider: mockProvider,
+        handle: 'samywalters',
+        corpusRole: 'own',
+        maxPosts: 60,
+        includeReplies: true,
+      });
+      assert.equal(ingest.insertedCount, 3);
+      assert.equal(ingest.originalsCount, 1);
+      assert.equal(ingest.repliesCount, 2);
+
+      const posts = store.listAccountPosts({ accountHandle: 'samywalters' });
+      const dna = computeAccountVoiceDna('samywalters', posts);
+      assert.equal(dna.replyLowercasePct, 100);
+      assert.equal(dna.replyNoPeriodPct, 100);
+      assert.equal(dna.topWinners[0]?.url, 'https://x.com/samywalters/status/o100');
+
+      // Anti-repetition overlap check detects very close recent Base smart wallet take
+      const overlap = findRelevantHistoricalPosts(
+        store,
+        'samywalters',
+        'just shipped smart wallet session keys on Base with zero seed phrases on first launch',
+        { postType: 'any', nowMs: now.getTime() },
+      );
+      assert.ok(overlap.recentOverlapWarning);
+      assert.ok(overlap.recentOverlapWarning!.similarityPct >= 42);
+
+      // Voice RAG block appears in compiled prompt
+      const ragBlock = buildVoiceCloningRagBlock(
+        store,
+        'samywalters',
+        'smart wallet onboarding and gas sponsorship on Base',
+        'reply',
+      );
+      assert.ok(ragBlock.includes('ACCOUNT HISTORICAL VOICE CLONE (@samywalters'));
+      assert.ok(ragBlock.includes('Real past replies by @samywalters'));
+
+      const acct = store.getAccountByHandle('samywalters')!;
+      const prompt = buildReplyGenerationPrompt({
+        tweet: makeTweet({ id: 'tgt1', authorHandle: 'builder', text: 'How do smart wallet session keys handle gas sponsorship on Base?' }),
+        account: acct,
+        arg: extractPostArgument('How do smart wallet session keys handle gas sponsorship on Base?'),
+        store,
+      });
+      assert.ok(prompt.includes('ACCOUNT HISTORICAL VOICE CLONE'));
+
+      // Verify Dashboard API endpoints for corpus & skip-with-reason
+      const httpServer = createXGrowthHttpServer({
+        apiKey: 'learn-secret',
+        deps: { store, provider: mockProvider, getApifyToken: () => 'test-apify' },
+      });
+      await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+      const { port } = httpServer.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+      const hdrs = { Authorization: 'Bearer learn-secret', 'Content-Type': 'application/json' };
+      try {
+        const ingestRes = await fetch(`${base}/api/dashboard/corpus/ingest`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ handle: 'samywalters', corpusRole: 'own' }),
+        });
+        assert.equal(ingestRes.status, 200);
+        const stateRes = await fetch(`${base}/api/dashboard/state`, { headers: { Authorization: 'Bearer learn-secret' } });
+        const st = (await stateRes.json()) as { ok: boolean; learning: unknown; corpus: { countsByHandle: unknown[] } };
+        assert.equal(st.ok, true);
+        assert.ok(st.learning);
+        assert.ok(st.corpus.countsByHandle.length >= 1);
+
+        const unmuteRes = await fetch(`${base}/api/dashboard/learning/unmute-author`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ handle: 'airdrop_farmer' }),
+        });
+        assert.equal(unmuteRes.status, 200);
+      } finally {
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      }
     } finally {
       store.close();
     }

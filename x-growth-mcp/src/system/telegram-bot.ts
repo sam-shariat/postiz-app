@@ -1,10 +1,11 @@
 import { escapeHtml } from '../telegram.js';
 import { buildAnalyticsReport } from './analytics.js';
-import type { ConversationRecord, GrowthStore } from './db.js';
+import type { ConversationRecord, GrowthStore, SkipReasonCode } from './db.js';
 import {
   approveAndQueueDispatch,
   isAutoDispatchEnabled,
 } from './dispatcher.js';
+import { SKIP_REASON_LABELS, VALID_SKIP_REASON_CODES } from './learning.js';
 import {
   buildClosedLoopOptimizationReport,
   formatOptimizationTelegramHtml,
@@ -139,6 +140,12 @@ export function buildConversationTelegramCard(
     { text: 'Save Later', callback_data: `save:${conv.id}` },
     { text: 'Remind +4h', callback_data: `rem:${conv.id}` },
     { text: 'Skip', callback_data: `skip:${conv.id}` },
+  ]);
+
+  buttons.push([
+    { text: 'Skip: Off-Topic', callback_data: `skipr:${conv.id}:off_topic` },
+    { text: 'Skip: Too AI', callback_data: `skipr:${conv.id}:too_ai_or_wrong_tone` },
+    { text: 'Skip: Low-Val Author', callback_data: `skipr:${conv.id}:low_value_author` },
   ]);
 
   return { html: lines.join('\n'), buttons };
@@ -366,7 +373,10 @@ export class GrowthTelegramBot {
     if (String(chatId) !== this.authorizedChatId) {
       return { handled: false, summary: 'Unauthorized chat' };
     }
-    const [action, convId] = data.split(':');
+    const parts = data.split(':');
+    const action = parts[0];
+    const convId = parts[1];
+    const extraArg = parts[2];
     if (!action || !convId) {
       return { handled: false, summary: 'Malformed callback data' };
     }
@@ -423,8 +433,19 @@ export class GrowthTelegramBot {
       this.store.updateConversationStatus(convId, 'remind_later', { remindAt });
       toast = 'Snoozed for 4 hours';
     } else if (action === 'skip') {
-      this.store.updateConversationStatus(convId, 'skipped');
+      this.store.updateConversationStatus(convId, 'skipped', {
+        skipReasonCode: 'other',
+      });
       toast = 'Skipped';
+    } else if (action === 'skipr') {
+      const reasonCode: SkipReasonCode =
+        extraArg && VALID_SKIP_REASON_CODES.has(extraArg as SkipReasonCode)
+          ? (extraArg as SkipReasonCode)
+          : 'other';
+      this.store.updateConversationStatus(convId, 'skipped', {
+        skipReasonCode: reasonCode,
+      });
+      toast = `Skipped (${SKIP_REASON_LABELS[reasonCode]}) ✓`;
     }
 
     await this.apiCall('answerCallbackQuery', {

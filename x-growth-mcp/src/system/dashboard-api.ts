@@ -13,13 +13,26 @@ import {
   updateAndAuditCampaignPost,
 } from './campaign.js';
 import type {
+  AccountCorpusRole,
+  AccountPostType,
   CampaignPostStatus,
   ContentPillar,
   ConversationStatus,
   DispatchActionType,
   FeedbackSourceType,
+  SkipReasonCode,
   WarmthTier,
 } from './db.js';
+import {
+  computeAccountVoiceDna,
+  findRelevantHistoricalPosts,
+  ingestAccountCorpus,
+} from './corpus.js';
+import {
+  buildAutonomyReadinessReport,
+  SKIP_REASON_LABELS,
+  VALID_SKIP_REASON_CODES,
+} from './learning.js';
 import {
   approveAndQueueDispatch,
   createEnvDirectReplySender,
@@ -292,11 +305,21 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     xUserTokensConfigured[a.handle] = Boolean(resolveXUserAccessToken(store, a.handle));
   }
 
+  const learning = buildAutonomyReadinessReport(store);
+  const corpusCounts = store.countAccountPostsByHandle();
+  const voiceDnaByHandle: Record<string, ReturnType<typeof computeAccountVoiceDna>> = {};
+  for (const c of corpusCounts) {
+    const clean = cleanXHandle(c.handle);
+    const posts = store.listAccountPosts({ accountHandle: clean, limit: 400 });
+    voiceDnaByHandle[c.handle] = computeAccountVoiceDna(clean, posts);
+  }
+  const recentCorpusPosts = store.listAccountPosts({ limit: 80 });
+
   return {
     ok: true,
     server: {
       version: MCP_SERVER_VERSION,
-      tools: 30,
+      tools: 31,
       generatedAt: now.toISOString(),
       notificationsPaused: store.isNotificationsPaused(),
       autoDispatchEnabled: isAutoDispatchEnabled(),
@@ -361,6 +384,15 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       webhookSecretConfigured: Boolean(resolveGitHubWebhookSecret(store)),
       repos: githubRepos,
       events: githubEvents,
+    },
+    learning: {
+      ...learning,
+      reasonLabels: SKIP_REASON_LABELS,
+    },
+    corpus: {
+      countsByHandle: corpusCounts,
+      voiceDnaByHandle,
+      recentPosts: recentCorpusPosts,
     },
   };
 }
@@ -457,6 +489,27 @@ export async function handleDashboardApiRequest(params: {
       });
       const person = handle ? store.getPerson(handle) : null;
       sendJson(res, 200, { ok: true, turns, person });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/corpus/posts' && method === 'GET') {
+      const accountHandle = parsedUrl.searchParams.get('handle')?.trim() || undefined;
+      const rawType = parsedUrl.searchParams.get('postType')?.trim() || undefined;
+      const postType =
+        rawType === 'original' || rawType === 'reply' || rawType === 'quote' || rawType === 'thread_part'
+          ? (rawType as AccountPostType)
+          : undefined;
+      const search = parsedUrl.searchParams.get('q')?.trim() || undefined;
+      const orderBy = parsedUrl.searchParams.get('orderBy') === 'phoenix' ? 'phoenix' : 'recent';
+      const limit = Math.min(300, Math.max(1, Number(parsedUrl.searchParams.get('limit')) || 100));
+      const posts = store.listAccountPosts({
+        accountHandle,
+        postType,
+        search,
+        orderBy,
+        limit,
+      });
+      sendJson(res, 200, { ok: true, posts });
       return true;
     }
 
@@ -565,9 +618,23 @@ export async function handleDashboardApiRequest(params: {
         status === 'remind_later'
           ? new Date(Date.now() + (Number.isFinite(remindHours) && remindHours > 0 ? remindHours : 4) * 3_600_000).toISOString()
           : undefined;
+      const rawReason = typeof body.skipReasonCode === 'string' ? body.skipReasonCode.trim() : '';
+      const skipReasonCode: SkipReasonCode | undefined =
+        rawReason && VALID_SKIP_REASON_CODES.has(rawReason as SkipReasonCode)
+          ? (rawReason as SkipReasonCode)
+          : status === 'skipped' && typeof body.skipNote === 'string' && body.skipNote.trim()
+            ? 'other'
+            : undefined;
+      const skipNote =
+        typeof body.skipNote === 'string' && body.skipNote.trim()
+          ? body.skipNote.trim()
+          : undefined;
+
       const updated = store.updateConversationStatus(id, status, {
         remindAt,
         editedSuggestionText,
+        skipReasonCode,
+        skipNote,
       });
       if (!updated) {
         sendJson(res, 404, { ok: false, error: 'Conversation not found.' });
@@ -1340,6 +1407,57 @@ export async function handleDashboardApiRequest(params: {
         dateIso,
       });
       sendJson(res, 200, { ok: true, postizPostId: created.postId, mode });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/learning/unmute-author') {
+      const handle = cleanXHandle(String(body.handle ?? ''));
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'handle is required.' });
+        return true;
+      }
+      const sig = store.setAuthorMuted(handle, false);
+      sendJson(res, 200, { ok: true, authorSignal: sig });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/corpus/ingest') {
+      if (!deps.provider) {
+        sendJson(res, 400, { ok: false, error: 'X data provider is not configured.' });
+        return true;
+      }
+      const handle = cleanXHandle(String(body.handle ?? ''));
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'Valid handle is required.' });
+        return true;
+      }
+      const corpusRole: AccountCorpusRole = body.corpusRole === 'reference' ? 'reference' : 'own';
+      const maxPosts = Math.min(200, Math.max(20, Number(body.maxPosts) || 100));
+      const includeReplies = body.includeReplies !== false;
+      const resIngest = await ingestAccountCorpus({
+        store,
+        provider: deps.provider,
+        handle,
+        corpusRole,
+        maxPosts,
+        includeReplies,
+      });
+      sendJson(res, 200, { ok: true, ...resIngest });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/corpus/check-overlap') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const text = String(body.text ?? '').trim();
+      if (!text) {
+        sendJson(res, 400, { ok: false, error: 'text is required.' });
+        return true;
+      }
+      const match = findRelevantHistoricalPosts(store, handle, text, {
+        postType: 'any',
+        limit: 5,
+      });
+      sendJson(res, 200, { ok: true, ...match });
       return true;
     }
 

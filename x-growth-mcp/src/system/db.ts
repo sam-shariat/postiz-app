@@ -213,6 +213,74 @@ export interface EcosystemPlaybookRecord {
   updatedAt: string;
 }
 
+export type SkipReasonCode =
+  | 'off_topic'
+  | 'too_ai_or_wrong_tone'
+  | 'low_value_author'
+  | 'already_covered'
+  | 'too_late_stale'
+  | 'not_worth_replying'
+  | 'other';
+
+export type PreferenceEventType = 'skip' | 'edit' | 'approve' | 'publish';
+
+export interface PreferenceEventRecord {
+  id: string;
+  workspaceId: string;
+  socialAccountId: string;
+  accountHandle: string;
+  eventType: PreferenceEventType;
+  conversationId: string | null;
+  targetAuthorHandle: string | null;
+  targetPostText: string | null;
+  targetTopic: string | null;
+  originalAiText: string | null;
+  finalHumanText: string | null;
+  editDistancePct: number;
+  skipReasonCode: SkipReasonCode | null;
+  skipNote: string | null;
+  createdAt: string;
+}
+
+export interface AuthorSignalRecord {
+  workspaceId: string;
+  handle: string;
+  skipStrikes: number;
+  autoMuted: boolean;
+  lastSkipReason: SkipReasonCode | null;
+  lastSkipNote: string | null;
+  updatedAt: string;
+}
+
+export type AccountPostType = 'original' | 'reply' | 'quote' | 'thread_part';
+export type AccountCorpusRole = 'own' | 'reference';
+
+export interface AccountPostRecord {
+  id: string;
+  workspaceId: string;
+  accountHandle: string;
+  socialAccountId: string | null;
+  corpusRole: AccountCorpusRole;
+  xPostId: string;
+  postType: AccountPostType;
+  inReplyToHandle: string | null;
+  inReplyToText: string | null;
+  url: string;
+  text: string;
+  cleanText: string;
+  charCount: number;
+  wordCount: number;
+  likes: number;
+  replies: number;
+  reposts: number;
+  quotes: number;
+  bookmarks: number;
+  views: number;
+  phoenixScore: number;
+  postedAt: string;
+  collectedAt: string;
+}
+
 export interface GitHubRepoRecord {
   id: string;
   owner: string;
@@ -946,6 +1014,66 @@ export class GrowthStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS preference_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL CHECK(event_type IN ('skip', 'edit', 'approve', 'publish')),
+        conversation_id TEXT,
+        target_author_handle TEXT,
+        target_post_text TEXT,
+        target_topic TEXT,
+        original_ai_text TEXT,
+        final_human_text TEXT,
+        edit_distance_pct REAL NOT NULL DEFAULT 0,
+        skip_reason_code TEXT,
+        skip_note TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pref_events_acct_type ON preference_events(social_account_id, event_type, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS author_signals (
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        handle TEXT NOT NULL,
+        skip_strikes INTEGER NOT NULL DEFAULT 0,
+        auto_muted INTEGER NOT NULL DEFAULT 0,
+        last_skip_reason TEXT,
+        last_skip_note TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, handle)
+      );
+
+      CREATE TABLE IF NOT EXISTS account_posts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        account_handle TEXT NOT NULL,
+        social_account_id TEXT,
+        corpus_role TEXT NOT NULL DEFAULT 'own' CHECK(corpus_role IN ('own', 'reference')),
+        x_post_id TEXT NOT NULL,
+        post_type TEXT NOT NULL CHECK(post_type IN ('original', 'reply', 'quote', 'thread_part')),
+        in_reply_to_handle TEXT,
+        in_reply_to_text TEXT,
+        url TEXT NOT NULL,
+        text TEXT NOT NULL,
+        clean_text TEXT NOT NULL,
+        char_count INTEGER NOT NULL DEFAULT 0,
+        word_count INTEGER NOT NULL DEFAULT 0,
+        likes INTEGER NOT NULL DEFAULT 0,
+        replies INTEGER NOT NULL DEFAULT 0,
+        reposts INTEGER NOT NULL DEFAULT 0,
+        quotes INTEGER NOT NULL DEFAULT 0,
+        bookmarks INTEGER NOT NULL DEFAULT 0,
+        views INTEGER NOT NULL DEFAULT 0,
+        phoenix_score REAL NOT NULL DEFAULT 0,
+        posted_at TEXT NOT NULL,
+        collected_at TEXT NOT NULL,
+        UNIQUE(workspace_id, account_handle, x_post_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_acct_posts_handle_phoenix ON account_posts(account_handle, post_type, phoenix_score DESC);
+      CREATE INDEX IF NOT EXISTS idx_acct_posts_handle_posted ON account_posts(account_handle, posted_at DESC);
     `);
 
     // Safe additive column migrations for existing SQLite volumes
@@ -1759,19 +1887,27 @@ export class GrowthStore {
   updateConversationStatus(
     id: string,
     status: ConversationStatus,
-    options?: { remindAt?: string | null; editedSuggestionText?: string },
+    options?: {
+      remindAt?: string | null;
+      editedSuggestionText?: string;
+      skipReasonCode?: SkipReasonCode;
+      skipNote?: string;
+    },
   ): ConversationRecord | null {
     const existing = this.getConversation(id);
     if (!existing) return null;
     const ts = nowIso();
+    const origSuggested = existing.suggestion?.suggestedText ?? '';
+    const editedText = options?.editedSuggestionText?.trim();
+
     this.db
       .prepare('UPDATE conversations SET status = ?, remind_at = ?, updated_at = ? WHERE id = ?')
       .run(status, options?.remindAt ?? existing.remindAt, ts, id);
 
-    if (options?.editedSuggestionText && existing.suggestion) {
+    if (editedText && existing.suggestion) {
       this.db
         .prepare('UPDATE reply_suggestions SET suggested_text = ?, updated_at = ? WHERE conversation_id = ?')
-        .run(options.editedSuggestionText, ts, id);
+        .run(editedText, ts, id);
     }
     if (status === 'copied' || status === 'published' || status === 'skipped') {
       this.db
@@ -1779,9 +1915,78 @@ export class GrowthStore {
         .run(status, ts, id);
     }
 
+    // Phase 1 Learning Loop: record explicit skip feedback + author strikes
+    if (status === 'skipped' && existing.status !== 'skipped') {
+      const hasExplicitReason = Boolean(options?.skipReasonCode || options?.skipNote?.trim());
+      if (hasExplicitReason) {
+        const reasonCode = options?.skipReasonCode ?? 'other';
+        const skipNote = options?.skipNote?.trim() || null;
+        this.recordPreferenceEvent({
+          socialAccountId: existing.socialAccountId,
+          eventType: 'skip',
+          conversationId: existing.id,
+          targetAuthorHandle: existing.authorHandle,
+          targetPostText: existing.originalPostText,
+          targetTopic: existing.topic,
+          originalAiText: origSuggested || null,
+          skipReasonCode: reasonCode,
+          skipNote,
+        });
+        this.recordAuthorSkipStrike(existing.authorHandle, reasonCode, skipNote);
+      }
+    }
+
+    // Phase 1 Learning Loop: record AI->Human edit diffs + approval/publish telemetry
+    if ((status === 'published' || status === 'copied') && existing.status !== status) {
+      const finalText = editedText ?? origSuggested;
+      const changedSignificantly =
+        Boolean(origSuggested) &&
+        Boolean(finalText) &&
+        finalText.trim().toLowerCase() !== origSuggested.trim().toLowerCase();
+      if (changedSignificantly) {
+        const distPct = computeNormalizedEditDistancePct(origSuggested, finalText);
+        if (distPct >= 5) {
+          this.recordPreferenceEvent({
+            socialAccountId: existing.socialAccountId,
+            eventType: 'edit',
+            conversationId: existing.id,
+            targetAuthorHandle: existing.authorHandle,
+            targetPostText: existing.originalPostText,
+            targetTopic: existing.topic,
+            originalAiText: origSuggested,
+            finalHumanText: finalText,
+            editDistancePct: distPct,
+          });
+        }
+      }
+      if (status === 'published') {
+        this.recordPreferenceEvent({
+          socialAccountId: existing.socialAccountId,
+          eventType: 'publish',
+          conversationId: existing.id,
+          targetAuthorHandle: existing.authorHandle,
+          targetPostText: existing.originalPostText,
+          targetTopic: existing.topic,
+          originalAiText: origSuggested || null,
+          finalHumanText: finalText || null,
+        });
+      } else {
+        this.recordPreferenceEvent({
+          socialAccountId: existing.socialAccountId,
+          eventType: 'approve',
+          conversationId: existing.id,
+          targetAuthorHandle: existing.authorHandle,
+          targetPostText: existing.originalPostText,
+          targetTopic: existing.topic,
+          originalAiText: origSuggested || null,
+          finalHumanText: finalText || null,
+        });
+      }
+    }
+
     // Record CRM + multi-turn history whenever Sam marks a reply as published manually
     if (status === 'published' && existing.status !== 'published') {
-      const sentText = options?.editedSuggestionText ?? existing.suggestion?.suggestedText ?? '';
+      const sentText = editedText ?? existing.suggestion?.suggestedText ?? '';
       if (sentText) {
         this.appendConversationTurn({
           conversationId: existing.id,
@@ -3121,4 +3326,453 @@ export class GrowthStore {
     const res = this.db.prepare('DELETE FROM ecosystem_playbooks WHERE id = ?').run(id);
     return (Number(res.changes) || 0) > 0;
   }
+
+  // ---------------------------------------------------------------------------
+  // Phase 1: Preference Learning Events (`preference_events`) & Author Signals
+  // ---------------------------------------------------------------------------
+
+  private mapPreferenceEventRow(row: Record<string, unknown>): PreferenceEventRecord {
+    return {
+      id: String(row.id),
+      workspaceId: String(row.workspace_id || 'default'),
+      socialAccountId: String(row.social_account_id),
+      accountHandle: row.account_handle ? `@${String(row.account_handle)}` : '',
+      eventType: row.event_type as PreferenceEventType,
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      targetAuthorHandle: row.target_author_handle ? String(row.target_author_handle) : null,
+      targetPostText: row.target_post_text ? String(row.target_post_text) : null,
+      targetTopic: row.target_topic ? String(row.target_topic) : null,
+      originalAiText: row.original_ai_text ? String(row.original_ai_text) : null,
+      finalHumanText: row.final_human_text ? String(row.final_human_text) : null,
+      editDistancePct: Number(row.edit_distance_pct) || 0,
+      skipReasonCode: row.skip_reason_code ? (row.skip_reason_code as SkipReasonCode) : null,
+      skipNote: row.skip_note ? String(row.skip_note) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  recordPreferenceEvent(input: {
+    workspaceId?: string;
+    socialAccountId: string;
+    eventType: PreferenceEventType;
+    conversationId?: string | null;
+    targetAuthorHandle?: string | null;
+    targetPostText?: string | null;
+    targetTopic?: string | null;
+    originalAiText?: string | null;
+    finalHumanText?: string | null;
+    editDistancePct?: number;
+    skipReasonCode?: SkipReasonCode | null;
+    skipNote?: string | null;
+  }): PreferenceEventRecord {
+    const id = newId('pref');
+    const ts = nowIso();
+    const workspaceId = input.workspaceId?.trim() || 'default';
+    const targetAuthor = input.targetAuthorHandle
+      ? cleanXHandle(input.targetAuthorHandle).toLowerCase()
+      : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO preference_events
+         (id, workspace_id, social_account_id, event_type, conversation_id, target_author_handle,
+          target_post_text, target_topic, original_ai_text, final_human_text, edit_distance_pct,
+          skip_reason_code, skip_note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        workspaceId,
+        input.socialAccountId,
+        input.eventType,
+        input.conversationId ?? null,
+        targetAuthor,
+        input.targetPostText ? input.targetPostText.slice(0, 1000) : null,
+        input.targetTopic ?? null,
+        input.originalAiText ?? null,
+        input.finalHumanText ?? null,
+        Math.min(100, Math.max(0, Number(input.editDistancePct) || 0)),
+        input.skipReasonCode ?? null,
+        input.skipNote ? input.skipNote.slice(0, 500) : null,
+        ts,
+      );
+
+    const row = this.db
+      .prepare(
+        `SELECT pe.*, sa.handle AS account_handle
+         FROM preference_events pe
+         LEFT JOIN social_accounts sa ON sa.id = pe.social_account_id
+         WHERE pe.id = ?`,
+      )
+      .get(id) as Record<string, unknown>;
+    return this.mapPreferenceEventRow(row);
+  }
+
+  listPreferenceEvents(filter?: {
+    workspaceId?: string;
+    socialAccountId?: string;
+    eventType?: PreferenceEventType | PreferenceEventType[];
+    limit?: number;
+  }): PreferenceEventRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.workspaceId) {
+      where.push('pe.workspace_id = ?');
+      args.push(filter.workspaceId);
+    }
+    if (filter?.socialAccountId) {
+      where.push('pe.social_account_id = ?');
+      args.push(filter.socialAccountId);
+    }
+    if (filter?.eventType) {
+      const types = Array.isArray(filter.eventType) ? filter.eventType : [filter.eventType];
+      where.push(`pe.event_type IN (${types.map(() => '?').join(',')})`);
+      args.push(...types);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(300, Math.max(1, filter?.limit ?? 60));
+    const rows = this.db
+      .prepare(
+        `SELECT pe.*, sa.handle AS account_handle
+         FROM preference_events pe
+         LEFT JOIN social_accounts sa ON sa.id = pe.social_account_id
+         ${whereSql}
+         ORDER BY pe.created_at DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPreferenceEventRow(r));
+  }
+
+  private mapAuthorSignalRow(row: Record<string, unknown>): AuthorSignalRecord {
+    return {
+      workspaceId: String(row.workspace_id || 'default'),
+      handle: String(row.handle),
+      skipStrikes: Number(row.skip_strikes) || 0,
+      autoMuted: Number(row.auto_muted) === 1,
+      lastSkipReason: row.last_skip_reason ? (String(row.last_skip_reason) as SkipReasonCode) : null,
+      lastSkipNote: row.last_skip_note ? String(row.last_skip_note) : null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  getAuthorSignal(rawHandle: string, workspaceId = 'default'): AuthorSignalRecord | null {
+    const handle = cleanXHandle(rawHandle).toLowerCase();
+    if (!handle) return null;
+    const row = this.db
+      .prepare('SELECT * FROM author_signals WHERE workspace_id = ? AND handle = ?')
+      .get(workspaceId, handle) as Record<string, unknown> | undefined;
+    return row ? this.mapAuthorSignalRow(row) : null;
+  }
+
+  recordAuthorSkipStrike(
+    rawHandle: string,
+    reasonCode: SkipReasonCode,
+    note?: string | null,
+    workspaceId = 'default',
+  ): AuthorSignalRecord | null {
+    const handle = cleanXHandle(rawHandle).toLowerCase();
+    if (!handle) return null;
+    const existing = this.getAuthorSignal(handle, workspaceId);
+    const strikes = (existing?.skipStrikes ?? 0) + 1;
+    // Auto-mute on 2 `low_value_author` skips or 4 total skips across any reason
+    const shouldMute =
+      Boolean(existing?.autoMuted) ||
+      (reasonCode === 'low_value_author' && strikes >= 2) ||
+      strikes >= 4;
+    const ts = nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO author_signals
+         (workspace_id, handle, skip_strikes, auto_muted, last_skip_reason, last_skip_note, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, handle) DO UPDATE SET
+           skip_strikes = excluded.skip_strikes,
+           auto_muted = excluded.auto_muted,
+           last_skip_reason = excluded.last_skip_reason,
+           last_skip_note = excluded.last_skip_note,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        workspaceId,
+        handle,
+        strikes,
+        shouldMute ? 1 : 0,
+        reasonCode,
+        note ? note.slice(0, 300) : existing?.lastSkipNote ?? null,
+        ts,
+      );
+    return this.getAuthorSignal(handle, workspaceId);
+  }
+
+  setAuthorMuted(rawHandle: string, muted: boolean, workspaceId = 'default'): AuthorSignalRecord | null {
+    const handle = cleanXHandle(rawHandle).toLowerCase();
+    if (!handle) return null;
+    const existing = this.getAuthorSignal(handle, workspaceId);
+    const ts = nowIso();
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO author_signals
+           (workspace_id, handle, skip_strikes, auto_muted, last_skip_reason, last_skip_note, updated_at)
+           VALUES (?, ?, 0, ?, NULL, NULL, ?)`,
+        )
+        .run(workspaceId, handle, muted ? 1 : 0, ts);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE author_signals SET auto_muted = ?, skip_strikes = ?, updated_at = ? WHERE workspace_id = ? AND handle = ?`,
+        )
+        .run(muted ? 1 : 0, muted ? existing.skipStrikes : 0, ts, workspaceId, handle);
+    }
+    return this.getAuthorSignal(handle, workspaceId);
+  }
+
+  listAuthorSignals(onlyMuted = false, limit = 50, workspaceId = 'default'): AuthorSignalRecord[] {
+    const capped = Math.min(200, Math.max(1, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM author_signals
+         WHERE workspace_id = ? ${onlyMuted ? 'AND auto_muted = 1' : ''}
+         ORDER BY auto_muted DESC, skip_strikes DESC, updated_at DESC
+         LIMIT ?`,
+      )
+      .all(workspaceId, capped) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAuthorSignalRow(r));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 2: Historical Account Posts & Replies Corpus (`account_posts`)
+  // ---------------------------------------------------------------------------
+
+  private mapAccountPostRow(row: Record<string, unknown>): AccountPostRecord {
+    return {
+      id: String(row.id),
+      workspaceId: String(row.workspace_id || 'default'),
+      accountHandle: `@${String(row.account_handle)}`,
+      socialAccountId: row.social_account_id ? String(row.social_account_id) : null,
+      corpusRole: row.corpus_role === 'reference' ? 'reference' : 'own',
+      xPostId: String(row.x_post_id),
+      postType: (row.post_type as AccountPostType) ?? 'original',
+      inReplyToHandle: row.in_reply_to_handle ? String(row.in_reply_to_handle) : null,
+      inReplyToText: row.in_reply_to_text ? String(row.in_reply_to_text) : null,
+      url: String(row.url),
+      text: String(row.text),
+      cleanText: String(row.clean_text),
+      charCount: Number(row.char_count) || 0,
+      wordCount: Number(row.word_count) || 0,
+      likes: Number(row.likes) || 0,
+      replies: Number(row.replies) || 0,
+      reposts: Number(row.reposts) || 0,
+      quotes: Number(row.quotes) || 0,
+      bookmarks: Number(row.bookmarks) || 0,
+      views: Number(row.views) || 0,
+      phoenixScore: Number(row.phoenix_score) || 0,
+      postedAt: String(row.posted_at),
+      collectedAt: String(row.collected_at),
+    };
+  }
+
+  upsertAccountPost(input: {
+    workspaceId?: string;
+    accountHandle: string;
+    socialAccountId?: string | null;
+    corpusRole?: AccountCorpusRole;
+    xPostId: string;
+    postType: AccountPostType;
+    inReplyToHandle?: string | null;
+    inReplyToText?: string | null;
+    url: string;
+    text: string;
+    cleanText: string;
+    likes?: number;
+    replies?: number;
+    reposts?: number;
+    quotes?: number;
+    bookmarks?: number;
+    views?: number;
+    phoenixScore?: number;
+    postedAt: string;
+  }): { record: AccountPostRecord; inserted: boolean } {
+    const workspaceId = input.workspaceId?.trim() || 'default';
+    const handle = cleanXHandle(input.accountHandle).toLowerCase();
+    if (!handle || !input.xPostId.trim()) {
+      throw new Error('accountHandle and xPostId are required for account_posts.');
+    }
+    const existing = this.db
+      .prepare('SELECT id FROM account_posts WHERE workspace_id = ? AND account_handle = ? AND x_post_id = ?')
+      .get(workspaceId, handle, input.xPostId.trim()) as { id?: string } | undefined;
+
+    const ts = nowIso();
+    const cleanText = input.cleanText.trim();
+    const charCount = cleanText.length;
+    const wordCount = cleanText ? cleanText.split(/\s+/).length : 0;
+    const likes = Math.max(0, Number(input.likes) || 0);
+    const replies = Math.max(0, Number(input.replies) || 0);
+    const reposts = Math.max(0, Number(input.reposts) || 0);
+    const quotes = Math.max(0, Number(input.quotes) || 0);
+    const bookmarks = Math.max(0, Number(input.bookmarks) || 0);
+    const views = Math.max(0, Number(input.views) || 0);
+    const phoenixScore =
+      input.phoenixScore ??
+      Math.round((bookmarks * 15 + replies * 10 + quotes * 10 + reposts * 2 + likes) * 10) / 10;
+
+    if (existing?.id) {
+      this.db
+        .prepare(
+          `UPDATE account_posts
+           SET likes = MAX(likes, ?),
+               replies = MAX(replies, ?),
+               reposts = MAX(reposts, ?),
+               quotes = MAX(quotes, ?),
+               bookmarks = MAX(bookmarks, ?),
+               views = MAX(views, ?),
+               phoenix_score = MAX(phoenix_score, ?),
+               collected_at = ?
+           WHERE id = ?`,
+        )
+        .run(likes, replies, reposts, quotes, bookmarks, views, phoenixScore, ts, existing.id);
+      const row = this.db.prepare('SELECT * FROM account_posts WHERE id = ?').get(existing.id) as Record<string, unknown>;
+      return { record: this.mapAccountPostRow(row), inserted: false };
+    }
+
+    const id = newId('apost');
+    const resolvedAcct = input.socialAccountId ?? this.getAccountByHandle(handle)?.id ?? null;
+    this.db
+      .prepare(
+        `INSERT INTO account_posts
+         (id, workspace_id, account_handle, social_account_id, corpus_role, x_post_id, post_type,
+          in_reply_to_handle, in_reply_to_text, url, text, clean_text, char_count, word_count,
+          likes, replies, reposts, quotes, bookmarks, views, phoenix_score, posted_at, collected_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        workspaceId,
+        handle,
+        resolvedAcct,
+        input.corpusRole ?? 'own',
+        input.xPostId.trim(),
+        input.postType,
+        input.inReplyToHandle ? cleanXHandle(input.inReplyToHandle).toLowerCase() : null,
+        input.inReplyToText ?? null,
+        input.url,
+        input.text,
+        cleanText,
+        charCount,
+        wordCount,
+        likes,
+        replies,
+        reposts,
+        quotes,
+        bookmarks,
+        views,
+        phoenixScore,
+        input.postedAt,
+        ts,
+      );
+    const row = this.db.prepare('SELECT * FROM account_posts WHERE id = ?').get(id) as Record<string, unknown>;
+    return { record: this.mapAccountPostRow(row), inserted: true };
+  }
+
+  listAccountPosts(filter?: {
+    workspaceId?: string;
+    accountHandle?: string;
+    postType?: AccountPostType;
+    corpusRole?: AccountCorpusRole;
+    search?: string;
+    orderBy?: 'recent' | 'phoenix';
+    limit?: number;
+  }): AccountPostRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.workspaceId) {
+      where.push('workspace_id = ?');
+      args.push(filter.workspaceId);
+    }
+    if (filter?.accountHandle) {
+      where.push('LOWER(account_handle) = LOWER(?)');
+      args.push(cleanXHandle(filter.accountHandle));
+    }
+    if (filter?.postType) {
+      where.push('post_type = ?');
+      args.push(filter.postType);
+    }
+    if (filter?.corpusRole) {
+      where.push('corpus_role = ?');
+      args.push(filter.corpusRole);
+    }
+    if (filter?.search?.trim()) {
+      where.push('LOWER(clean_text) LIKE ?');
+      args.push(`%${filter.search.trim().toLowerCase()}%`);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const orderSql =
+      filter?.orderBy === 'phoenix'
+        ? 'ORDER BY phoenix_score DESC, posted_at DESC'
+        : 'ORDER BY posted_at DESC, collected_at DESC';
+    const limit = Math.min(500, Math.max(1, filter?.limit ?? 80));
+    const rows = this.db
+      .prepare(`SELECT * FROM account_posts ${whereSql} ${orderSql} LIMIT ?`)
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAccountPostRow(r));
+  }
+
+  countAccountPostsByHandle(workspaceId = 'default'): Array<{
+    handle: string;
+    corpusRole: AccountCorpusRole;
+    total: number;
+    originals: number;
+    replies: number;
+    quotes: number;
+    latestPostedAt: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT account_handle,
+                MAX(corpus_role) AS corpus_role,
+                COUNT(*) AS total,
+                SUM(CASE WHEN post_type IN ('original', 'thread_part') THEN 1 ELSE 0 END) AS originals,
+                SUM(CASE WHEN post_type = 'reply' THEN 1 ELSE 0 END) AS replies,
+                SUM(CASE WHEN post_type = 'quote' THEN 1 ELSE 0 END) AS quotes,
+                MAX(posted_at) AS latest_posted_at
+         FROM account_posts
+         WHERE workspace_id = ?
+         GROUP BY account_handle
+         ORDER BY total DESC`,
+      )
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      handle: `@${String(r.account_handle)}`,
+      corpusRole: r.corpus_role === 'reference' ? 'reference' : 'own',
+      total: Number(r.total) || 0,
+      originals: Number(r.originals) || 0,
+      replies: Number(r.replies) || 0,
+      quotes: Number(r.quotes) || 0,
+      latestPostedAt: r.latest_posted_at ? String(r.latest_posted_at) : null,
+    }));
+  }
+}
+
+export function computeNormalizedEditDistancePct(a: string, b: string): number {
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+  const wordsA = norm(a);
+  const wordsB = norm(b);
+  if (wordsA.length === 0 && wordsB.length === 0) return 0;
+  if (wordsA.length === 0 || wordsB.length === 0) return 100;
+  const setA = new Set(wordsA);
+  const setB = new Set(wordsB);
+  let overlap = 0;
+  for (const w of setA) {
+    if (setB.has(w)) overlap += 1;
+  }
+  const union = new Set([...setA, ...setB]).size;
+  const jaccardSim = union > 0 ? overlap / union : 1;
+  return Math.round((1 - jaccardSim) * 1000) / 10;
 }

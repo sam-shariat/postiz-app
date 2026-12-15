@@ -45,6 +45,15 @@ import {
   syncPlaybookWatchlistToAccounts,
 } from '../system/playbooks.js';
 import {
+  findRelevantHistoricalPosts,
+  ingestAccountCorpus,
+} from '../system/corpus.js';
+import {
+  buildAutonomyReadinessReport,
+  VALID_SKIP_REASON_CODES,
+} from '../system/learning.js';
+import type { SkipReasonCode } from '../system/db.js';
+import {
   syncWatchlistFromEngagements,
   syncWatchlistFromLikes,
 } from '../system/watchlist-sync.js';
@@ -1617,6 +1626,161 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           ),
         ].join('\n');
         return ok(md, { playbooks: list });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 12. Account Post Corpus, Voice Cloning RAG & Skip-Reason Learning Loop
+  // =========================================================================
+  server.registerTool(
+    'x_voice_corpus_and_learning',
+    {
+      title: 'Account Post Corpus, Voice DNA & Skip-Reason Learning Engine',
+      description:
+        'Ingests historical posts & replies for connected or reference accounts into `account_posts`, searches past posts to avoid repeating takes, inspects Stylometric Voice DNA, records skip reasons + notes, and tracks Autonomy Readiness toward auto-pilot.',
+      inputSchema: {
+        action: z
+          .enum([
+            'ingest_corpus',
+            'search_corpus',
+            'check_overlap',
+            'learning_report',
+            'record_skip_feedback',
+            'unmute_author',
+          ])
+          .optional()
+          .describe('Default: learning_report'),
+        handle: z.string().optional().describe('X handle (e.g. samywalters, setova_xyz, or any reference account)'),
+        corpus_role: z.enum(['own', 'reference']).optional().describe('Default: own'),
+        max_posts: z.number().int().min(20).max(200).optional().describe('Default: 100'),
+        include_replies: z.boolean().optional().describe('Default: true (backfills both originals and replies)'),
+        query: z.string().optional().describe('Text or topic to search historical posts / check overlap'),
+        post_type: z.enum(['original', 'reply', 'quote', 'thread_part']).optional(),
+        conversation_id: z.string().optional().describe('Conversation ID for record_skip_feedback'),
+        skip_reason_code: z
+          .enum([
+            'off_topic',
+            'too_ai_or_wrong_tone',
+            'low_value_author',
+            'already_covered',
+            'too_late_stale',
+            'not_worth_replying',
+            'other',
+          ])
+          .optional(),
+        skip_note: z.string().optional().describe('Free-text note explaining why this post was skipped'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'learning_report';
+        const handle = args.handle ?? 'samywalters';
+
+        if (action === 'ingest_corpus') {
+          const r = await ingestAccountCorpus({
+            store: deps.store,
+            provider: deps.provider,
+            handle,
+            corpusRole: args.corpus_role ?? 'own',
+            maxPosts: args.max_posts ?? 100,
+            includeReplies: args.include_replies !== false,
+          });
+          const md = [
+            `## Historical Corpus Synced: ${r.handle} (${r.corpusRole})`,
+            `- **Fetched:** ${r.fetchedCount} · **New:** ${r.insertedCount} · **Updated:** ${r.updatedCount}`,
+            `- **Stored Breakdown:** ${r.originalsCount} originals · ${r.repliesCount} replies · ${r.quotesCount} quotes`,
+            `- **Voice DNA:** median reply ${r.voiceDna.medianReplyWords}w (${r.voiceDna.replyLowercasePct}% lowercase, ${r.voiceDna.replyNoPeriodPct}% no period), median post ${r.voiceDna.medianOriginalChars}c`,
+            ...(r.voiceDna.topVocabularyTerms.length > 0
+              ? [`- **Signature vocabulary:** ${r.voiceDna.topVocabularyTerms.slice(0, 8).join(', ')}`]
+              : []),
+          ].join('\n');
+          return ok(md, r as unknown as Record<string, unknown>);
+        }
+
+        if (action === 'search_corpus') {
+          const posts = deps.store.listAccountPosts({
+            accountHandle: args.handle,
+            postType: args.post_type,
+            search: args.query,
+            orderBy: args.query ? 'recent' : 'phoenix',
+            limit: 15,
+          });
+          const md =
+            posts.length > 0
+              ? [
+                  `## Stored Historical Posts (${posts.length})`,
+                  ...posts.map(
+                    (p) =>
+                      `- **[${p.postType} · Phoenix ${p.phoenixScore} · ${p.postedAt.slice(0, 10)}]** (${p.accountHandle}): ${p.cleanText.slice(0, 180)}`,
+                  ),
+                ].join('\n')
+              : 'No matching stored posts found. Run `action="ingest_corpus"` first.';
+          return ok(md, { posts });
+        }
+
+        if (action === 'check_overlap') {
+          if (!args.query) return fail('query (draft text or topic) is required for check_overlap.');
+          const match = findRelevantHistoricalPosts(deps.store, handle, args.query, {
+            postType: 'any',
+            limit: 5,
+          });
+          const md = [
+            `## Historical Overlap Check for @${handle.replace(/^@/, '')}`,
+            match.recentOverlapWarning
+              ? `- **OVERLAP WARNING (${match.recentOverlapWarning.similarityPct}%):** You posted something very close on ${match.recentOverlapWarning.postedAt.slice(0, 10)}: "${match.recentOverlapWarning.text.slice(0, 160)}"`
+              : '- **Clear:** No recent duplicate angle found in stored history.',
+            '',
+            '### Closest Past Posts (for voice & context)',
+            ...match.similarPosts.map(
+              (p) => `- [${p.postType} · sim ${Math.round(p.similarity * 100)}%] ${p.cleanText.slice(0, 160)}`,
+            ),
+          ].join('\n');
+          return ok(md, match as unknown as Record<string, unknown>);
+        }
+
+        if (action === 'record_skip_feedback') {
+          if (!args.conversation_id) return fail('conversation_id is required for record_skip_feedback.');
+          const reasonCode: SkipReasonCode =
+            args.skip_reason_code && VALID_SKIP_REASON_CODES.has(args.skip_reason_code)
+              ? args.skip_reason_code
+              : 'other';
+          const updated = deps.store.updateConversationStatus(args.conversation_id, 'skipped', {
+            skipReasonCode: reasonCode,
+            skipNote: args.skip_note,
+          });
+          if (!updated) return fail(`Conversation not found: ${args.conversation_id}`);
+          return ok(
+            `Recorded skip feedback for \`${args.conversation_id}\` (\`${reasonCode}\`)${args.skip_note ? ` — "${args.skip_note}"` : ''}.`,
+            { conversation: updated },
+          );
+        }
+
+        if (action === 'unmute_author') {
+          if (!args.handle) return fail('handle is required for unmute_author.');
+          const sig = deps.store.setAuthorMuted(args.handle, false);
+          return ok(`Unmuted @${args.handle.replace(/^@/, '')} for outbound discovery.`, { authorSignal: sig });
+        }
+
+        const rep = buildAutonomyReadinessReport(deps.store, args.handle);
+        const corpusCounts = deps.store.countAccountPostsByHandle();
+        const md = [
+          `## Autonomy Readiness & Skip-Learning Report${rep.accountFilter ? ` (${rep.accountFilter})` : ''}`,
+          `- **Status:** **${rep.autonomyLabel}**`,
+          `- **Decisions:** ${rep.totalDecisions} (${rep.approvedOrPublishedCount} approved/published · ${rep.skippedCount} skipped · ${rep.editedCount} edited)`,
+          `- **Approval Rate:** ${rep.approvalRatePct}% · **Zero-Edit Rate:** ${rep.zeroEditRatePct}% · **Muted Authors:** ${rep.mutedAuthorsCount}`,
+          `- **Next Milestone:** ${rep.nextMilestoneHint}`,
+          '',
+          '### Stored Account Corpus',
+          ...(corpusCounts.length > 0
+            ? corpusCounts.map(
+                (c) => `- **${c.handle}** (${c.corpusRole}): ${c.total} posts (${c.originals} orig · ${c.replies} replies · ${c.quotes} quotes)`,
+              )
+            : ['- No historical corpus ingested yet (`action="ingest_corpus"`).']),
+        ].join('\n');
+        return ok(md, { learning: rep, corpusCounts });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

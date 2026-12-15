@@ -1,11 +1,13 @@
 import { cleanXHandle } from '../apify.js';
 import { callGeminiJson, callRoutedLlmJson, sanitizeDraftText } from '../draft.js';
 import { auditXDraft } from '../mcp/audit.js';
+import { buildVoiceCloningRagBlock } from './corpus.js';
 import type {
   EcosystemPlaybookRecord,
   GrowthStore,
   SocialAccountRecord,
 } from './db.js';
+import { buildLearningPromptBlock } from './learning.js';
 
 export interface PlaybookPostDraftOption {
   angle: string;
@@ -91,6 +93,13 @@ export function buildPlaybookPostPrompt(params: {
     params.playbook.contentAngles[0] ||
     `Building and shipping in the ${params.playbook.name} ecosystem`;
 
+  const voiceRagBlock = params.store
+    ? buildVoiceCloningRagBlock(params.store, params.account.handle, `${params.playbook.name} ${focusTopic}`, 'post')
+    : '';
+  const learningBlock = params.store
+    ? buildLearningPromptBlock(params.store, params.account.id, focusTopic)
+    : '';
+
   const vars: Record<string, string> = {
     account_handle: `@${params.account.handle}`,
     account_type: params.account.accountType,
@@ -104,6 +113,8 @@ export function buildPlaybookPostPrompt(params: {
     voice_role: vp.role,
     voice_tone: vp.tone.join('; '),
     vocab_rules: vp.vocabularyRules.join('; '),
+    voice_rag_block: voiceRagBlock,
+    learning_block: learningBlock,
     post_extra_rules: customCfg?.postExtraRules ?? '',
     topic: focusTopic,
   };
@@ -120,6 +131,7 @@ ACCOUNT VOICE:
 - Tone: ${vars.voice_tone}
 - Vocabulary rules: ${vars.vocab_rules}
 ${vars.post_extra_rules ? `- Extra post rules: ${vars.post_extra_rules}` : ''}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}
 
 COMMUNITY PLAYBOOK (${vars.playbook_name}):
 - Goal: ${vars.playbook_description}

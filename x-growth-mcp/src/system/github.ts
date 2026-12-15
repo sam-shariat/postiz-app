@@ -3,12 +3,14 @@ import { callGeminiJson, callRoutedLlmJson, sanitizeDraftText } from '../draft.j
 import { auditXDraft } from '../mcp/audit.js';
 import { escapeHtml } from '../telegram.js';
 import { addCampaignPost } from './campaign.js';
+import { buildVoiceCloningRagBlock } from './corpus.js';
 import type {
   GitHubPushEventRecord,
   GitHubRepoRecord,
   GrowthStore,
   SocialAccountRecord,
 } from './db.js';
+import { buildLearningPromptBlock } from './learning.js';
 import {
   formatPlaybooksForPrompt,
   getActivePlaybooksForAccount,
@@ -207,6 +209,12 @@ export function buildGitHubPostPrompt(params: {
         'github',
       )
     : '';
+  const voiceRagBlock = params.store
+    ? buildVoiceCloningRagBlock(params.store, params.account.handle, contextHint, 'post')
+    : '';
+  const learningBlock = params.store
+    ? buildLearningPromptBlock(params.store, params.account.id, contextHint)
+    : '';
 
   if (customCfg?.customGitHubPromptOverride?.trim()) {
     return renderDynamicTemplate(customCfg.customGitHubPromptOverride.trim(), {
@@ -225,6 +233,8 @@ export function buildGitHubPostPrompt(params: {
       voice_role: vp.role,
       voice_tone: vp.tone.join('; '),
       vocab_rules: vp.vocabularyRules.join('; '),
+      voice_rag_block: voiceRagBlock,
+      learning_block: learningBlock,
       playbook_block: playbookBlock,
       post_extra_rules: customCfg.postExtraRules ?? '',
     });
@@ -238,7 +248,7 @@ ACCOUNT VOICE:
 - Tone: ${vp.tone.join('; ')}
 - Vocabulary rules: ${vp.vocabularyRules.join('; ')}
 ${customCfg?.postExtraRules ? `- Extra post rules: ${customCfg.postExtraRules}` : ''}
-${playbookBlock ? `\n${playbookBlock}\n` : ''}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${playbookBlock ? `\n${playbookBlock}\n` : ''}
 
 SHIPPED CODE SUMMARY (translate engineering work into a sharp, human builder post — NEVER dump raw git hashes, internal file paths, or secret details):
 - Project: ${params.repo.projectName}${params.repo.projectUrl ? ` (${params.repo.projectUrl} — DO NOT put URL in tweet 1; put it in selfReplyNote)` : ''}

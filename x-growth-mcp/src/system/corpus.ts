@@ -1,11 +1,18 @@
-import { cleanXHandle, stripUrlsForLengthCheck, type XTweet } from '../apify.js';
+import { cleanXHandle, formatXUtcTimestamp, stripUrlsForLengthCheck, type XTweet } from '../apify.js';
 import type {
   AccountCorpusRole,
   AccountPostRecord,
   AccountPostType,
+  AccountType,
   GrowthStore,
+  SocialAccountRecord,
+  VoiceBlendEntry,
+  VoiceReplyPosture,
+  VoiceStyleSettings,
 } from './db.js';
 import type { XDataProvider } from './provider.js';
+
+export type BackfillMode = 'deep' | 'latest' | 'older';
 
 export interface AccountVoiceDna {
   handle: string;
@@ -46,6 +53,23 @@ export interface RelevantCorpusMatchResult {
   recentOverlapWarning: HistoricalOverlapWarning | null;
 }
 
+export interface IngestCorpusResult {
+  handle: string;
+  corpusRole: AccountCorpusRole;
+  backfillMode: BackfillMode;
+  slicesRun: number;
+  fetchedCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  skippedFilteredCount: number;
+  originalsCount: number;
+  repliesCount: number;
+  quotesCount: number;
+  oldestPostedAt: string | null;
+  newestPostedAt: string | null;
+  voiceDna: AccountVoiceDna;
+}
+
 const CORPUS_STOPWORDS = new Set([
   'about', 'after', 'again', 'also', 'always', 'another', 'around', 'because', 'before', 'being',
   'between', 'could', 'doing', 'every', 'everyone', 'first', 'from', 'going', 'good', 'great',
@@ -57,6 +81,13 @@ const CORPUS_STOPWORDS = new Set([
   'want', 'well', 'what', 'when', 'where', 'which', 'while', 'will', 'with', 'without', 'work',
   'working', 'would', 'year', 'years', 'your', 'youre', 'http', 'https',
 ]);
+
+const POSTURE_DESCRIPTIONS: Record<VoiceReplyPosture, string> = {
+  peer_builder: 'Peer Web3/AI builder: practical, specific, technical edge cases, zero hype',
+  product_educator: 'Product educator: crystal-clear, helpful, grounded strictly in verified capabilities',
+  contrarian_analyst: 'Contrarian analyst: crisp challenge to consensus assumptions backed by concrete mechanics',
+  supportive_founder: 'Supportive founder: warm, fast, concise recognition of builders + sharp insight',
+};
 
 function median(nums: number[]): number {
   if (nums.length === 0) return 0;
@@ -87,6 +118,150 @@ function extractStems(text: string): Set<string> {
   for (const tok of normalized.split(/\s+/)) {
     if (tok.length < 4 || CORPUS_STOPWORDS.has(tok)) continue;
     out.add(tok.length >= 6 ? tok.slice(0, 5) : tok);
+  }
+  return out;
+}
+
+export function resolveVoiceStyleSettings(
+  accountType: AccountType,
+  partial?: Partial<VoiceStyleSettings> | null,
+): VoiceStyleSettings {
+  const isPersonal = accountType === 'personal';
+  const minW = Math.max(3, Math.min(40, Math.round(partial?.targetReplyWords?.min ?? (isPersonal ? 6 : 10))));
+  const maxW = Math.max(minW + 2, Math.min(60, Math.round(partial?.targetReplyWords?.max ?? (isPersonal ? 20 : 28))));
+  const validPosture: VoiceReplyPosture =
+    partial?.replyPosture === 'product_educator' ||
+    partial?.replyPosture === 'contrarian_analyst' ||
+    partial?.replyPosture === 'supportive_founder' ||
+    partial?.replyPosture === 'peer_builder'
+      ? partial.replyPosture
+      : isPersonal
+        ? 'peer_builder'
+        : 'product_educator';
+
+  return {
+    replyPosture: validPosture,
+    targetReplyWords: { min: minW, max: maxW },
+    lowercaseRepliesMode:
+      partial?.lowercaseRepliesMode === 'always' || partial?.lowercaseRepliesMode === 'never'
+        ? partial.lowercaseRepliesMode
+        : 'auto',
+    trailingPeriodMode:
+      partial?.trailingPeriodMode === 'omit' || partial?.trailingPeriodMode === 'keep'
+        ? partial.trailingPeriodMode
+        : isPersonal
+          ? 'auto'
+          : 'keep',
+    allowHashtags: Boolean(partial?.allowHashtags ?? false),
+    allowEmojis:
+      partial?.allowEmojis === 'sparingly' || partial?.allowEmojis === 'moderate'
+        ? partial.allowEmojis
+        : 'none',
+    customVoiceNotes: typeof partial?.customVoiceNotes === 'string' ? partial.customVoiceNotes.trim() : '',
+  };
+}
+
+/**
+ * Normalizes a voice inspiration mix so handles are deduplicated, roles match owner vs reference,
+ * and integer percentages sum strictly to 100.
+ */
+export function normalizeInspirationMix(
+  ownerHandle: string,
+  entries?: Array<Partial<VoiceBlendEntry> & { handle?: string }> | null,
+): VoiceBlendEntry[] {
+  const cleanOwner = cleanXHandle(ownerHandle);
+  if (!entries || entries.length === 0) {
+    return cleanOwner
+      ? [{ handle: cleanOwner, role: 'owner', weightPct: 100 }]
+      : [];
+  }
+
+  const deduped = new Map<string, VoiceBlendEntry>();
+  for (const item of entries) {
+    const clean = cleanXHandle(String(item.handle ?? ''));
+    if (!clean) continue;
+    const rawWeight = Math.max(0, Math.min(100, Number(item.weightPct) || 0));
+    const key = clean.toLowerCase();
+    const role: 'owner' | 'reference' =
+      key === cleanOwner.toLowerCase() ? 'owner' : 'reference';
+    const existing = deduped.get(key);
+    if (existing) {
+      existing.weightPct += rawWeight;
+      if (item.note && !existing.note) existing.note = String(item.note).trim();
+    } else {
+      deduped.set(key, {
+        handle: clean,
+        role,
+        weightPct: rawWeight,
+        ...(item.note ? { note: String(item.note).trim() } : {}),
+      });
+    }
+  }
+
+  const positive = [...deduped.values()].filter((e) => e.weightPct > 0);
+  if (positive.length === 0) {
+    return cleanOwner
+      ? [{ handle: cleanOwner, role: 'owner', weightPct: 100 }]
+      : [];
+  }
+
+  const rawSum = positive.reduce((s, e) => s + e.weightPct, 0);
+  const scaled = positive.map((e) => {
+    const exact = (e.weightPct / rawSum) * 100;
+    return { entry: e, floor: Math.floor(exact), rem: exact - Math.floor(exact) };
+  });
+
+  let remaining = 100 - scaled.reduce((s, x) => s + x.floor, 0);
+  const byRem = [...scaled].sort((a, b) => b.rem - a.rem);
+  for (let i = 0; i < byRem.length && remaining > 0; i++) {
+    byRem[i]!.floor += 1;
+    remaining -= 1;
+  }
+
+  return scaled
+    .map((x) => ({ ...x.entry, weightPct: x.floor }))
+    .filter((x) => x.weightPct > 0)
+    .sort((a, b) => {
+      if (a.role !== b.role) return a.role === 'owner' ? -1 : 1;
+      return b.weightPct - a.weightPct;
+    });
+}
+
+function allocateSlotsByWeight(
+  items: Array<{ handle: string; weightPct: number }>,
+  totalSlots: number,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  if (items.length === 0 || totalSlots <= 0) return out;
+  const totalWeight = items.reduce((s, i) => s + i.weightPct, 0) || 1;
+  const allocs = items.map((i) => {
+    const exact = (i.weightPct / totalWeight) * totalSlots;
+    // Guarantee every active contributor with stored corpus gets at least 1 slot when budget allows
+    const base = items.length <= totalSlots ? Math.max(1, Math.floor(exact)) : Math.floor(exact);
+    return { handle: i.handle, count: base, rem: exact - Math.floor(exact) };
+  });
+
+  let current = allocs.reduce((s, a) => s + a.count, 0);
+  if (current > totalSlots) {
+    const trimOrder = [...allocs].sort((a, b) => a.rem - b.rem);
+    for (const a of trimOrder) {
+      while (current > totalSlots && a.count > 1) {
+        a.count -= 1;
+        current -= 1;
+      }
+    }
+  } else if (current < totalSlots) {
+    const addOrder = [...allocs].sort((a, b) => b.rem - a.rem);
+    let idx = 0;
+    while (current < totalSlots && addOrder.length > 0) {
+      addOrder[idx % addOrder.length]!.count += 1;
+      current += 1;
+      idx += 1;
+    }
+  }
+
+  for (const a of allocs) {
+    if (a.count > 0) out.set(a.handle.toLowerCase(), a.count);
   }
   return out;
 }
@@ -158,8 +333,8 @@ export function computeAccountVoiceDna(
 
 /**
  * Ingests historical originals, quotes, AND replies for any X account (`own` or `reference`)
- * using $0 Apify queries (or any XDataProvider), deduplicates into `account_posts`,
- * and refreshes the account's quantitative Voice DNA & historicalWinners when `corpusRole === 'own'`.
+ * using multi-window backwards `until:` pagination so repeating an ingest reaches deeper into history
+ * rather than re-scraping only the newest ~20-60 posts.
  */
 export async function ingestAccountCorpus(params: {
   store: GrowthStore;
@@ -168,83 +343,168 @@ export async function ingestAccountCorpus(params: {
   corpusRole?: AccountCorpusRole;
   maxPosts?: number;
   includeReplies?: boolean;
-}): Promise<{
-  handle: string;
-  corpusRole: AccountCorpusRole;
-  fetchedCount: number;
-  insertedCount: number;
-  updatedCount: number;
-  originalsCount: number;
-  repliesCount: number;
-  quotesCount: number;
-  voiceDna: AccountVoiceDna;
-}> {
+  backfillMode?: BackfillMode;
+}): Promise<IngestCorpusResult> {
   const clean = cleanXHandle(params.handle);
   if (!clean) throw new Error(`Invalid X handle: "${params.handle}"`);
+
   const corpusRole: AccountCorpusRole = params.corpusRole ?? 'own';
-  const maxPerQuery = Math.min(100, Math.max(15, Math.floor((params.maxPosts ?? 100) / (params.includeReplies !== false ? 1.5 : 1))));
+  const targetNewPosts = Math.min(500, Math.max(15, Math.round(params.maxPosts ?? 100)));
+  const includeReplies = params.includeReplies !== false;
+  const backfillMode: BackfillMode = params.backfillMode ?? 'deep';
+  const maxSlices = backfillMode === 'latest' ? 1 : 4;
+  const perQueryMax = Math.min(120, Math.max(40, targetNewPosts));
 
-  const queries = [`from:${clean} -filter:replies -filter:retweets`];
-  if (params.includeReplies !== false) {
-    queries.push(`from:${clean} filter:replies -filter:retweets`);
-  }
+  const initialBounds = params.store.getAccountPostDateBounds(clean);
+  const initialOldestMs = initialBounds.oldestPostedAt ? Date.parse(initialBounds.oldestPostedAt) : NaN;
 
-  const batches = await Promise.all(
-    queries.map((q) =>
-      params.provider.searchTweets({
-        searchTerms: [q],
-        queryType: 'Latest',
-        maxItems: maxPerQuery,
-        timeoutSec: 55,
-      }),
-    ),
-  );
+  let cursorUntilMs: number | null =
+    backfillMode === 'older' && Number.isFinite(initialOldestMs)
+      ? initialOldestMs - 1_000
+      : null;
 
-  const byId = new Map<string, XTweet>();
-  for (const t of batches.flat()) {
-    if (t.isRetweet) continue;
-    if (t.authorHandle && cleanXHandle(t.authorHandle).toLowerCase() !== clean.toLowerCase()) continue;
-    if (!byId.has(t.id)) byId.set(t.id, t);
-  }
-
-  const acct = corpusRole === 'own' ? params.store.getAccountByHandle(clean) : null;
+  const seenTweetIds = new Set<string>();
+  let slicesRun = 0;
+  let fetchedCount = 0;
   let insertedCount = 0;
   let updatedCount = 0;
+  let skippedFilteredCount = 0;
 
-  for (const t of byId.values()) {
-    const cleanText = cleanCorpusText(t);
-    if (!cleanText || cleanText.length < 4) continue;
-    const postType: AccountPostType = t.isReply ? 'reply' : t.isQuote ? 'quote' : 'original';
-    const postedAt =
-      t.createdAtMs > 0
-        ? new Date(t.createdAtMs).toISOString()
-        : t.createdAt || new Date().toISOString();
+  const acct = corpusRole === 'own' ? params.store.getAccountByHandle(clean) : null;
 
-    const res = params.store.upsertAccountPost({
-      accountHandle: clean,
-      socialAccountId: acct?.id ?? null,
-      corpusRole,
-      xPostId: t.id,
-      postType,
-      inReplyToHandle: t.inReplyToHandle ?? null,
-      inReplyToText: t.quotedText ?? null,
-      url: t.url || `https://x.com/${clean}/status/${t.id}`,
-      text: t.text,
-      cleanText,
-      likes: t.likes,
-      replies: t.replies,
-      reposts: t.reposts,
-      quotes: t.quotes,
-      bookmarks: t.bookmarks,
-      views: t.views,
-      postedAt,
-    });
-    if (res.inserted) insertedCount += 1;
-    else updatedCount += 1;
+  const ingestTweetsBatch = (tweets: XTweet[]): { batchInserted: number; minMsInBatch: number } => {
+    let batchInserted = 0;
+    let minMsInBatch = Number.POSITIVE_INFINITY;
+
+    for (const t of tweets) {
+      if (t.isRetweet) {
+        skippedFilteredCount += 1;
+        continue;
+      }
+      if (t.authorHandle && cleanXHandle(t.authorHandle).toLowerCase() !== clean.toLowerCase()) {
+        skippedFilteredCount += 1;
+        continue;
+      }
+      if (seenTweetIds.has(t.id)) continue;
+      seenTweetIds.add(t.id);
+      fetchedCount += 1;
+
+      const tMs = t.createdAtMs > 0 ? t.createdAtMs : Date.parse(t.createdAt);
+      if (Number.isFinite(tMs) && tMs > 0 && tMs < minMsInBatch) {
+        minMsInBatch = tMs;
+      }
+
+      const cleanText = cleanCorpusText(t);
+      if (!cleanText || cleanText.length < 4) {
+        skippedFilteredCount += 1;
+        continue;
+      }
+      const postType: AccountPostType = t.isReply ? 'reply' : t.isQuote ? 'quote' : 'original';
+      const postedAt =
+        Number.isFinite(tMs) && tMs > 0
+          ? new Date(tMs).toISOString()
+          : t.createdAt || new Date().toISOString();
+
+      const res = params.store.upsertAccountPost({
+        accountHandle: clean,
+        socialAccountId: acct?.id ?? null,
+        corpusRole,
+        xPostId: t.id,
+        postType,
+        inReplyToHandle: t.inReplyToHandle ?? null,
+        inReplyToText: t.quotedText ?? null,
+        url: t.url || `https://x.com/${clean}/status/${t.id}`,
+        text: t.text,
+        cleanText,
+        likes: t.likes,
+        replies: t.replies,
+        reposts: t.reposts,
+        quotes: t.quotes,
+        bookmarks: t.bookmarks,
+        views: t.views,
+        postedAt,
+      });
+      if (res.inserted) {
+        insertedCount += 1;
+        batchInserted += 1;
+      } else {
+        updatedCount += 1;
+      }
+    }
+
+    return { batchInserted, minMsInBatch };
+  };
+
+  for (let slice = 0; slice < maxSlices; slice++) {
+    slicesRun += 1;
+    const untilSuffix = cursorUntilMs !== null ? ` until:${formatXUtcTimestamp(new Date(cursorUntilMs))}` : '';
+    const queries: Array<{ query: string; queryType: 'Latest' | 'Top'; maxItems: number }> = [
+      {
+        query: `from:${clean} -filter:replies -filter:retweets${untilSuffix}`,
+        queryType: 'Latest',
+        maxItems: perQueryMax,
+      },
+    ];
+    if (includeReplies) {
+      queries.push({
+        query: `from:${clean} filter:replies -filter:retweets${untilSuffix}`,
+        queryType: 'Latest',
+        maxItems: perQueryMax,
+      });
+    }
+    // In deep mode on slice 0, also pull evergreen historical Top winners for Phoenix DNA
+    if (backfillMode === 'deep' && slice === 0) {
+      queries.push({
+        query: `from:${clean} -filter:replies -filter:retweets`,
+        queryType: 'Top',
+        maxItems: Math.min(60, perQueryMax),
+      });
+    }
+
+    const batches = await Promise.all(
+      queries.map((q) =>
+        params.provider
+          .searchTweets({
+            searchTerms: [q.query],
+            queryType: q.queryType,
+            maxItems: q.maxItems,
+            timeoutSec: 65,
+          })
+          .catch(() => [] as XTweet[]),
+      ),
+    );
+
+    const flat = batches.flat();
+    if (flat.length === 0) break;
+
+    const prevFetchedCount = fetchedCount;
+    const { batchInserted, minMsInBatch } = ingestTweetsBatch(flat);
+    const newlySeenCount = fetchedCount - prevFetchedCount;
+
+    if (insertedCount >= targetNewPosts) break;
+    if (slice + 1 >= maxSlices) break;
+
+    // Step `until:` strictly older so next slice never re-scrapes the same recent window.
+    // If most tweets in slice 0 already existed in DB (e.g. re-running ingest on same account),
+    // jump backwards past the oldest post already stored in SQLite!
+    const refreshedBounds = params.store.getAccountPostDateBounds(clean);
+    const storedOldestMs = refreshedBounds.oldestPostedAt ? Date.parse(refreshedBounds.oldestPostedAt) : NaN;
+    const candidates = [minMsInBatch, storedOldestMs].filter((ms) => Number.isFinite(ms) && ms > 0);
+    if (candidates.length === 0) break;
+
+    const nextUntilMs = Math.min(...candidates) - 1_000;
+    if (cursorUntilMs !== null && nextUntilMs >= cursorUntilMs - 1_000) {
+      break;
+    }
+    if (newlySeenCount === 0 && batchInserted === 0 && cursorUntilMs !== null) {
+      break;
+    }
+    cursorUntilMs = nextUntilMs;
   }
 
   const allPosts = params.store.listAccountPosts({ accountHandle: clean, limit: 500 });
   const voiceDna = computeAccountVoiceDna(clean, allPosts);
+  const finalBounds = params.store.getAccountPostDateBounds(clean);
 
   // Automatically sync Voice DNA winners back onto own connected account
   if (acct && voiceDna.topWinners.length > 0) {
@@ -264,12 +524,17 @@ export async function ingestAccountCorpus(params: {
   return {
     handle: `@${clean}`,
     corpusRole,
-    fetchedCount: byId.size,
+    backfillMode,
+    slicesRun,
+    fetchedCount,
     insertedCount,
     updatedCount,
+    skippedFilteredCount,
     originalsCount: voiceDna.originalsCount,
     repliesCount: voiceDna.repliesCount,
     quotesCount: voiceDna.quotesCount,
+    oldestPostedAt: finalBounds.oldestPostedAt,
+    newestPostedAt: finalBounds.latestPostedAt,
     voiceDna,
   };
 }
@@ -289,7 +554,7 @@ export function findRelevantHistoricalPosts(
   const posts = store.listAccountPosts({
     accountHandle: clean,
     postType: options?.postType && options.postType !== 'any' ? options.postType : undefined,
-    limit: 300,
+    limit: 400,
   });
   if (posts.length === 0) {
     return { similarPosts: [], recentOverlapWarning: null };
@@ -311,7 +576,6 @@ export function findRelevantHistoricalPosts(
     }
     const union = qStems.size + pStems.size - inter;
     const jaccard = union > 0 ? inter / union : 0;
-    // Coverage relative to the shorter text catches exact repeated angles on longer posts
     const minSize = Math.min(qStems.size, pStems.size);
     const containment = minSize >= 3 ? inter / minSize : 0;
     const similarity = Math.round(Math.max(jaccard, containment * 0.85) * 1000) / 1000;
@@ -348,8 +612,8 @@ export function findRelevantHistoricalPosts(
 }
 
 /**
- * Formats quantitative Voice DNA + top relevant historical posts + anti-repetition alert
- * for injection into reply or post prompts so generation clones & improves the account's real voice.
+ * Formats quantitative Voice DNA + weighted Inspiration Blend (e.g. 50% owner + 30% @jessepollak + 20% @elonmusk)
+ * + Style Settings + Anti-Repetition guard for injection into reply or post prompts.
  */
 export function buildVoiceCloningRagBlock(
   store: GrowthStore,
@@ -358,56 +622,185 @@ export function buildVoiceCloningRagBlock(
   mode: 'reply' | 'post',
 ): string {
   const clean = cleanXHandle(accountHandle);
-  const allPosts = store.listAccountPosts({ accountHandle: clean, limit: 400 });
-  if (allPosts.length === 0) {
+  const acct = store.getAccountByHandle(clean);
+  const mix = normalizeInspirationMix(clean, acct?.voiceProfile.inspirationMix);
+  const hasReferences = mix.some((m) => m.role === 'reference' && m.weightPct > 0);
+  const styleSettings = resolveVoiceStyleSettings(
+    acct?.accountType ?? 'personal',
+    acct?.voiceProfile.styleSettings,
+  );
+
+  // Load corpus per blend source
+  const sourceData = mix.map((m) => {
+    const posts = store.listAccountPosts({ accountHandle: m.handle, limit: 400 });
+    const dna = posts.length > 0 ? computeAccountVoiceDna(m.handle, posts) : null;
+    return { blend: m, posts, dna };
+  });
+
+  const ownerEntry = sourceData.find((s) => s.blend.role === 'owner') ?? sourceData[0];
+  const ownerPosts = ownerEntry?.posts ?? [];
+  const totalStoredAcrossBlend = sourceData.reduce((s, d) => s + d.posts.length, 0);
+
+  // Even if no corpus posts exist yet, still emit explicit style settings / blend recipe when customized
+  const hasCustomStyle = Boolean(acct?.voiceProfile.styleSettings);
+  if (totalStoredAcrossBlend === 0 && !hasReferences && !hasCustomStyle) {
     return '';
   }
 
-  const dna = computeAccountVoiceDna(clean, allPosts);
-  const { similarPosts, recentOverlapWarning } = findRelevantHistoricalPosts(
-    store,
-    clean,
-    queryText,
-    { postType: mode === 'reply' ? 'reply' : 'original', limit: 4 },
-  );
-  // If account only has originals stored (e.g. brand account) when drafting a reply, fall back to 'any'
-  const examples =
-    similarPosts.length > 0
-      ? similarPosts
-      : findRelevantHistoricalPosts(store, clean, queryText, { postType: 'any', limit: 4 }).similarPosts;
+  const lines: string[] = [];
 
-  const lines: string[] = [
-    `ACCOUNT HISTORICAL VOICE CLONE (@${clean} — measured from ${dna.totalStored} real stored posts/replies):`,
-  ];
-
-  if (mode === 'reply' && dna.repliesCount > 0) {
+  if (ownerPosts.length > 0 && ownerEntry?.dna) {
+    const dna = ownerEntry.dna;
     lines.push(
-      `- Real reply fingerprint: median ${dna.medianReplyWords} words (${dna.medianReplyChars} chars), ${dna.replyLowercasePct}% lowercase starts, ${dna.replyNoPeriodPct}% no trailing period, ${dna.replyQuestionPct}% questions.`,
+      `ACCOUNT HISTORICAL VOICE CLONE (@${clean} — measured from ${dna.totalStored} real stored posts/replies):`,
     );
-  } else if (dna.originalsCount > 0) {
-    lines.push(
-      `- Real post fingerprint: median ${dna.medianOriginalChars} chars, ${dna.originalLineBreakPct}% multi-line spacing.`,
-    );
-  }
-
-  if (dna.topVocabularyTerms.length > 0) {
-    lines.push(`- Signature vocabulary frequently used: ${dna.topVocabularyTerms.slice(0, 8).join(', ')}`);
-  }
-
-  if (recentOverlapWarning) {
-    lines.push(
-      `- ANTI-REPETITION ALERT (${recentOverlapWarning.similarityPct}% overlap with recent post on ${recentOverlapWarning.postedAt.slice(0, 10)}): "${recentOverlapWarning.text.slice(0, 140)}". DO NOT repeat this same point — bring a fresh angle or concrete new detail.`,
-    );
-  }
-
-  if (examples.length > 0) {
-    lines.push(`Real past ${mode === 'reply' ? 'replies' : 'posts'} by @${clean} (clone this exact cadence & specificity):`);
-    for (const ex of examples) {
+    if (mode === 'reply' && dna.repliesCount > 0) {
       lines.push(
-        `  - [${ex.postType}, Phoenix ${ex.phoenixScore}] "${ex.cleanText.replace(/\s+/g, ' ').slice(0, 180)}"`,
+        `- Real reply fingerprint: median ${dna.medianReplyWords} words (${dna.medianReplyChars} chars), ${dna.replyLowercasePct}% lowercase starts, ${dna.replyNoPeriodPct}% no trailing period, ${dna.replyQuestionPct}% questions.`,
       );
+    } else if (dna.originalsCount > 0) {
+      lines.push(
+        `- Real post fingerprint: median ${dna.medianOriginalChars} chars, ${dna.originalLineBreakPct}% multi-line spacing.`,
+      );
+    }
+    if (dna.topVocabularyTerms.length > 0) {
+      lines.push(`- Signature vocabulary frequently used: ${dna.topVocabularyTerms.slice(0, 8).join(', ')}`);
+    }
+  } else {
+    lines.push(`VOICE CONFIGURATION FOR @${clean}:`);
+  }
+
+  // Weighted Voice Inspiration Blend
+  if (hasReferences) {
+    lines.push('VOICE INSPIRATION BLEND RECIPE (follow these exact stylistic influence weights):');
+    for (const s of sourceData) {
+      const dnaNote = s.dna
+        ? mode === 'reply' && s.dna.repliesCount > 0
+          ? ` — median ${s.dna.medianReplyWords}w replies, ${s.dna.replyLowercasePct}% lowercase, ${s.dna.replyNoPeriodPct}% no period`
+          : ` — median ${s.dna.medianOriginalChars}c posts, ${s.dna.originalLineBreakPct}% multi-line`
+        : ' — (no corpus backfilled yet; borrow public archetype cadence cleanly)';
+      lines.push(
+        `  - ${s.blend.weightPct}% @${s.blend.handle} (${s.blend.role === 'owner' ? 'Primary Owner Identity' : 'Reference Cadence Inspiration'}${s.blend.note ? `; note: ${s.blend.note}` : ''})${dnaNote}`,
+      );
+    }
+    lines.push(
+      `  - BLEND GUARDRAIL: Borrow sentence rhythm, hook punch, and brevity proportionally from reference voices, but ALWAYS write strictly as @${clean} (NEVER copy someone else's bio, company, or personal claims).`,
+    );
+  }
+
+  // Explicit Voice Studio style controls
+  if (hasCustomStyle || hasReferences) {
+    const lowerRule =
+      styleSettings.lowercaseRepliesMode === 'always'
+        ? 'start replies lowercase'
+        : styleSettings.lowercaseRepliesMode === 'never'
+          ? 'use standard capitalization'
+          : 'match natural DNA lowercase ratio';
+    const periodRule =
+      styleSettings.trailingPeriodMode === 'omit'
+        ? 'omit trailing period on crisp 1-liners'
+        : styleSettings.trailingPeriodMode === 'keep'
+          ? 'keep proper punctuation'
+          : 'match natural DNA period ratio';
+    lines.push(
+      `VOICE STYLE CONTROLS: Posture=${POSTURE_DESCRIPTIONS[styleSettings.replyPosture]} | Target reply=${styleSettings.targetReplyWords.min}-${styleSettings.targetReplyWords.max} words (${lowerRule}; ${periodRule}) | Hashtags=${styleSettings.allowHashtags ? 'sparingly max 1' : 'NONE'} | Emojis=${styleSettings.allowEmojis}.`,
+    );
+    if (styleSettings.customVoiceNotes) {
+      lines.push(`- Custom voice notes for @${clean}: ${styleSettings.customVoiceNotes}`);
+    }
+  }
+
+  // Anti-repetition strictly against owner's own past posts
+  const ownerLookup = findRelevantHistoricalPosts(store, clean, queryText, {
+    postType: mode === 'reply' ? 'reply' : 'original',
+    limit: 4,
+  });
+  if (ownerLookup.recentOverlapWarning) {
+    const w = ownerLookup.recentOverlapWarning;
+    lines.push(
+      `- ANTI-REPETITION ALERT (${w.similarityPct}% overlap with recent post on ${w.postedAt.slice(0, 10)}): "${w.text.slice(0, 140)}". DO NOT repeat this same point — bring a fresh angle or concrete new detail.`,
+    );
+  }
+
+  // Select few-shot examples proportionally across active corpus contributors
+  const contributorsWithPosts = sourceData.filter((d) => d.posts.length > 0);
+  if (contributorsWithPosts.length === 1 && contributorsWithPosts[0]!.blend.role === 'owner') {
+    const examples =
+      ownerLookup.similarPosts.length > 0
+        ? ownerLookup.similarPosts
+        : findRelevantHistoricalPosts(store, clean, queryText, { postType: 'any', limit: 4 }).similarPosts;
+    if (examples.length > 0) {
+      lines.push(`Real past ${mode === 'reply' ? 'replies' : 'posts'} by @${clean} (clone this exact cadence & specificity):`);
+      for (const ex of examples) {
+        lines.push(
+          `  - [${ex.postType}, Phoenix ${ex.phoenixScore}] "${ex.cleanText.replace(/\s+/g, ' ').slice(0, 180)}"`,
+        );
+      }
+    }
+  } else if (contributorsWithPosts.length > 0) {
+    const totalExampleBudget = Math.min(6, contributorsWithPosts.length * 2 + 2);
+    const slotMap = allocateSlotsByWeight(
+      contributorsWithPosts.map((c) => ({ handle: c.blend.handle, weightPct: c.blend.weightPct })),
+      totalExampleBudget,
+    );
+    lines.push(
+      `Weighted voice calibration examples (${contributorsWithPosts.map((c) => `${c.blend.weightPct}% @${c.blend.handle}`).join(' + ')}):`,
+    );
+    for (const c of contributorsWithPosts) {
+      const k = slotMap.get(c.blend.handle.toLowerCase()) ?? 0;
+      if (k <= 0) continue;
+      let matches = findRelevantHistoricalPosts(store, c.blend.handle, queryText, {
+        postType: mode === 'reply' ? 'reply' : 'original',
+        limit: k,
+      }).similarPosts;
+      if (matches.length === 0) {
+        matches = findRelevantHistoricalPosts(store, c.blend.handle, queryText, {
+          postType: 'any',
+          limit: k,
+        }).similarPosts;
+      }
+      for (const ex of matches) {
+        lines.push(
+          `  - [@${c.blend.handle} · ${c.blend.weightPct}% | ${ex.postType}, Phoenix ${ex.phoenixScore}] "${ex.cleanText.replace(/\s+/g, ' ').slice(0, 175)}"`,
+        );
+      }
     }
   }
 
   return lines.join('\n');
+}
+
+export function buildVoiceProfileSummary(
+  store: GrowthStore,
+  account: SocialAccountRecord,
+): {
+  handle: string;
+  accountType: AccountType;
+  displayName: string;
+  inspirationMix: VoiceBlendEntry[];
+  styleSettings: VoiceStyleSettings;
+  ownDna: AccountVoiceDna | null;
+  referenceDnas: Record<string, AccountVoiceDna>;
+} {
+  const mix = normalizeInspirationMix(account.handle, account.voiceProfile.inspirationMix);
+  const styleSettings = resolveVoiceStyleSettings(account.accountType, account.voiceProfile.styleSettings);
+  const ownPosts = store.listAccountPosts({ accountHandle: account.handle, limit: 500 });
+  const ownDna = ownPosts.length > 0 ? computeAccountVoiceDna(account.handle, ownPosts) : null;
+  const referenceDnas: Record<string, AccountVoiceDna> = {};
+  for (const m of mix) {
+    if (m.role !== 'reference') continue;
+    const posts = store.listAccountPosts({ accountHandle: m.handle, limit: 500 });
+    if (posts.length > 0) {
+      referenceDnas[`@${m.handle}`] = computeAccountVoiceDna(m.handle, posts);
+    }
+  }
+  return {
+    handle: `@${account.handle}`,
+    accountType: account.accountType,
+    displayName: account.displayName,
+    inspirationMix: mix,
+    styleSettings,
+    ownDna,
+    referenceDnas,
+  };
 }

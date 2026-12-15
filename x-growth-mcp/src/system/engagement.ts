@@ -34,7 +34,7 @@ import {
   shouldContinueThread,
 } from './crm.js';
 import type { XDataProvider } from './provider.js';
-import { buildVoiceCloningRagBlock } from './corpus.js';
+import { buildVoiceCloningRagBlock, resolveVoiceStyleSettings } from './corpus.js';
 import { buildLearningPromptBlock, evaluateNegativeSkipPenalty } from './learning.js';
 import {
   formatPlaybooksForPrompt,
@@ -594,6 +594,7 @@ export function buildReplyGenerationPrompt(params: {
   retryFeedback?: string;
 }): string {
   const vp = params.account.voiceProfile;
+  const styleCfg = resolveVoiceStyleSettings(params.account.accountType, vp.styleSettings);
   const isPersonal = params.account.accountType === 'personal';
   const isSupport = params.inboundCategory === 'support_request';
   const customCfg = params.store?.getCustomPromptConfig();
@@ -698,9 +699,9 @@ ${isSupport ? '\nCRITICAL SUPPORT GUARDRAIL: This is a support request. Be helpf
 
 STRICT X-NATIVE HUMAN QUALITY TEST (MANDATORY — must score >= 2/3):
 - Respond directly to ONE specific detail, claim, number, or question in the target post.
-- Keep each reply short and punchy (ideally 8-22 words, strictly <= ${maxReplyChars} characters, 1 sentence).
+- Keep each reply short and punchy (ideally ${styleCfg.targetReplyWords.min}-${styleCfg.targetReplyWords.max} words, strictly <= ${maxReplyChars} characters, 1 sentence).
 - Sound like a real Web3/AI builder on X, NOT an AI assistant or LinkedIn commentator.
-- Zero em dashes, zero semicolons, zero hashtags, zero links, zero generic praise ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats.
+- Zero em dashes, zero semicolons, ${styleCfg.allowHashtags ? 'max 1 relevant hashtag if truly natural' : 'zero hashtags'}, zero links, zero generic praise ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats.
 ${params.retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${params.retryFeedback}\n` : ''}
 
 Generate 3 distinct X-native suggestions:

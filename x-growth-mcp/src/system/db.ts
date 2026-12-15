@@ -131,6 +131,29 @@ export interface PerformanceFeedbackRecord {
   measuredAt: string;
 }
 
+export type VoiceReplyPosture =
+  | 'peer_builder'
+  | 'product_educator'
+  | 'contrarian_analyst'
+  | 'supportive_founder';
+
+export interface VoiceBlendEntry {
+  handle: string;
+  role: 'owner' | 'reference';
+  weightPct: number;
+  note?: string;
+}
+
+export interface VoiceStyleSettings {
+  replyPosture: VoiceReplyPosture;
+  targetReplyWords: { min: number; max: number };
+  lowercaseRepliesMode: 'auto' | 'always' | 'never';
+  trailingPeriodMode: 'auto' | 'omit' | 'keep';
+  allowHashtags: boolean;
+  allowEmojis: 'none' | 'sparingly' | 'moderate';
+  customVoiceNotes: string;
+}
+
 export interface PersistentVoiceProfile {
   role: string;
   tone: string[];
@@ -144,6 +167,8 @@ export interface PersistentVoiceProfile {
   historicalWinners: Array<{ url: string; text: string; phoenixScore: number }>;
   analyzedFingerprint?: AccountVoiceFingerprint;
   lastAnalyzedAt?: string;
+  inspirationMix?: VoiceBlendEntry[];
+  styleSettings?: VoiceStyleSettings;
 }
 
 export interface SocialAccountRecord {
@@ -3719,6 +3744,27 @@ export class GrowthStore {
     return rows.map((r) => this.mapAccountPostRow(r));
   }
 
+  getAccountPostDateBounds(
+    accountHandle: string,
+    workspaceId = 'default',
+  ): { total: number; oldestPostedAt: string | null; latestPostedAt: string | null } {
+    const clean = cleanXHandle(accountHandle);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                MIN(posted_at) AS oldest_posted_at,
+                MAX(posted_at) AS latest_posted_at
+         FROM account_posts
+         WHERE workspace_id = ? AND LOWER(account_handle) = LOWER(?)`,
+      )
+      .get(workspaceId, clean) as Record<string, unknown> | undefined;
+    return {
+      total: Number(row?.total ?? 0) || 0,
+      oldestPostedAt: row?.oldest_posted_at ? String(row.oldest_posted_at) : null,
+      latestPostedAt: row?.latest_posted_at ? String(row.latest_posted_at) : null,
+    };
+  }
+
   countAccountPostsByHandle(workspaceId = 'default'): Array<{
     handle: string;
     corpusRole: AccountCorpusRole;
@@ -3726,6 +3772,7 @@ export class GrowthStore {
     originals: number;
     replies: number;
     quotes: number;
+    oldestPostedAt: string | null;
     latestPostedAt: string | null;
   }> {
     const rows = this.db
@@ -3736,6 +3783,7 @@ export class GrowthStore {
                 SUM(CASE WHEN post_type IN ('original', 'thread_part') THEN 1 ELSE 0 END) AS originals,
                 SUM(CASE WHEN post_type = 'reply' THEN 1 ELSE 0 END) AS replies,
                 SUM(CASE WHEN post_type = 'quote' THEN 1 ELSE 0 END) AS quotes,
+                MIN(posted_at) AS oldest_posted_at,
                 MAX(posted_at) AS latest_posted_at
          FROM account_posts
          WHERE workspace_id = ?
@@ -3750,6 +3798,7 @@ export class GrowthStore {
       originals: Number(r.originals) || 0,
       replies: Number(r.replies) || 0,
       quotes: Number(r.quotes) || 0,
+      oldestPostedAt: r.oldest_posted_at ? String(r.oldest_posted_at) : null,
       latestPostedAt: r.latest_posted_at ? String(r.latest_posted_at) : null,
     }));
   }

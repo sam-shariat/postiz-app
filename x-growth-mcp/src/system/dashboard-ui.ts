@@ -348,6 +348,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')">Outbound <span class="tab-cnt" id="cnt-outbound">0</span></button>
       <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')">Campaigns <span class="tab-cnt" id="cnt-campaigns">0</span></button>
       <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')">Playbooks <span class="tab-cnt" id="cnt-playbooks">0</span></button>
+      <button class="tab-btn" data-tab="voices" onclick="switchTab('voices')">Voices <span class="tab-cnt" id="cnt-voices">0</span></button>
       <button class="tab-btn" data-tab="github" onclick="switchTab('github')">GitHub <span class="tab-cnt" id="cnt-github">0</span></button>
       <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')">CRM <span class="tab-cnt" id="cnt-crm">0</span></button>
       <button class="tab-btn" data-tab="learning" onclick="switchTab('learning')">Voice &amp; Learning <span class="tab-cnt" id="cnt-learning">0</span></button>
@@ -403,6 +404,8 @@ const FILTERS = {
 let PLAYBOOK_DRAFTS = null;
 let SHOW_NEW_PLAYBOOK = false;
 let OVERLAP_RESULT = null;
+let VOICE_RAG_PREVIEW = null;
+const VOICE_MIX_DRAFTS = {};
 const DRAFT_STATE = {};
 const EXPANDED_POSTS = {};
 const SKIP_DRAWER_OPEN = {};
@@ -533,6 +536,7 @@ function renderTopbar() {
   document.getElementById('cnt-outbound').textContent = openOut;
   document.getElementById('cnt-campaigns').textContent = STATE.campaigns.length;
   document.getElementById('cnt-playbooks').textContent = pbCount;
+  document.getElementById('cnt-voices').textContent = STATE.accounts.length;
   document.getElementById('cnt-github').textContent = ghDrafts;
   document.getElementById('cnt-crm').textContent = STATE.people.length;
   document.getElementById('cnt-learning').textContent = corpusTotal;
@@ -551,6 +555,7 @@ function renderCurrentTab() {
   else if (ACTIVE_TAB === 'outbound') root.innerHTML = renderConversationsTab('outbound');
   else if (ACTIVE_TAB === 'campaigns') root.innerHTML = renderCampaignsTab();
   else if (ACTIVE_TAB === 'playbooks') root.innerHTML = renderPlaybooksTab();
+  else if (ACTIVE_TAB === 'voices') root.innerHTML = renderVoicesTab();
   else if (ACTIVE_TAB === 'github') root.innerHTML = renderGitHubTab();
   else if (ACTIVE_TAB === 'crm') root.innerHTML = renderCrmTab();
   else if (ACTIVE_TAB === 'learning') root.innerHTML = renderLearningTab();
@@ -1491,6 +1496,279 @@ async function pushPlaybookDraft(idx, mode) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+/* ==================== TAB: DEDICATED VOICE STUDIO ==================== */
+const BLEND_COLORS = ['#D8FF40', '#60A5FA', '#C084FC', '#3FBF8A', '#FBBF24', '#F87171'];
+
+function getVoiceMixDraft(acct) {
+  const key = acct.rawHandle.toLowerCase();
+  if (!VOICE_MIX_DRAFTS[key]) {
+    const existing = (acct.voiceProfile && acct.voiceProfile.inspirationMix && acct.voiceProfile.inspirationMix.length)
+      ? acct.voiceProfile.inspirationMix
+      : [{ handle: acct.rawHandle, role: 'owner', weightPct: 100, note: '' }];
+    VOICE_MIX_DRAFTS[key] = existing.map((e) => ({
+      handle: String(e.handle || '').replace(/^@/, ''),
+      role: String(e.handle || '').replace(/^@/, '').toLowerCase() === key ? 'owner' : 'reference',
+      weightPct: Number(e.weightPct) || 0,
+      note: e.note || '',
+    }));
+  }
+  return VOICE_MIX_DRAFTS[key];
+}
+
+function setBlendWeight(ownerHandle, idx, val) {
+  const acct = STATE.accounts.find((a) => a.rawHandle.toLowerCase() === ownerHandle.toLowerCase());
+  if (!acct) return;
+  const mix = getVoiceMixDraft(acct);
+  if (!mix[idx]) return;
+  mix[idx].weightPct = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+  renderCurrentTab();
+}
+
+function setBlendNote(ownerHandle, idx, val) {
+  const acct = STATE.accounts.find((a) => a.rawHandle.toLowerCase() === ownerHandle.toLowerCase());
+  if (!acct) return;
+  const mix = getVoiceMixDraft(acct);
+  if (mix[idx]) mix[idx].note = val;
+}
+
+function removeBlendSource(ownerHandle, idx) {
+  const acct = STATE.accounts.find((a) => a.rawHandle.toLowerCase() === ownerHandle.toLowerCase());
+  if (!acct) return;
+  const mix = getVoiceMixDraft(acct);
+  if (mix[idx] && mix[idx].role === 'owner') return toast('Cannot remove primary owner voice (set weight to 0% instead)', 'err');
+  mix.splice(idx, 1);
+  renderCurrentTab();
+}
+
+function normalizeBlendDraft(ownerHandle) {
+  const acct = STATE.accounts.find((a) => a.rawHandle.toLowerCase() === ownerHandle.toLowerCase());
+  if (!acct) return;
+  const mix = getVoiceMixDraft(acct);
+  const sum = mix.reduce((s, x) => s + (Number(x.weightPct) || 0), 0);
+  if (sum <= 0) {
+    mix.forEach((x) => { x.weightPct = x.role === 'owner' ? 100 : 0; });
+    renderCurrentTab();
+    return;
+  }
+  const scaled = mix.map((x) => {
+    const exact = (x.weightPct / sum) * 100;
+    return { item: x, floor: Math.floor(exact), rem: exact - Math.floor(exact) };
+  });
+  let rem = 100 - scaled.reduce((s, a) => s + a.floor, 0);
+  scaled.slice().sort((a, b) => b.rem - a.rem).forEach((a) => {
+    if (rem > 0) { a.floor += 1; rem -= 1; }
+  });
+  scaled.forEach((a) => { a.item.weightPct = a.floor; });
+  renderCurrentTab();
+}
+
+function addBlendReference(ownerHandle) {
+  const acct = STATE.accounts.find((a) => a.rawHandle.toLowerCase() === ownerHandle.toLowerCase());
+  if (!acct) return;
+  const rawPick = document.getElementById('blendAddPick') ? document.getElementById('blendAddPick').value : '';
+  const rawInput = document.getElementById('blendAddHandle') ? document.getElementById('blendAddHandle').value : '';
+  const handle = (rawInput || rawPick).trim().replace(/^@+/, '').split(/[/?#\s]/)[0];
+  if (!handle) return toast('Enter or select a reference @handle', 'err');
+  const weight = Math.max(5, Math.min(100, Math.round(Number(document.getElementById('blendAddWeight').value) || 25)));
+  const mix = getVoiceMixDraft(acct);
+  const existingIdx = mix.findIndex((x) => x.handle.toLowerCase() === handle.toLowerCase());
+  if (existingIdx >= 0) {
+    mix[existingIdx].weightPct = weight;
+  } else {
+    mix.push({
+      handle,
+      role: handle.toLowerCase() === acct.rawHandle.toLowerCase() ? 'owner' : 'reference',
+      weightPct: weight,
+      note: '',
+    });
+  }
+  // Auto-rebalance owner weight if user added on top of 100% owner
+  const ownerRow = mix.find((x) => x.role === 'owner');
+  const sumAll = mix.reduce((s, x) => s + (Number(x.weightPct) || 0), 0);
+  if (ownerRow && sumAll > 100) {
+    ownerRow.weightPct = Math.max(0, ownerRow.weightPct - (sumAll - 100));
+  }
+  renderCurrentTab();
+}
+
+async function previewVoiceRag(handle) {
+  const qEl = document.getElementById('voiceRagQuery');
+  const mEl = document.getElementById('voiceRagMode');
+  const queryText = qEl ? qEl.value.trim() : 'AI agents and non-custodial crypto wallets on Base';
+  const mode = mEl ? mEl.value : 'reply';
+  try {
+    const r = await api('/api/dashboard/voices/preview-rag', {
+      method: 'POST',
+      body: JSON.stringify({ handle, queryText, mode }),
+    });
+    VOICE_RAG_PREVIEW = r;
+    renderCurrentTab();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+function renderVoicesTab() {
+  const accounts = STATE.accounts || [];
+  if (!accounts.length) return '<div class="empty">No accounts configured yet.</div>';
+  const activeAcct = accounts.find((a) => a.rawHandle.toLowerCase() === FILTERS.voiceEditHandle.toLowerCase()) || accounts[0];
+  const vp = activeAcct.voiceProfile || {};
+  const styleCfg = vp.styleSettings || {
+    replyPosture: activeAcct.accountType === 'personal' ? 'peer_builder' : 'product_educator',
+    targetReplyWords: { min: 6, max: 20 },
+    lowercaseRepliesMode: 'auto',
+    trailingPeriodMode: activeAcct.accountType === 'personal' ? 'auto' : 'keep',
+    allowHashtags: false,
+    allowEmojis: 'none',
+    customVoiceNotes: '',
+  };
+  const lenChars = vp.typicalLengthChars || { min: 60, max: 260 };
+  const corpusCounts = (STATE.corpus && STATE.corpus.countsByHandle) || [];
+  const dnaMap = (STATE.corpus && STATE.corpus.voiceDnaByHandle) || {};
+  const countByLower = {};
+  corpusCounts.forEach((c) => { countByLower[c.handle.toLowerCase().replace(/^@/, '')] = c; });
+
+  const switcherCards = accounts.map((acct) => {
+    const isSel = acct.rawHandle.toLowerCase() === activeAcct.rawHandle.toLowerCase();
+    const mix = (acct.voiceProfile && acct.voiceProfile.inspirationMix) || [{ handle: acct.rawHandle, role: 'owner', weightPct: 100 }];
+    const cnt = countByLower[acct.rawHandle.toLowerCase()];
+    return '<div class="card" style="cursor:pointer;' + (isSel ? 'border-color:var(--lime);box-shadow:0 0 0 1px rgba(216,255,64,.25);' : 'opacity:.84;') + '" onclick="FILTERS.voiceEditHandle=\\'' + esc(acct.rawHandle) + '\\'; VOICE_RAG_PREVIEW=null; renderCurrentTab();">'
+      + '<div class="row between">'
+      + '<div class="row"><strong style="font-size:15.5px;">' + esc(acct.handle) + '</strong><span class="pill ' + (acct.accountType === 'personal' ? 'lime' : 'blue') + '">' + esc(acct.accountType.toUpperCase()) + '</span></div>'
+      + '<span class="pill ' + (cnt && cnt.total > 0 ? 'ok' : 'warn') + '">' + (cnt ? cnt.total + ' stored' : '0 corpus') + '</span>'
+      + '</div>'
+      + '<div class="muted" style="margin-top:6px;">' + esc((acct.voiceProfile && acct.voiceProfile.role) || '').slice(0, 110) + '</div>'
+      + '<div class="chips" style="margin-top:8px;">' + mix.map((m, i) => '<span class="chip" style="border:1px solid ' + BLEND_COLORS[i % BLEND_COLORS.length] + '55;">' + m.weightPct + '% @' + esc(m.handle) + '</span>').join('') + '</div>'
+      + '</div>';
+  }).join('');
+
+  const mix = getVoiceMixDraft(activeAcct);
+  const totalPct = mix.reduce((s, x) => s + (Number(x.weightPct) || 0), 0);
+
+  const stackedBar = mix.map((m, i) => {
+    const w = totalPct > 0 ? ((m.weightPct / Math.max(100, totalPct)) * 100) : 0;
+    if (w <= 0) return '';
+    return '<div title="@' + esc(m.handle) + ': ' + m.weightPct + '%" style="width:' + w.toFixed(1) + '%;height:12px;background:' + BLEND_COLORS[i % BLEND_COLORS.length] + ';transition:width .15s;"></div>';
+  }).join('');
+
+  const knownRefs = corpusCounts
+    .map((c) => c.handle.replace(/^@/, ''))
+    .filter((h) => !mix.some((m) => m.handle.toLowerCase() === h.toLowerCase()));
+
+  const mixRowsHtml = mix.map((m, i) => {
+    const cnt = countByLower[m.handle.toLowerCase()];
+    const col = BLEND_COLORS[i % BLEND_COLORS.length];
+    return '<div class="subcard" style="margin-bottom:8px;border-left:3px solid ' + col + ';">'
+      + '<div class="row between" style="margin-bottom:6px;">'
+      + '<div class="row">'
+      + '<strong>@' + esc(m.handle) + '</strong>'
+      + '<span class="pill ' + (m.role === 'owner' ? 'lime' : 'purple') + '">' + (m.role === 'owner' ? 'OWNER' : 'INSPIRATION') + '</span>'
+      + (cnt ? '<span class="pill ok">' + cnt.total + ' posts (' + cnt.originals + 'o/' + cnt.replies + 'r)</span>' : '<span class="pill warn">0 stored</span> <button class="xs jade" onclick="ingestCorpus(\\'' + esc(m.handle) + '\\', \\'' + (m.role === 'owner' ? 'own' : 'reference') + '\\', \\'deep\\', 150)">Backfill 150</button>')
+      + '</div>'
+      + '<div class="row">'
+      + '<input type="number" min="0" max="100" value="' + m.weightPct + '" onchange="setBlendWeight(\\'' + esc(activeAcct.rawHandle) + '\\', ' + i + ', this.value)" style="width:66px;text-align:right;font-weight:700;" />'
+      + '<span class="muted">%</span>'
+      + (m.role === 'reference' ? '<button class="xs danger" onclick="removeBlendSource(\\'' + esc(activeAcct.rawHandle) + '\\', ' + i + ')">✕</button>' : '')
+      + '</div>'
+      + '</div>'
+      + '<div class="row" style="gap:10px;">'
+      + '<input type="range" min="0" max="100" value="' + m.weightPct + '" oninput="setBlendWeight(\\'' + esc(activeAcct.rawHandle) + '\\', ' + i + ', this.value)" style="flex:2;min-width:160px;accent-color:' + col + ';" />'
+      + '<input type="text" value="' + esc(m.note || '') + '" placeholder="What to borrow (e.g. punchy 1-line hooks, builder framing)..." oninput="setBlendNote(\\'' + esc(activeAcct.rawHandle) + '\\', ' + i + ', this.value)" style="flex:3;min-width:180px;font-size:12px;" />'
+      + '</div>'
+      + '</div>';
+  }).join('');
+
+  const ownerDna = dnaMap[activeAcct.handle];
+  const blendDnaCards = mix.map((m) => {
+    const d = dnaMap['@' + m.handle] || dnaMap['@' + m.handle.toLowerCase()];
+    if (!d) return '';
+    return '<div class="subcard">'
+      + '<div class="row between"><strong>@' + esc(m.handle) + '</strong><span class="pill">' + m.weightPct + '% weight · ' + d.totalStored + ' posts</span></div>'
+      + '<div class="muted" style="margin-top:5px;">Replies: median <strong>' + d.medianReplyWords + 'w</strong> (' + d.replyLowercasePct + '% lower, ' + d.replyNoPeriodPct + '% no period) · Orig: median <strong>' + d.medianOriginalChars + 'c</strong></div>'
+      + (d.topVocabularyTerms && d.topVocabularyTerms.length ? '<div class="chips">' + d.topVocabularyTerms.slice(0, 7).map((t) => '<span class="chip">' + esc(t) + '</span>').join('') + '</div>' : '')
+      + '</div>';
+  }).filter(Boolean).join('');
+
+  const ragOutHtml = VOICE_RAG_PREVIEW
+    ? '<pre class="prompt-view" style="margin-top:10px;max-height:290px;">' + esc(VOICE_RAG_PREVIEW.ragBlock || '(No corpus or custom voice blend yet)') + '</pre>'
+    : '';
+
+  return '<div class="grid2" style="margin-bottom:14px;">' + switcherCards + '</div>'
+    + '<div class="grid2">'
+    + '<div class="card">'
+    + '<div class="row between" style="margin-bottom:8px;">'
+    + '<div><strong style="font-size:15.5px;">Weighted Voice Inspiration Mixer — ' + esc(activeAcct.handle) + '</strong><div class="muted">Blend your own corpus with inspiration voices (e.g. 50% self + 30% @jessepollak + 20% @elonmusk). Reference cadence guides delivery; facts stay 100% yours.</div></div>'
+    + '<span class="pill ' + (totalPct === 100 ? 'ok' : 'warn') + '">Total: ' + totalPct + '%</span>'
+    + '</div>'
+    + '<div style="display:flex;width:100%;border-radius:999px;overflow:hidden;background:var(--inset);border:1px solid var(--line);margin-bottom:12px;">' + stackedBar + '</div>'
+    + mixRowsHtml
+    + '<div class="row between" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);">'
+    + '<div class="row">'
+    + (knownRefs.length ? '<select id="blendAddPick"><option value="">Pick ingested account...</option>' + knownRefs.map((h) => '<option value="' + esc(h) + '">@' + esc(h) + '</option>').join('') + '</select>' : '')
+    + '<input type="text" id="blendAddHandle" placeholder="or @handle (e.g. jessepollak)" style="width:165px;" />'
+    + '<input type="number" id="blendAddWeight" value="25" min="5" max="100" style="width:68px;" title="Weight %" />'
+    + '<button class="sm" onclick="addBlendReference(\\'' + esc(activeAcct.rawHandle) + '\\')">+ Add Voice</button>'
+    + '</div>'
+    + '<button class="sm ghost" onclick="normalizeBlendDraft(\\'' + esc(activeAcct.rawHandle) + '\\')">Normalize 100%</button>'
+    + '</div>'
+    + '<div class="section-title" style="margin-top:18px;"><span>Style Controls &amp; Cadence</span></div>'
+    + '<div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;">'
+    + '<label class="field"><span>Reply Posture</span><select id="vsPosture" style="width:100%;">'
+    + '<option value="peer_builder"' + (styleCfg.replyPosture === 'peer_builder' ? ' selected' : '') + '>Peer Builder (Web3/AI)</option>'
+    + '<option value="product_educator"' + (styleCfg.replyPosture === 'product_educator' ? ' selected' : '') + '>Product Educator</option>'
+    + '<option value="contrarian_analyst"' + (styleCfg.replyPosture === 'contrarian_analyst' ? ' selected' : '') + '>Contrarian Analyst</option>'
+    + '<option value="supportive_founder"' + (styleCfg.replyPosture === 'supportive_founder' ? ' selected' : '') + '>Supportive Founder</option>'
+    + '</select></label>'
+    + '<label class="field"><span>Lowercase Replies</span><select id="vsLower" style="width:100%;">'
+    + '<option value="auto"' + (styleCfg.lowercaseRepliesMode === 'auto' ? ' selected' : '') + '>Auto (Match Voice DNA %)</option>'
+    + '<option value="always"' + (styleCfg.lowercaseRepliesMode === 'always' ? ' selected' : '') + '>Always lowercase</option>'
+    + '<option value="never"' + (styleCfg.lowercaseRepliesMode === 'never' ? ' selected' : '') + '>Standard capitalization</option>'
+    + '</select></label>'
+    + '<label class="field"><span>Trailing Periods</span><select id="vsPeriod" style="width:100%;">'
+    + '<option value="auto"' + (styleCfg.trailingPeriodMode === 'auto' ? ' selected' : '') + '>Auto (Match Voice DNA %)</option>'
+    + '<option value="omit"' + (styleCfg.trailingPeriodMode === 'omit' ? ' selected' : '') + '>Omit on crisp 1-liners</option>'
+    + '<option value="keep"' + (styleCfg.trailingPeriodMode === 'keep' ? ' selected' : '') + '>Always keep punctuation</option>'
+    + '</select></label>'
+    + '<label class="field"><span>Emojis Policy</span><select id="vsEmoji" style="width:100%;">'
+    + '<option value="none"' + (styleCfg.allowEmojis === 'none' ? ' selected' : '') + '>None (Clean Text)</option>'
+    + '<option value="sparingly"' + (styleCfg.allowEmojis === 'sparingly' ? ' selected' : '') + '>Sparingly</option>'
+    + '<option value="moderate"' + (styleCfg.allowEmojis === 'moderate' ? ' selected' : '') + '>Moderate</option>'
+    + '</select></label>'
+    + '<label class="field"><span>Reply Words (Min / Max)</span><div class="row"><input type="number" id="vsWordMin" value="' + styleCfg.targetReplyWords.min + '" min="3" max="30" style="width:72px;" /><input type="number" id="vsWordMax" value="' + styleCfg.targetReplyWords.max + '" min="6" max="60" style="width:72px;" /></div></label>'
+    + '<label class="field"><span>Post Chars (Min / Max)</span><div class="row"><input type="number" id="vsCharMin" value="' + lenChars.min + '" min="20" max="200" style="width:72px;" /><input type="number" id="vsCharMax" value="' + lenChars.max + '" min="80" max="280" style="width:72px;" /></div></label>'
+    + '</div>'
+    + '<label class="row muted" style="margin:4px 0 10px;font-size:12.5px;"><input type="checkbox" id="vsHashtags" ' + (styleCfg.allowHashtags ? 'checked' : '') + ' /> Allow hashtags (kept OFF for native builder replies)</label>'
+    + '<label class="field"><span>Custom Voice Styling Notes</span><textarea id="vsNotes" style="min-height:56px;" placeholder="e.g. Never sound like PR. Prefer sharp product mechanics over hype...">' + esc(styleCfg.customVoiceNotes || '') + '</textarea></label>'
+    + '</div>'
+
+    + '<div class="card">'
+    + '<div class="row between" style="margin-bottom:10px;"><strong style="font-size:15.5px;">Persona, Topics &amp; Guardrails — ' + esc(activeAcct.handle) + '</strong><button class="sm primary" onclick="saveVoiceProfile(\\'' + esc(activeAcct.rawHandle) + '\\')">Save Voice Studio</button></div>'
+    + '<label class="field"><span>Role / Persona</span><textarea id="vpRole" style="min-height:54px;">' + esc(vp.role || '') + '</textarea></label>'
+    + '<label class="field"><span>Audience Profile</span><input type="text" id="vpAudience" value="' + esc(vp.audienceProfile || '') + '" style="width:100%;" /></label>'
+    + '<label class="field"><span>Tone Rules (one per line)</span><textarea id="vpTone" style="min-height:68px;">' + esc((vp.tone || []).join('\\n')) + '</textarea></label>'
+    + '<label class="field"><span>Preferred Topics (one per line)</span><textarea id="vpTopics" style="min-height:68px;">' + esc((vp.preferredTopics || []).join('\\n')) + '</textarea></label>'
+    + '<label class="field"><span>Topics &amp; Phrases to Avoid (one per line)</span><textarea id="vpAvoid" style="min-height:58px;">' + esc((vp.topicsToAvoid || []).join('\\n')) + '</textarea></label>'
+    + '<label class="field"><span>Vocabulary Rules (one per line)</span><textarea id="vpVocab" style="min-height:64px;">' + esc((vp.vocabularyRules || []).join('\\n')) + '</textarea></label>'
+    + '<label class="field"><span>Product Knowledge (leave EMPTY for personal founder voice!)</span><textarea id="vpProd" style="min-height:58px;">' + esc((vp.productKnowledge || []).join('\\n')) + '</textarea></label>'
+    + '<div class="row between" style="margin-top:10px;">'
+    + '<button class="sm primary" onclick="saveVoiceProfile(\\'' + esc(activeAcct.rawHandle) + '\\')">Save Voice Studio &amp; Blend</button>'
+    + '<div class="row">'
+    + '<button class="xs jade" onclick="ingestCorpus(\\'' + esc(activeAcct.rawHandle) + '\\', \\'own\\', \\'deep\\', 150)">Deep Backfill 150</button>'
+    + '<button class="xs" onclick="ingestCorpus(\\'' + esc(activeAcct.rawHandle) + '\\', \\'own\\', \\'older\\', 200)">Load Older +200</button>'
+    + '</div></div></div></div>'
+
+    + '<div class="card" style="margin-top:14px;">'
+    + '<div class="row between" style="margin-bottom:8px;"><strong>Active Blend Corpus DNA &amp; Live RAG Prompt Tester</strong>'
+    + (ownerDna ? '<span class="muted">Own corpus: ' + ownerDna.originalsCount + ' orig · ' + ownerDna.repliesCount + ' replies · ' + ownerDna.quotesCount + ' quotes</span>' : '<span class="muted">Run Deep Backfill above to populate Voice DNA</span>')
+    + '</div>'
+    + (blendDnaCards ? '<div class="grid3" style="margin-bottom:12px;">' + blendDnaCards + '</div>' : '')
+    + '<div class="row">'
+    + '<select id="voiceRagMode"><option value="reply">Reply Mode</option><option value="post">Original Post Mode</option></select>'
+    + '<input type="text" id="voiceRagQuery" placeholder="Sample tweet or topic to test how the weighted blend + anti-repetition prompt compiles..." value="smart wallets session keys autonomous agents on Base" style="flex:1;min-width:240px;" />'
+    + '<button class="sm jade" onclick="previewVoiceRag(\\'' + esc(activeAcct.rawHandle) + '\\')">Preview Blended Prompt</button>'
+    + '</div>'
+    + ragOutHtml
+    + '</div>';
+}
+
 /* ==================== TAB 5: GITHUB BUILD-IN-PUBLIC ==================== */
 function renderGitHubTab() {
   const gh = STATE.github || { webhookUrl: '', tokenConfigured: false, webhookSecretConfigured: false, repos: [], events: [] };
@@ -2041,12 +2319,17 @@ function renderLearningTab() {
         <span class="muted">Pulls historical posts + replies via $0 Apify and trains quantitative Voice DNA automatically.</span>
       </div>
       <div class="row">
-        <input type="text" id="corpusHandleIn" placeholder="@handle (e.g. jessepollak or samywalters)" style="flex:1;min-width:200px;" />
+        <input type="text" id="corpusHandleIn" placeholder="@handle (e.g. jessepollak or samywalters)" style="flex:1;min-width:190px;" />
         <select id="corpusRoleIn">
           <option value="own">Own Account</option>
           <option value="reference">Reference Inspiration</option>
         </select>
-        <input type="number" id="corpusMaxIn" value="100" min="20" max="200" style="width:90px;" title="Max posts" />
+        <select id="corpusModeIn" title="Backfill strategy">
+          <option value="deep">Deep Multi-Window (Recommended)</option>
+          <option value="older">Load Older Before Stored Date</option>
+          <option value="latest">Latest Slice Only</option>
+        </select>
+        <input type="number" id="corpusMaxIn" value="150" min="15" max="500" style="width:90px;" title="Target new posts (up to 500)" />
         <button class="sm primary" id="btnIngestCustom" onclick="ingestCustomCorpus()">Ingest Posts &amp; Replies</button>
       </div>
     </div>
@@ -2096,14 +2379,16 @@ function renderLearningTab() {
   \`;
 }
 
-async function ingestCorpus(handle, corpusRole) {
-  toast('Backfilling posts & replies for @' + handle + '...');
+async function ingestCorpus(handle, corpusRole, backfillMode, maxPosts) {
+  const mode = backfillMode || 'deep';
+  const count = maxPosts || 150;
+  toast('Backfilling (' + mode + ', target ' + count + ') posts & replies for @' + handle + '...');
   try {
     const r = await api('/api/dashboard/corpus/ingest', {
       method: 'POST',
-      body: JSON.stringify({ handle, corpusRole: corpusRole || 'own', maxPosts: 100, includeReplies: true }),
+      body: JSON.stringify({ handle, corpusRole: corpusRole || 'own', backfillMode: mode, maxPosts: count, includeReplies: true }),
     });
-    toast(r.handle + ': ' + r.insertedCount + ' new · ' + r.originalsCount + ' orig / ' + r.repliesCount + ' replies');
+    toast(r.handle + ': +' + r.insertedCount + ' new (' + r.updatedCount + ' refreshed, ' + r.slicesRun + ' window(s)) · ' + r.originalsCount + ' orig / ' + r.repliesCount + ' replies');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -2111,15 +2396,16 @@ async function ingestCorpus(handle, corpusRole) {
 async function ingestCustomCorpus() {
   const handle = document.getElementById('corpusHandleIn').value.trim();
   const corpusRole = document.getElementById('corpusRoleIn').value;
-  const maxPosts = Number(document.getElementById('corpusMaxIn').value) || 100;
+  const backfillMode = (document.getElementById('corpusModeIn') && document.getElementById('corpusModeIn').value) || 'deep';
+  const maxPosts = Number(document.getElementById('corpusMaxIn').value) || 150;
   if (!handle) return toast('Enter an X handle first', 'err');
   try {
-    toast('Ingesting corpus for ' + handle + '...');
+    toast('Ingesting corpus (' + backfillMode + ', target ' + maxPosts + ') for ' + handle + '...');
     const r = await api('/api/dashboard/corpus/ingest', {
       method: 'POST',
-      body: JSON.stringify({ handle, corpusRole, maxPosts, includeReplies: true }),
+      body: JSON.stringify({ handle, corpusRole, backfillMode, maxPosts, includeReplies: true }),
     });
-    toast(r.handle + ': ' + r.insertedCount + ' new posts stored');
+    toast(r.handle + ': +' + r.insertedCount + ' new (' + r.updatedCount + ' refreshed across ' + r.slicesRun + ' window(s))');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -2397,29 +2683,26 @@ function renderConfigTab() {
 
       <div class="card">
         <div class="row between" style="margin-bottom:10px;">
-          <strong style="font-size:15px;">Account Voice Profiles</strong>
-          <div class="row">
-            \${STATE.accounts.map((acct) => '<button class="xs ' + (FILTERS.voiceEditHandle === acct.rawHandle ? 'primary' : 'ghost') + '" onclick="FILTERS.voiceEditHandle=\\'' + esc(acct.rawHandle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('')}
-          </div>
+          <strong style="font-size:15px;">Account Voice Studios</strong>
+          <button class="sm primary" onclick="switchTab('voices')">Open Voice Studio &amp; Blend Mixer →</button>
         </div>
-        \${vp ? \`
-          <label class="field"><span>Role / Persona</span>
-            <textarea id="vpRole" style="min-height:54px;">\${esc(vp.role)}</textarea>
-          </label>
-          <label class="field"><span>Tone (one rule per line)</span>
-            <textarea id="vpTone" style="min-height:74px;">\${esc((vp.tone || []).join('\\n'))}</textarea>
-          </label>
-          <label class="field"><span>Preferred Topics (one per line)</span>
-            <textarea id="vpTopics" style="min-height:74px;">\${esc((vp.preferredTopics || []).join('\\n'))}</textarea>
-          </label>
-          <label class="field"><span>Vocabulary Rules (one per line)</span>
-            <textarea id="vpVocab" style="min-height:74px;">\${esc((vp.vocabularyRules || []).join('\\n'))}</textarea>
-          </label>
-          <label class="field"><span>Product Knowledge (leave EMPTY for @samywalters so replies stay non-promotional!)</span>
-            <textarea id="vpProd" style="min-height:66px;">\${esc((vp.productKnowledge || []).join('\\n'))}</textarea>
-          </label>
-          <button class="sm primary" onclick="saveVoiceProfile('\${esc(editAcct.rawHandle)}')">Save \${esc(editAcct.handle)} Voice</button>
-        \` : ''}
+        <div class="muted" style="margin-bottom:12px;">Each voice has its own dedicated page with weighted reference blending (e.g. 50% self + 30% @jessepollak + 20% @elonmusk), word targets, lowercase/period style controls, and corpus RAG preview.</div>
+        \${STATE.accounts.map((acct) => {
+          const mix = (acct.voiceProfile && acct.voiceProfile.inspirationMix) || [{ handle: acct.rawHandle, role: 'owner', weightPct: 100 }];
+          return \`
+            <div class="subcard" style="margin-bottom:8px;">
+              <div class="row between">
+                <div>
+                  <strong>\${esc(acct.handle)}</strong>
+                  <span class="pill \${acct.accountType === 'personal' ? 'lime' : 'blue'}" style="margin-left:6px;">\${esc(acct.accountType.toUpperCase())}</span>
+                </div>
+                <button class="xs jade" onclick="FILTERS.voiceEditHandle='\${esc(acct.rawHandle)}'; switchTab('voices');">Configure \${esc(acct.handle)} →</button>
+              </div>
+              <div class="chips" style="margin-top:6px;">
+                \${mix.map((m) => '<span class="chip">' + m.weightPct + '% @' + esc(m.handle) + '</span>').join('')}
+              </div>
+            </div>\`;
+        }).join('')}
       </div>
     </div>
 
@@ -2575,18 +2858,46 @@ async function saveXUserToken(handle) {
 
 async function saveVoiceProfile(handle) {
   try {
+    const acct = STATE.accounts.find((a) => a.rawHandle.toLowerCase() === handle.toLowerCase());
+    const mix = acct ? getVoiceMixDraft(acct) : undefined;
+    const payload = {
+      handle,
+      role: document.getElementById('vpRole').value,
+      tone: document.getElementById('vpTone').value,
+      preferredTopics: document.getElementById('vpTopics').value,
+      vocabularyRules: document.getElementById('vpVocab').value,
+      productKnowledge: document.getElementById('vpProd').value,
+    };
+    if (document.getElementById('vpAudience')) payload.audienceProfile = document.getElementById('vpAudience').value;
+    if (document.getElementById('vpAvoid')) payload.topicsToAvoid = document.getElementById('vpAvoid').value;
+    if (document.getElementById('vsPosture')) {
+      payload.styleSettings = {
+        replyPosture: document.getElementById('vsPosture').value,
+        targetReplyWords: {
+          min: Number(document.getElementById('vsWordMin').value) || 6,
+          max: Number(document.getElementById('vsWordMax').value) || 20,
+        },
+        lowercaseRepliesMode: document.getElementById('vsLower').value,
+        trailingPeriodMode: document.getElementById('vsPeriod').value,
+        allowEmojis: document.getElementById('vsEmoji').value,
+        allowHashtags: Boolean(document.getElementById('vsHashtags').checked),
+        customVoiceNotes: document.getElementById('vsNotes').value,
+      };
+    }
+    if (document.getElementById('vsCharMin')) {
+      payload.typicalLengthChars = {
+        min: Number(document.getElementById('vsCharMin').value) || 60,
+        max: Number(document.getElementById('vsCharMax').value) || 260,
+      };
+    }
+    if (mix) payload.inspirationMix = mix;
     await api('/api/dashboard/config/update-voice', {
       method: 'POST',
-      body: JSON.stringify({
-        handle,
-        role: document.getElementById('vpRole').value,
-        tone: document.getElementById('vpTone').value,
-        preferredTopics: document.getElementById('vpTopics').value,
-        vocabularyRules: document.getElementById('vpVocab').value,
-        productKnowledge: document.getElementById('vpProd').value,
-      }),
+      body: JSON.stringify(payload),
     });
-    toast('Saved voice profile for @' + handle);
+    delete VOICE_MIX_DRAFTS[handle.toLowerCase()];
+    VOICE_RAG_PREVIEW = null;
+    toast('Saved Voice Studio & weighted blend for @' + handle);
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }

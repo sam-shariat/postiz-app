@@ -21,6 +21,7 @@ import {
   computeAccountVoiceDna,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
+  normalizeInspirationMix,
 } from './corpus.js';
 import {
   buildAutonomyReadinessReport,
@@ -2236,6 +2237,202 @@ describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Histori
           body: JSON.stringify({ handle: 'airdrop_farmer' }),
         });
         assert.equal(unmuteRes.status, 200);
+      } finally {
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('paginates backwards across until: windows in deep/older corpus backfill and blends weighted reference voices', async () => {
+    const store = new GrowthStore(':memory:');
+    const now = Date.now();
+    const slice1Iso = new Date(now - 2 * 86_400_000).toISOString();
+    const slice2Iso = new Date(now - 20 * 86_400_000).toISOString();
+
+    const paginatedProvider: XDataProvider = {
+      name: 'mock-paginated',
+      searchTweets: async ({ searchTerms, queryType }) => {
+        const q = searchTerms[0] ?? '';
+        if (q.includes('jessepollak')) {
+          return [
+            makeTweet({
+              id: 'jp1',
+              authorHandle: 'jessepollak',
+              text: 'build for real users on Base every single day, keep shipping fast',
+              likes: 420,
+              bookmarks: 90,
+              createdAt: slice1Iso,
+              createdAtMs: Date.parse(slice1Iso),
+            }),
+          ];
+        }
+        if (q.includes('elonmusk')) {
+          return [
+            makeTweet({
+              id: 'em1',
+              authorHandle: 'elonmusk',
+              text: 'physics first principles beat bureaucracy every time',
+              likes: 5000,
+              bookmarks: 400,
+              createdAt: slice1Iso,
+              createdAtMs: Date.parse(slice1Iso),
+            }),
+          ];
+        }
+        if (q.includes('until:')) {
+          if (q.includes('filter:replies') && !q.includes('-filter:replies')) {
+            return [
+              makeTweet({
+                id: 'old_r1',
+                authorHandle: 'samywalters',
+                text: '@dwrfc yeah account abstraction gasless UX matters most on mobile',
+                isReply: true,
+                inReplyToHandle: 'dwrfc',
+                likes: 12,
+                createdAt: slice2Iso,
+                createdAtMs: Date.parse(slice2Iso),
+              }),
+            ];
+          }
+          return [
+            makeTweet({
+              id: 'old_o1',
+              authorHandle: 'samywalters',
+              text: 'shipped non-custodial session limits in production before coffee',
+              likes: 44,
+              bookmarks: 11,
+              createdAt: slice2Iso,
+              createdAtMs: Date.parse(slice2Iso),
+            }),
+          ];
+        }
+        if (queryType === 'Top') {
+          return [
+            makeTweet({
+              id: 'top_o1',
+              authorHandle: 'samywalters',
+              text: 'why non-custodial AI agents win consumer crypto wallets',
+              likes: 150,
+              bookmarks: 45,
+              createdAt: slice1Iso,
+              createdAtMs: Date.parse(slice1Iso),
+            }),
+          ];
+        }
+        if (q.includes('filter:replies') && !q.includes('-filter:replies')) {
+          return [];
+        }
+        return [
+          makeTweet({
+            id: 'new_o1',
+            authorHandle: 'samywalters',
+            text: 'testing smart wallet onboarding speed on Base mainnet today',
+            likes: 20,
+            bookmarks: 4,
+            createdAt: slice1Iso,
+            createdAtMs: Date.parse(slice1Iso),
+          }),
+        ];
+      },
+      fetchInboundInteractions: async () => [],
+      fetchTweetsByIds: async () => [],
+      fetchUserRecentPosts: async () => [],
+    };
+
+    try {
+      // Deep mode automatically walks backwards past slice 1 using until: + Top winners
+      const deepRes = await ingestAccountCorpus({
+        store,
+        provider: paginatedProvider,
+        handle: 'samywalters',
+        corpusRole: 'own',
+        backfillMode: 'deep',
+        maxPosts: 100,
+      });
+      assert.ok(deepRes.slicesRun >= 2);
+      assert.equal(deepRes.insertedCount, 4);
+
+      // Normalize mixed blend weights cleanly to 100%
+      const normMix = normalizeInspirationMix('samywalters', [
+        { handle: 'samywalters', weightPct: 50 },
+        { handle: 'jessepollak', weightPct: 30 },
+        { handle: 'elonmusk', weightPct: 20 },
+      ]);
+      assert.equal(
+        normMix.reduce((s, e) => s + e.weightPct, 0),
+        100,
+      );
+      assert.equal(normMix.find((e) => e.handle === 'samywalters')?.role, 'owner');
+      assert.equal(normMix.find((e) => e.handle === 'jessepollak')?.role, 'reference');
+
+      await ingestAccountCorpus({
+        store,
+        provider: paginatedProvider,
+        handle: 'jessepollak',
+        corpusRole: 'reference',
+        backfillMode: 'latest',
+      });
+      await ingestAccountCorpus({
+        store,
+        provider: paginatedProvider,
+        handle: 'elonmusk',
+        corpusRole: 'reference',
+        backfillMode: 'latest',
+      });
+
+      const httpServer = createXGrowthHttpServer({
+        apiKey: 'voice-secret',
+        deps: { store, provider: paginatedProvider, getApifyToken: () => 'test-apify' },
+      });
+      await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+      const { port } = httpServer.address() as AddressInfo;
+      const base = `http://127.0.0.1:${port}`;
+      const hdrs = { Authorization: 'Bearer voice-secret', 'Content-Type': 'application/json' };
+      try {
+        const upRes = await fetch(`${base}/api/dashboard/config/update-voice`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({
+            handle: 'samywalters',
+            inspirationMix: [
+              { handle: 'samywalters', weightPct: 50, note: 'core founder identity' },
+              { handle: 'jessepollak', weightPct: 30, note: 'Base builder energy' },
+              { handle: 'elonmusk', weightPct: 20, note: 'sharp brevity' },
+            ],
+            styleSettings: {
+              replyPosture: 'peer_builder',
+              targetReplyWords: { min: 5, max: 16 },
+              lowercaseRepliesMode: 'always',
+              trailingPeriodMode: 'omit',
+              allowHashtags: false,
+              allowEmojis: 'none',
+              customVoiceNotes: 'Keep first sentence sharp and under 14 words.',
+            },
+          }),
+        });
+        assert.equal(upRes.status, 200);
+
+        const ragRes = await fetch(`${base}/api/dashboard/voices/preview-rag`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({
+            handle: 'samywalters',
+            queryText: 'Base smart wallets for AI agents',
+            mode: 'reply',
+          }),
+        });
+        assert.equal(ragRes.status, 200);
+        const ragData = (await ragRes.json()) as { ok: boolean; ragBlock: string };
+        assert.equal(ragData.ok, true);
+        assert.ok(ragData.ragBlock.includes('VOICE INSPIRATION BLEND RECIPE'));
+        assert.ok(ragData.ragBlock.includes('50% @samywalters'));
+        assert.ok(ragData.ragBlock.includes('30% @jessepollak'));
+        assert.ok(ragData.ragBlock.includes('20% @elonmusk'));
+        assert.ok(ragData.ragBlock.includes('VOICE STYLE CONTROLS'));
+        assert.ok(ragData.ragBlock.includes('[@jessepollak · 30%'));
+        assert.ok(ragData.ragBlock.includes('[@elonmusk · 20%'));
       } finally {
         await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       }

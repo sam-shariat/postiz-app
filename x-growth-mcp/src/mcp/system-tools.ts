@@ -45,8 +45,12 @@ import {
   syncPlaybookWatchlistToAccounts,
 } from '../system/playbooks.js';
 import {
+  buildVoiceCloningRagBlock,
+  buildVoiceProfileSummary,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
+  normalizeInspirationMix,
+  resolveVoiceStyleSettings,
 } from '../system/corpus.js';
 import {
   buildAutonomyReadinessReport,
@@ -1638,15 +1642,17 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
   server.registerTool(
     'x_voice_corpus_and_learning',
     {
-      title: 'Account Post Corpus, Voice DNA & Skip-Reason Learning Engine',
+      title: 'Voice Studio, Weighted Inspiration Blend, Corpus & Skip-Learning Engine',
       description:
-        'Ingests historical posts & replies for connected or reference accounts into `account_posts`, searches past posts to avoid repeating takes, inspects Stylometric Voice DNA, records skip reasons + notes, and tracks Autonomy Readiness toward auto-pilot.',
+        'Ingests historical posts & replies with multi-window deep backfill (`deep`/`older`/`latest`, up to 500 posts), inspects or updates each account’s Voice Profile + Weighted Inspiration Blend (e.g. 50% owner + 30% @jessepollak + 20% @elonmusk) + Style Controls, searches past posts for anti-repetition, logs skip reasons/notes, and tracks Autonomy Readiness.',
       inputSchema: {
         action: z
           .enum([
             'ingest_corpus',
             'search_corpus',
             'check_overlap',
+            'get_voice_profile',
+            'update_voice_blend',
             'learning_report',
             'record_skip_feedback',
             'unmute_author',
@@ -1655,10 +1661,43 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           .describe('Default: learning_report'),
         handle: z.string().optional().describe('X handle (e.g. samywalters, setova_xyz, or any reference account)'),
         corpus_role: z.enum(['own', 'reference']).optional().describe('Default: own'),
-        max_posts: z.number().int().min(20).max(200).optional().describe('Default: 100'),
+        backfill_mode: z
+          .enum(['deep', 'latest', 'older'])
+          .optional()
+          .describe('deep (multi-slice + Top winners, default), older (resume before oldest stored date), latest (recent slice only)'),
+        max_posts: z.number().int().min(15).max(500).optional().describe('Target new posts (15..500, default: 100)'),
         include_replies: z.boolean().optional().describe('Default: true (backfills both originals and replies)'),
-        query: z.string().optional().describe('Text or topic to search historical posts / check overlap'),
+        query: z.string().optional().describe('Text or topic to search historical posts, check overlap, or preview Voice RAG'),
         post_type: z.enum(['original', 'reply', 'quote', 'thread_part']).optional(),
+        inspiration_mix: z
+          .array(
+            z.object({
+              handle: z.string().min(1),
+              weight_pct: z.number().min(0).max(100),
+              note: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe('Weighted blend across owner & reference accounts (auto-normalized to 100%, e.g. [{"handle":"samywalters","weight_pct":50},{"handle":"jessepollak","weight_pct":30},{"handle":"elonmusk","weight_pct":20}])'),
+        style_settings: z
+          .object({
+            reply_posture: z.enum(['peer_builder', 'product_educator', 'contrarian_analyst', 'supportive_founder']).optional(),
+            target_reply_words_min: z.number().int().min(3).max(40).optional(),
+            target_reply_words_max: z.number().int().min(5).max(60).optional(),
+            lowercase_replies_mode: z.enum(['auto', 'always', 'never']).optional(),
+            trailing_period_mode: z.enum(['auto', 'omit', 'keep']).optional(),
+            allow_hashtags: z.boolean().optional(),
+            allow_emojis: z.enum(['none', 'sparingly', 'moderate']).optional(),
+            custom_voice_notes: z.string().optional(),
+          })
+          .optional(),
+        role: z.string().optional().describe('Voice role / persona description'),
+        tone: z.array(z.string()).optional(),
+        preferred_topics: z.array(z.string()).optional(),
+        topics_to_avoid: z.array(z.string()).optional(),
+        vocabulary_rules: z.array(z.string()).optional(),
+        product_knowledge: z.array(z.string()).optional(),
+        audience_profile: z.string().optional(),
         conversation_id: z.string().optional().describe('Conversation ID for record_skip_feedback'),
         skip_reason_code: z
           .enum([
@@ -1685,19 +1724,116 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             provider: deps.provider,
             handle,
             corpusRole: args.corpus_role ?? 'own',
+            backfillMode: args.backfill_mode ?? 'deep',
             maxPosts: args.max_posts ?? 100,
             includeReplies: args.include_replies !== false,
           });
           const md = [
-            `## Historical Corpus Synced: ${r.handle} (${r.corpusRole})`,
-            `- **Fetched:** ${r.fetchedCount} · **New:** ${r.insertedCount} · **Updated:** ${r.updatedCount}`,
+            `## Historical Corpus Synced: ${r.handle} (${r.corpusRole} · mode=${r.backfillMode} · ${r.slicesRun} slice(s))`,
+            `- **Fetched:** ${r.fetchedCount} · **New:** ${r.insertedCount} · **Refreshed:** ${r.updatedCount} · **Filtered:** ${r.skippedFilteredCount}`,
             `- **Stored Breakdown:** ${r.originalsCount} originals · ${r.repliesCount} replies · ${r.quotesCount} quotes`,
+            ...(r.oldestPostedAt && r.newestPostedAt
+              ? [`- **Span:** ${r.oldestPostedAt.slice(0, 10)} → ${r.newestPostedAt.slice(0, 10)}`]
+              : []),
             `- **Voice DNA:** median reply ${r.voiceDna.medianReplyWords}w (${r.voiceDna.replyLowercasePct}% lowercase, ${r.voiceDna.replyNoPeriodPct}% no period), median post ${r.voiceDna.medianOriginalChars}c`,
             ...(r.voiceDna.topVocabularyTerms.length > 0
               ? [`- **Signature vocabulary:** ${r.voiceDna.topVocabularyTerms.slice(0, 8).join(', ')}`]
               : []),
           ].join('\n');
           return ok(md, r as unknown as Record<string, unknown>);
+        }
+
+        if (action === 'get_voice_profile') {
+          const acct = deps.store.getAccountByHandle(handle);
+          if (!acct) return fail(`Account not found: @${handle.replace(/^@/, '')}`);
+          const summary = buildVoiceProfileSummary(deps.store, acct);
+          const ragPreview = buildVoiceCloningRagBlock(
+            deps.store,
+            acct.handle,
+            args.query ?? acct.voiceProfile.preferredTopics.slice(0, 3).join(' '),
+            'reply',
+          );
+          const md = [
+            `## Voice Studio Profile: ${summary.handle} (${summary.accountType})`,
+            `- **Role:** ${acct.voiceProfile.role}`,
+            `- **Weighted Inspiration Blend:** ${summary.inspirationMix.map((m) => `**${m.weightPct}%** @${m.handle}`).join(' · ')}`,
+            `- **Posture:** ${summary.styleSettings.replyPosture} · **Target Reply:** ${summary.styleSettings.targetReplyWords.min}-${summary.styleSettings.targetReplyWords.max} words · lowercase=${summary.styleSettings.lowercaseRepliesMode} · period=${summary.styleSettings.trailingPeriodMode}`,
+            ...(summary.ownDna
+              ? [`- **Own Corpus (${summary.ownDna.totalStored}):** ${summary.ownDna.originalsCount} orig / ${summary.ownDna.repliesCount} replies`]
+              : ['- **Own Corpus:** 0 stored yet']),
+            ...(ragPreview ? ['', '### Blended RAG Prompt Preview', '```', ragPreview, '```'] : []),
+          ].join('\n');
+          return ok(md, { account: acct, summary, ragPreview });
+        }
+
+        if (action === 'update_voice_blend') {
+          const acct = deps.store.getAccountByHandle(handle);
+          if (!acct) return fail(`Account not found: @${handle.replace(/^@/, '')}`);
+          const nextMix = args.inspiration_mix
+            ? normalizeInspirationMix(
+                acct.handle,
+                args.inspiration_mix.map((m) => ({
+                  handle: m.handle,
+                  weightPct: m.weight_pct,
+                  note: m.note,
+                })),
+              )
+            : undefined;
+          const prevStyle = resolveVoiceStyleSettings(acct.accountType, acct.voiceProfile.styleSettings);
+          const nextStyle = args.style_settings
+            ? resolveVoiceStyleSettings(acct.accountType, {
+                ...prevStyle,
+                ...(args.style_settings.reply_posture ? { replyPosture: args.style_settings.reply_posture } : {}),
+                ...(args.style_settings.target_reply_words_min !== undefined ||
+                args.style_settings.target_reply_words_max !== undefined
+                  ? {
+                      targetReplyWords: {
+                        min: args.style_settings.target_reply_words_min ?? prevStyle.targetReplyWords.min,
+                        max: args.style_settings.target_reply_words_max ?? prevStyle.targetReplyWords.max,
+                      },
+                    }
+                  : {}),
+                ...(args.style_settings.lowercase_replies_mode
+                  ? { lowercaseRepliesMode: args.style_settings.lowercase_replies_mode }
+                  : {}),
+                ...(args.style_settings.trailing_period_mode
+                  ? { trailingPeriodMode: args.style_settings.trailing_period_mode }
+                  : {}),
+                ...(args.style_settings.allow_hashtags !== undefined
+                  ? { allowHashtags: args.style_settings.allow_hashtags }
+                  : {}),
+                ...(args.style_settings.allow_emojis ? { allowEmojis: args.style_settings.allow_emojis } : {}),
+                ...(args.style_settings.custom_voice_notes !== undefined
+                  ? { customVoiceNotes: args.style_settings.custom_voice_notes }
+                  : {}),
+              })
+            : undefined;
+
+          const updated = deps.store.upsertAccount({
+            handle: acct.handle,
+            voiceProfile: {
+              ...(nextMix ? { inspirationMix: nextMix } : {}),
+              ...(nextStyle ? { styleSettings: nextStyle } : {}),
+              ...(args.role !== undefined ? { role: args.role.trim() } : {}),
+              ...(args.tone !== undefined ? { tone: args.tone } : {}),
+              ...(args.preferred_topics !== undefined ? { preferredTopics: args.preferred_topics } : {}),
+              ...(args.topics_to_avoid !== undefined ? { topicsToAvoid: args.topics_to_avoid } : {}),
+              ...(args.vocabulary_rules !== undefined ? { vocabularyRules: args.vocabulary_rules } : {}),
+              ...(args.product_knowledge !== undefined ? { productKnowledge: args.product_knowledge } : {}),
+              ...(args.audience_profile !== undefined ? { audienceProfile: args.audience_profile.trim() } : {}),
+            },
+          });
+          const resolvedMix = normalizeInspirationMix(updated.handle, updated.voiceProfile.inspirationMix);
+          const ragPreview = buildVoiceCloningRagBlock(
+            deps.store,
+            updated.handle,
+            args.query ?? updated.voiceProfile.preferredTopics.slice(0, 3).join(' '),
+            'reply',
+          );
+          return ok(
+            `Updated Voice Studio configuration for **@${updated.handle}**.\n- **Blend (100%):** ${resolvedMix.map((m) => `${m.weightPct}% @${m.handle}`).join(' · ')}`,
+            { account: updated, inspirationMix: resolvedMix, ragPreview },
+          );
         }
 
         if (action === 'search_corpus') {

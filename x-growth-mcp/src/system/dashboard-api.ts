@@ -24,9 +24,13 @@ import type {
   WarmthTier,
 } from './db.js';
 import {
+  buildVoiceCloningRagBlock,
   computeAccountVoiceDna,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
+  normalizeInspirationMix,
+  resolveVoiceStyleSettings,
+  type BackfillMode,
 } from './corpus.js';
 import {
   buildAutonomyReadinessReport,
@@ -345,7 +349,11 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       watchlist: a.watchlist,
       voiceRole: a.voiceProfile.role,
       preferredTopics: a.voiceProfile.preferredTopics,
-      voiceProfile: a.voiceProfile,
+      voiceProfile: {
+        ...a.voiceProfile,
+        inspirationMix: normalizeInspirationMix(a.handle, a.voiceProfile.inspirationMix),
+        styleSettings: resolveVoiceStyleSettings(a.accountType, a.voiceProfile.styleSettings),
+      },
       lastAnalyzedAt: a.voiceProfile.lastAnalyzedAt ?? null,
     })),
     cursors,
@@ -829,8 +837,36 @@ export async function handleDashboardApiRequest(params: {
         if (typeof v === 'string') return v.split(/\n+/).map((s) => s.trim()).filter(Boolean);
         return undefined;
       };
+      const rawMix = Array.isArray(body.inspirationMix)
+        ? normalizeInspirationMix(
+            acct.handle,
+            body.inspirationMix.map((entry) => {
+              const e = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+              return {
+                handle: String(e.handle ?? ''),
+                weightPct: Number(e.weightPct ?? e.weight_pct ?? 0),
+                note: typeof e.note === 'string' ? e.note : undefined,
+              };
+            }),
+          )
+        : undefined;
+      const rawStyle =
+        body.styleSettings && typeof body.styleSettings === 'object'
+          ? resolveVoiceStyleSettings(acct.accountType, {
+              ...resolveVoiceStyleSettings(acct.accountType, acct.voiceProfile.styleSettings),
+              ...(body.styleSettings as Record<string, unknown>),
+            })
+          : undefined;
+      const rawLen =
+        body.typicalLengthChars && typeof body.typicalLengthChars === 'object'
+          ? {
+              min: Math.max(20, Math.min(240, Number((body.typicalLengthChars as Record<string, unknown>).min) || 60)),
+              max: Math.max(60, Math.min(280, Number((body.typicalLengthChars as Record<string, unknown>).max) || 260)),
+            }
+          : undefined;
       const updated = store.upsertAccount({
         handle: acct.handle,
+        ...(typeof body.displayName === 'string' && body.displayName.trim() ? { displayName: body.displayName.trim() } : {}),
         voiceProfile: {
           ...(typeof body.role === 'string' ? { role: body.role.trim() } : {}),
           ...(typeof body.audienceProfile === 'string' ? { audienceProfile: body.audienceProfile.trim() } : {}),
@@ -839,6 +875,10 @@ export async function handleDashboardApiRequest(params: {
           ...(toLines(body.topicsToAvoid) !== undefined ? { topicsToAvoid: toLines(body.topicsToAvoid)! } : {}),
           ...(toLines(body.vocabularyRules) !== undefined ? { vocabularyRules: toLines(body.vocabularyRules)! } : {}),
           ...(body.productKnowledge !== undefined ? { productKnowledge: toLines(body.productKnowledge) ?? [] } : {}),
+          ...(toLines(body.engagementGoals) !== undefined ? { engagementGoals: toLines(body.engagementGoals)! } : {}),
+          ...(rawLen ? { typicalLengthChars: rawLen } : {}),
+          ...(rawMix ? { inspirationMix: rawMix } : {}),
+          ...(rawStyle ? { styleSettings: rawStyle } : {}),
         },
       });
       sendJson(res, 200, { ok: true, account: updated });
@@ -1432,17 +1472,29 @@ export async function handleDashboardApiRequest(params: {
         return true;
       }
       const corpusRole: AccountCorpusRole = body.corpusRole === 'reference' ? 'reference' : 'own';
-      const maxPosts = Math.min(200, Math.max(20, Number(body.maxPosts) || 100));
+      const maxPosts = Math.min(500, Math.max(15, Number(body.maxPosts) || 100));
+      const backfillMode: BackfillMode =
+        body.backfillMode === 'latest' || body.backfillMode === 'older' ? body.backfillMode : 'deep';
       const includeReplies = body.includeReplies !== false;
       const resIngest = await ingestAccountCorpus({
         store,
         provider: deps.provider,
         handle,
         corpusRole,
+        backfillMode,
         maxPosts,
         includeReplies,
       });
       sendJson(res, 200, { ok: true, ...resIngest });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/voices/preview-rag') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const queryText = String(body.queryText ?? 'smart wallets agents base portfolio automation').trim();
+      const mode = body.mode === 'post' ? 'post' : 'reply';
+      const ragBlock = buildVoiceCloningRagBlock(store, handle, queryText, mode);
+      sendJson(res, 200, { ok: true, handle: `@${handle}`, mode, ragBlock });
       return true;
     }
 

@@ -3086,4 +3086,21 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.close();
     }
   });
+
+  it('rejects condescending "sounds great until" and snarky put-down replies and avoids fake stopword comparisons', () => {
+    const arg = extractPostArgument('We packed every business vertical inside SpaceX except over buying public shares');
+    assert.equal(arg.comparison, null);
+
+    const baseTweet = 'Stocking stuffers just got an upgrade on Base with instant micro-gifts';
+    const snark1 = validateReplySpecificity('stocking stuffers on Base look great until oracle fees drain your wallet', baseTweet);
+    assert.equal(snark1.ok, false);
+    assert.ok(snark1.reasons.some((r) => r.includes('until')));
+
+    const snark2 = validateReplySpecificity('paying for Base wallets feels like redundant bloat and five cent jpeg bait', baseTweet);
+    assert.equal(snark2.ok, false);
+    assert.ok(snark2.reasons.some((r) => r.includes('put-down')));
+
+    const good = validateReplySpecificity('instant micro-gifts on Base are such a fun holiday hook, do they auto-claim into a smart wallet?', baseTweet);
+    assert.equal(good.ok, true);
+  });
 });

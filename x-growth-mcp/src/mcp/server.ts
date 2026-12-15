@@ -666,16 +666,16 @@ Return STRICT JSON: { "variations": [ { "label": "...", "hookCode": "H28", "text
         const classification = classifyReplyAction(targetTweet);
         const replyFrameworks = [
           {
-            slot: '1. Number / Real Example',
-            rule: 'Share a concrete builder observation, metric, or workflow detail ("tried this on [product]. [exact result]"). Mention your product ONLY if directly relevant, never salesy.',
+            slot: '1. 3-Word-Answer Curiosity Question (Highest Reply-Back)',
+            rule: `Ask one genuine, peer-to-peer question @${targetTweet.authorHandle} wants to answer in seconds (never condescending, never "Thoughts?" or "Agree?").`,
           },
           {
-            slot: '2. Sharp Counterpoint',
-            rule: 'Offer a respectful second-order tradeoff or edge case the original post missed. Reads like a mini-post of its own.',
+            slot: '2. Constructive Builder Addition',
+            rule: 'Share a helpful technical detail, workflow lesson, or positive angle that adds to their point without sycophancy or trashing their build.',
           },
           {
-            slot: '3. 3-Word-Answer Question',
-            rule: `Ask one sharp follow-up question @${targetTweet.authorHandle} can answer in seconds (never "Thoughts?" or "Agree?").`,
+            slot: '3. Forward-Looking Take / Trade-off',
+            rule: 'Offer an energized founder observation ("this gets even better when X" / constructive trade-off) that invites discussion rather than snark.',
           },
         ];
 

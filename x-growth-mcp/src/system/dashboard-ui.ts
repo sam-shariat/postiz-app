@@ -382,7 +382,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
         <button class="tab-btn" data-tab="voices" onclick="switchTab('voices')"><span>Voices</span><span class="tab-cnt" id="cnt-voices">0</span></button>
         <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')"><span>Campaigns</span><span class="tab-cnt" id="cnt-campaigns">0</span></button>
         <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')"><span>Playbooks</span><span class="tab-cnt" id="cnt-playbooks">0</span></button>
-        <button class="tab-btn" data-tab="github" onclick="switchTab('github')"><span>GitHub</span><span class="tab-cnt" id="cnt-github">0</span></button>
+        <button class="tab-btn" data-tab="github" onclick="switchTab('github')"><span>Projects</span><span class="tab-cnt" id="cnt-github">0</span></button>
 
         <div class="nav-group">Intelligence &amp; System</div>
         <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')"><span>CRM</span><span class="tab-cnt" id="cnt-crm">0</span></button>
@@ -1861,7 +1861,7 @@ function renderVoicesTab() {
     + '</div>';
 }
 
-/* ==================== TAB 5: GITHUB BUILD-IN-PUBLIC ==================== */
+/* ==================== TAB 5: PROJECTS (GITHUB BUILD-IN-PUBLIC) ==================== */
 function renderGitHubTab() {
   const gh = STATE.github || { webhookUrl: '', tokenConfigured: false, webhookSecretConfigured: false, repos: [], events: [] };
 
@@ -1889,7 +1889,7 @@ function renderGitHubTab() {
             </td>
           </tr>\`).join('')}
         </tbody></table></div>\`
-    : '<div class="empty" style="margin-top:12px;">No GitHub repos connected yet. Add your first repo below (e.g. <code>sam-shariat/basetree</code> or <code>sam-shariat/setova</code>).</div>';
+    : '<div class="empty" style="margin-top:12px;">No project repositories connected yet. Add your first repo below (e.g. <code>sam-shariat/basetree-app</code>, <code>sam-shariat/setova</code>, or <code>sam-shariat/postiz-app</code>).</div>';
 
   const eventsHtml = gh.events.length
     ? gh.events.map((ev) => {
@@ -1948,13 +1948,14 @@ function renderGitHubTab() {
             \`}
           </div>\`;
       }).join('')
-    : '<div class="empty">No GitHub pushes detected yet. Connect a repo above and click <strong>Scan All Repos Now</strong> (or add the webhook URL to GitHub for instant real-time posts).</div>';
+    : '<div class="empty">No project pushes detected yet. Connect a GitHub repo above and click <strong>Scan All Projects Now</strong> (or add the webhook URL on GitHub for instant real-time posts).</div>';
 
   return \`
+    <div class="section-title"><span>Projects (GitHub Connections &amp; Build-in-Public)</span></div>
     <div class="grid2">
       <div class="card">
         <div class="row between" style="margin-bottom:8px;">
-          <strong style="font-size:15px;">1. Connect GitHub (Webhook + 30m Auto-Poll)</strong>
+          <strong style="font-size:15px;">1. GitHub Connection (Webhook + 30m Auto-Poll)</strong>
           <div class="row">
             <span class="pill \${gh.tokenConfigured ? 'ok' : 'warn'}">\${gh.tokenConfigured ? 'PAT Set (Private OK)' : 'Public Repos Only'}</span>
             <span class="pill \${gh.webhookSecretConfigured ? 'ok' : ''}">\${gh.webhookSecretConfigured ? 'Webhook Secret Set' : 'Secret Optional'}</span>
@@ -1976,9 +1977,9 @@ function renderGitHubTab() {
       </div>
 
       <div class="card">
-        <strong style="display:block;font-size:15px;margin-bottom:10px;">2. Connect a Repository</strong>
+        <strong style="display:block;font-size:15px;margin-bottom:10px;">2. Add a Project (via GitHub Repo)</strong>
         <div class="row" style="margin-bottom:8px;">
-          <input type="text" id="ghRepoInput" placeholder="owner/repo (e.g. sam-shariat/basetree)" style="flex:2;min-width:210px;" />
+          <input type="text" id="ghRepoInput" placeholder="owner/repo (e.g. sam-shariat/postiz-app)" style="flex:2;min-width:210px;" />
           <input type="text" id="ghBranchInput" value="main" placeholder="Branch" style="width:100px;" />
         </div>
         <div class="row" style="margin-bottom:8px;">
@@ -1999,17 +2000,17 @@ function renderGitHubTab() {
           <label class="row muted" style="font-size:12px;">Min lines <input type="number" id="ghMinLines" value="80" min="10" style="width:74px;" /></label>
           <label class="row muted" style="font-size:12px;"><input type="checkbox" id="ghAutoPostiz" /> Auto-send Postiz Draft</label>
         </div>
-        <button class="sm primary" onclick="connectGitHubRepo()">+ Connect Repo</button>
+        <button class="sm primary" onclick="connectGitHubRepo()">+ Add Project Repo</button>
       </div>
     </div>
 
     <div class="section-title">
-      <span>Connected Repositories (\${gh.repos.length})</span>
-      <button class="sm jade" id="btnScanAllGh" onclick="scanGitHubNow()">Scan All Repos Now</button>
+      <span>Connected Projects (\${gh.repos.length})</span>
+      <button class="sm jade" id="btnScanAllGh" onclick="scanGitHubNow()">Scan All Projects Now</button>
     </div>
     \${repoRows}
 
-    <div class="section-title"><span>Recent Pushes &amp; Generated Build-in-Public Posts (\${gh.events.length})</span></div>
+    <div class="section-title"><span>Recent Project Pushes &amp; Build-in-Public Drafts (\${gh.events.length})</span></div>
     \${eventsHtml}
   \`;
 }
@@ -3094,7 +3095,7 @@ function renderConfigTab() {
         </div>
         <div class="row">
           <button class="xs \${previewKind === 'reply' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='reply'; renderCurrentTab();">Reply Prompt</button>
-          <button class="xs \${previewKind === 'github' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='github'; renderCurrentTab();">GitHub Push Prompt</button>
+          <button class="xs \${previewKind === 'github' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='github'; renderCurrentTab();">Project Push Prompt</button>
           <button class="xs \${previewKind === 'playbook' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='playbook'; renderCurrentTab();">Playbook Post Prompt</button>
           \${previewKind === 'reply' ? STATE.accounts.map((acct) => '<button class="xs ' + (previewHandle === acct.handle ? 'jade' : 'ghost') + '" onclick="FILTERS.promptPreviewHandle=\\'' + esc(acct.handle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('') : ''}
           <button class="xs" onclick="copyLivePrompt()">Copy</button>

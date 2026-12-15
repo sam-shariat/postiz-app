@@ -333,14 +333,14 @@ export interface ReplySpecificityResult {
 const GENERIC_REPLY_STOPWORDS = new Set([
   'about', 'actually', 'after', 'again', 'agree', 'almost', 'already', 'also', 'always', 'another',
   'around', 'because', 'before', 'being', 'between', 'build', 'builder', 'builders', 'building',
-  'built', 'cannot', 'could', 'crypto', 'defi', 'does', 'doing', 'dont', 'even', 'every', 'everyone',
-  'everything', 'feels', 'first', 'from', 'going', 'good', 'great', 'handling', 'have', 'here',
-  'into', 'just', 'keep', 'know', 'like', 'look', 'make', 'makes', 'making', 'many', 'market',
-  'markets', 'matter', 'matters', 'more', 'most', 'much', 'need', 'needs', 'never', 'next', 'nice',
+  'built', 'cannot', 'could', 'crypto', 'defi', 'does', 'doing', 'dont', 'even', 'every', 'everyone', 'except',
+  'everything', 'feels', 'first', 'from', 'game', 'going', 'good', 'great', 'handling', 'have', 'here', 'historic',
+  'into', 'just', 'keep', 'know', 'like', 'look', 'looking', 'make', 'makes', 'making', 'many', 'market',
+  'markets', 'matter', 'matters', 'moment', 'more', 'most', 'much', 'need', 'needs', 'never', 'next', 'nice',
   'only', 'other', 'over', 'people', 'point', 'post', 'product', 'really', 'right', 'same', 'should',
   'since', 'some', 'someone', 'something', 'start', 'still', 'such', 'sure', 'take', 'team', 'teams',
   'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they', 'thing', 'things', 'think',
-  'this', 'those', 'though', 'through', 'time', 'today', 'true', 'under', 'user', 'users', 'very',
+  'this', 'those', 'though', 'through', 'time', 'today', 'true', 'under', 'until', 'user', 'users', 'very',
   'want', 'web3', 'well', 'what', 'when', 'where', 'which', 'while', 'will', 'with', 'without',
   'work', 'working', 'works', 'world', 'would', 'year', 'years', 'your', 'youre',
 ]);
@@ -352,6 +352,8 @@ const GENERIC_PASTE_ANYWHERE_PATTERNS: Array<{ reason: string; pattern: RegExp }
   { reason: 'stiff semicolon essay structure', pattern: /;\s+[a-z]/i },
   { reason: 'generic filler closer', pattern: /\b(thoughts\??|agree\??|what do you think\??|let'?s discuss|curious what others think)\s*$/i },
   { reason: 'generic praise without argument', pattern: /^(interesting perspective|solid breakdown|important reminder|great insight|love seeing this|super bullish on this)[.!?\s]*$/i },
+  { reason: 'condescending "sounds great until" skeptic cliché', pattern: /\b(?:looks?|sounds?)\s+(?:great|cool|clean|nice|fun|impressive|awesome|solid)\s+(?:on paper|in theory|in pitch decks)?\s*(?:right up )?until\b/i },
+  { reason: 'gratuitous put-down that kills author reply-back', pattern: /\b(redundant bloat|elaborate procrastination|overengineering a cron job|just another app launch|five cent jpeg|paid three dollars in gas|messy enough offchain)\b/i },
 ];
 
 function stripMentionsAndUrls(text: string): string {
@@ -438,9 +440,12 @@ export function extractPostArgument(
   const vsMatch = cleaned.match(
     /\b([A-Za-z0-9$][A-Za-z0-9$./-]{1,20})\s+(?:vs\.?|versus|over|instead of)\s+([A-Za-z0-9$][A-Za-z0-9$./-]{1,20})\b/i,
   );
-  const comparison: [string, string] | null = vsMatch
-    ? [vsMatch[1]!.trim(), vsMatch[2]!.trim()]
-    : null;
+  const comparison: [string, string] | null =
+    vsMatch &&
+    !GENERIC_REPLY_STOPWORDS.has(vsMatch[1]!.trim().toLowerCase()) &&
+    !GENERIC_REPLY_STOPWORDS.has(vsMatch[2]!.trim().toLowerCase())
+      ? [vsMatch[1]!.trim(), vsMatch[2]!.trim()]
+      : null;
 
   let stance: PostArgument['stance'] = 'claim';
   if (questionSentence) stance = 'question';
@@ -562,29 +567,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `the real gap between ${a} and ${b} shows up once latency spikes in prod, not on the happy path`,
+            text: `pairing ${a} with ${b} usually feels cleanest once you isolate retries and state checks at the boundary`,
           },
           {
             style: 'opinionated',
-            text: `honestly ${a} beats ${b} right up until you have to debug silent retries at 2am`,
+            text: `${a} shines most once users skip the setup tax and feel that speedup right inside ${b}`,
           },
           {
             style: 'conversational',
-            text: `did ${a} actually beat ${b} on reliability for you or mostly on speed?`,
+            text: `did ${a} beat ${b} mostly on day-to-day ergonomics for your workflow, or raw throughput?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `Between ${a} and ${b}, reliability under live load usually matters way more than the benchmark diff.`,
+            text: `Between ${a} and ${b}, consistent execution on live flows tends to compound fastest for returning users.`,
           },
           {
             style: 'opinionated',
-            text: `Most teams pick ${a} over ${b} for speed, then spend weeks patching edge-case failures.`,
+            text: `Most builders start with ${a} for speed, then keep ${b} around for predictability.`,
           },
           {
             style: 'conversational',
-            text: `What was the deciding factor for you between ${a} and ${b} in production?`,
+            text: `What was the biggest win you noticed pairing ${a} and ${b} in live workflows?`,
           },
         ];
   } else if (arg.stance === 'question') {
@@ -592,29 +597,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `for ${pairLabel}, keeping the tool surface tiny and failing fast on bad state saved us way more pain than smarter prompts`,
+            text: `with ${pairLabel}, keeping the surface tight and predictable usually compounds fastest with real users`,
           },
           {
             style: 'opinionated',
-            text: `for ${primaryEntity}, a boring deterministic check beats an extra agent loop almost every time`,
+            text: `for ${primaryEntity}, clear defaults and fast confirmation almost always unlock way more retention than extra knobs`,
           },
           {
             style: 'conversational',
-            text: `for ${primaryEntity}, are you optimizing for latency right now or lower failure rates?`,
+            text: `for ${primaryEntity}, are you optimizing for lower latency first or simpler UX on the first run?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `With ${pairLabel}, tight deterministic checks before execution catch most of the messy edge cases.`,
+            text: `With ${pairLabel}, tight deterministic checks upfront keep the user flow calm even under load.`,
           },
           {
             style: 'opinionated',
-            text: `For ${primaryEntity}, predictable guardrails beat clever fallbacks once real users hit the flow.`,
+            text: `For ${primaryEntity}, simple defaults beat buried settings whenever new users try it for the first time.`,
           },
           {
             style: 'conversational',
-            text: `With ${primaryEntity}, is latency or error recovery the bigger constraint for your setup?`,
+            text: `With ${primaryEntity}, are users asking mostly for faster speed or clearer safeguards right now?`,
           },
         ];
   } else if (arg.stance === 'critique') {
@@ -622,29 +627,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `ran into the same ${pairLabel} headache, users forgive rough ui once but never silent failures`,
+            text: `catching that ${pairLabel} bottleneck early is huge, making the recovery step transparent changes user trust fast`,
           },
           {
             style: 'opinionated',
-            text: `half the ${primaryEntity} pain is teams shipping the demo flow and skipping the messy retry path`,
+            text: `fixing ${primaryEntity} at the state layer usually makes the whole user flow feel ten times lighter`,
           },
           {
             style: 'conversational',
-            text: `did ${primaryEntity} break during setup or only after real traffic hit it?`,
+            text: `did ${primaryEntity} hit that friction right away in onboarding or only at higher scale?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `That ${pairLabel} failure mode is why clear error recovery matters way more than a slick demo.`,
+            text: `Spotting that ${pairLabel} friction early lets teams make recovery clear right inside the main UI.`,
           },
           {
             style: 'opinionated',
-            text: `Fixing ${primaryEntity} usually takes simpler state handling upfront rather than extra warnings later.`,
+            text: `Simplifying ${primaryEntity} upfront pays off fast as real users repeat the loop.`,
           },
           {
             style: 'conversational',
-            text: `Where did ${primaryEntity} actually break down first in your workflow?`,
+            text: `Where did ${primaryEntity} first unlock an easier win when you refined that flow?`,
           },
         ];
   } else {
@@ -652,29 +657,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `the sneaky edge case with ${pairLabel} is state drift once volume moves past test wallets`,
+            text: `nailing ${pairLabel} early makes session two feel natural, which is where real retention compounds`,
           },
           {
             style: 'opinionated',
-            text: `${primaryEntity} only sticks if session two feels effortless, almost everyone over-optimizes the launch demo`,
+            text: `${primaryEntity} feels like one of those quiet infra pieces that suddenly unlocks a whole wave of consumer apps`,
           },
           {
             style: 'conversational',
-            text: `how is ${primaryEntity} holding up when rpc latency or rate limits spike?`,
+            text: `curious how you structured ${primaryEntity} cleanly here, what part unlocked the biggest jump for users?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `Getting ${pairLabel} right removes one of the biggest friction points in real day-to-day usage.`,
+            text: `Getting ${pairLabel} smooth removes a major piece of everyday friction for builders and users alike.`,
           },
           {
             style: 'opinionated',
-            text: `${primaryEntity} works best when the core constraints are obvious in the flow instead of buried in docs.`,
+            text: `${primaryEntity} lands best when powerful rails stay tucked cleanly behind an intuitive flow.`,
           },
           {
             style: 'conversational',
-            text: `What was the hardest edge case to nail with ${primaryEntity} in prod?`,
+            text: `What was the coolest design decision behind ${primaryEntity} when shipping this live?`,
           },
         ];
   }
@@ -807,17 +812,20 @@ EXTRACTED ARGUMENT TO RESPOND TO (do NOT reply only to the broad topic):
 - Stance: ${params.arg.stance}
 ${isSupport ? '\nCRITICAL SUPPORT GUARDRAIL: This is a support request. Be helpful and concrete using ONLY verified product facts. Never fabricate features or promise unconfirmed timelines.\n' : ''}
 
-STRICT X-NATIVE HUMAN QUALITY TEST (MANDATORY — must score >= 2/3):
+STRICT X-NATIVE HUMAN QUALITY & GROWTH ENGAGEMENT TEST (MANDATORY — must score >= 2/3):
+- GOAL: Earn genuine author reply-backs (+75 Phoenix weight), mutual follows, and builder goodwill while keeping @${params.account.handle}'s authentic builder voice.
+- CONSTRUCTIVE PEER TONE (CRITICAL): Act like a sharp, friendly fellow founder/engineer. Build on their insight, add helpful nuance, or ask a curious question. NEVER condescend, mock someone's launch ("just another app", "redundant bloat", "wild"), trash ecosystems like Base, or default to cynical "looks great until [failure]" put-downs unless the post itself explicitly asks for critical risk analysis.
+- Zero empty flattery ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats. Instead show respect through sharp specificity.
 - Respond directly to ONE specific detail, claim, number, or question in the target post.
 - Keep each reply short and punchy (ideally ${styleCfg.targetReplyWords.min}-${styleCfg.targetReplyWords.max} words, strictly <= ${maxReplyChars} characters, 1 sentence).
 - Sound like a real Web3/AI builder on X, NOT an AI assistant or LinkedIn commentator.
-- Zero em dashes, zero semicolons, ${styleCfg.allowHashtags ? 'max 1 relevant hashtag if truly natural' : 'zero hashtags'}, zero links, zero generic praise ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats.
+- Zero em dashes, zero semicolons, ${styleCfg.allowHashtags ? 'max 1 relevant hashtag if truly natural' : 'zero hashtags'}, zero links.
 ${params.retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${params.retryFeedback}\n` : ''}
 
-Generate 3 distinct X-native suggestions:
-1. "insightful": one sharp technical/builder observation or real edge case tied to their exact claim.
-2. "opinionated": one crisp, casual counterpoint or independent Web3/AI builder stance.
-3. "conversational": one short, genuine engineer-to-engineer question that only makes sense for THIS post.
+Generate 3 distinct X-native growth suggestions:
+1. "conversational": one genuinely curious, respectful engineer-to-engineer question tied to THIS post that makes the author want to reply back.
+2. "insightful": one constructive technical observation, helpful detail, or complementary takeaway that adds real value to their argument.
+3. "opinionated": one crisp, confident founder take or forward-looking trade-off ("even better when X", "the real unlock here is Y") — thoughtful and engaging, never snarky or dismissive.
 
 Return STRICT JSON:
 {

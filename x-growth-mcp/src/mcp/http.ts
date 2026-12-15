@@ -10,6 +10,12 @@ import {
   isDashboardRequestAuthorized,
 } from '../system/dashboard-api.js';
 import { renderDashboardAppHtml, renderDashboardLoginHtml } from '../system/dashboard-ui.js';
+import {
+  parseGitHubWebhookPayload,
+  processGitHubPush,
+  resolveGitHubWebhookSecret,
+  verifyGitHubWebhookSignature,
+} from '../system/github.js';
 import { startGrowthScheduler } from '../system/scheduler.js';
 import {
   createDefaultDeps,
@@ -35,7 +41,7 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -48,20 +54,20 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        resolve(undefined);
-        return;
-      }
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(new Error('INVALID_JSON'));
-      }
-    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const buf = await readRawBody(req);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error('INVALID_JSON');
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
@@ -134,8 +140,79 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
         version: MCP_SERVER_VERSION,
         transport: 'streamable-http-stateless',
         authRequired: !allowUnauth,
-        tools: 28,
+        tools: 29,
       });
+      return;
+    }
+
+    if ((urlPath === '/webhooks/github' || urlPath === '/webhooks/github/') && method === 'POST') {
+      const store = sharedDeps.store;
+      if (!store) {
+        sendJson(res, 503, { ok: false, error: 'Store unavailable.' });
+        return;
+      }
+      let rawBuf: Buffer;
+      try {
+        rawBuf = await readRawBody(req);
+      } catch {
+        sendJson(res, 413, { ok: false, error: 'Webhook payload too large.' });
+        return;
+      }
+      const secret = resolveGitHubWebhookSecret(store);
+      if (secret) {
+        const sig = String(req.headers['x-hub-signature-256'] ?? '');
+        if (!verifyGitHubWebhookSignature(rawBuf, sig, secret)) {
+          sendJson(res, 401, { ok: false, error: 'Invalid X-Hub-Signature-256 signature.' });
+          return;
+        }
+      }
+      const eventType = String(req.headers['x-github-event'] ?? '').toLowerCase();
+      if (eventType === 'ping') {
+        sendJson(res, 200, { ok: true, pong: true });
+        return;
+      }
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Invalid webhook JSON.' });
+        return;
+      }
+      const summary = parseGitHubWebhookPayload(eventType, payload);
+      if (!summary) {
+        sendJson(res, 200, { ok: true, ignored: true, reason: `Unsupported or empty event (${eventType})` });
+        return;
+      }
+      const connectedRepo = store.getGitHubRepoByFullName(summary.repoFullName);
+      if (!connectedRepo || !connectedRepo.enabled) {
+        sendJson(res, 200, { ok: true, ignored: true, reason: `Repo ${summary.repoFullName} is not connected or is disabled.` });
+        return;
+      }
+      if (!summary.isRelease && connectedRepo.branch && summary.branch !== connectedRepo.branch) {
+        sendJson(res, 200, { ok: true, ignored: true, reason: `Branch ${summary.branch} does not match tracked branch ${connectedRepo.branch}.` });
+        return;
+      }
+      try {
+        const result = await processGitHubPush({
+          store,
+          repo: connectedRepo,
+          push: summary,
+          getPostizClient: sharedDeps.getPostizClient,
+          getTelegramBot: sharedDeps.getTelegramBot,
+          getGeminiApiKey: sharedDeps.getGeminiApiKey,
+          geminiJson: sharedDeps.geminiJson,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          eventId: result.event.id,
+          isMajor: result.event.isMajor,
+          generated: result.generated,
+          telegramSent: result.telegramSent,
+          postizDraftId: result.postizDraftId,
+        });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
       return;
     }
 

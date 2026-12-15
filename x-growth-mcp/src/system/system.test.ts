@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -8,6 +9,12 @@ import { callRoutedLlmJson } from '../draft.js';
 import { createXGrowthHttpServer } from '../mcp/http.js';
 import { createXGrowthMcpServer } from '../mcp/server.js';
 import { buildAnalyticsReport } from './analytics.js';
+import {
+  evaluateMajorPush,
+  parseGitHubRepoInput,
+  pollGitHubRepoCommits,
+  verifyGitHubWebhookSignature,
+} from './github.js';
 import { harvestGoodXReplies } from './reply-patterns.js';
 import {
   createCustomCampaign,
@@ -1479,7 +1486,7 @@ describe('Interactive Command Center Dashboard & API', () => {
         accounts: Array<{ handle: string }>;
       };
       assert.equal(state.ok, true);
-      assert.equal(state.server.tools, 28);
+      assert.equal(state.server.tools, 29);
       assert.equal(state.accounts.length, 2);
 
       // 4. Pause toggle
@@ -1708,6 +1715,159 @@ describe('Web3/AI Builder Voice, X-Native Reply Pattern Harvester, and Multi-Pro
       assert.equal(blank.posts.length, 0);
       assert.equal(blank.campaign.projectName, 'BaseTree');
     } finally {
+      store.close();
+    }
+  });
+});
+
+describe('GitHub Build-in-Public Major Push Detector, Webhook, and Polling', () => {
+  it('classifies major vs minor pushes, verifies webhook HMAC, and generates build-in-public posts', async () => {
+    const store = new GrowthStore(':memory:');
+    store.setSetting('github_webhook_secret', 'whsec-test-123');
+
+    const parsed = parseGitHubRepoInput('https://github.com/sam-shariat/basetree.git');
+    assert.deepEqual(parsed, { owner: 'sam-shariat', repo: 'basetree' });
+
+    // Minor chore/docs push is ignored
+    const minor = evaluateMajorPush({
+      repoFullName: 'sam-shariat/basetree',
+      branch: 'main',
+      headSha: 'aaa111',
+      compareUrl: null,
+      commitCount: 1,
+      filesChanged: 2,
+      additions: 12,
+      deletions: 4,
+      commitMessages: ['chore: update README and lockfile'],
+      changedFiles: ['README.md', 'package-lock.json'],
+    });
+    assert.equal(minor.isMajor, false);
+
+    // Major feature push is flagged
+    const major = evaluateMajorPush({
+      repoFullName: 'sam-shariat/basetree',
+      branch: 'main',
+      headSha: 'bbb222',
+      compareUrl: null,
+      commitCount: 2,
+      filesChanged: 5,
+      additions: 340,
+      deletions: 42,
+      commitMessages: ['feat(ui): add onchain profile link tree editor and Base ENS resolver'],
+      changedFiles: ['src/editor.tsx', 'src/ens.ts', 'src/api/profile.ts', 'src/db.ts', 'src/theme.css'],
+    });
+    assert.equal(major.isMajor, true);
+
+    // Connect repo linked to a BaseTree campaign
+    const camp = createCustomCampaign(store, {
+      name: 'BaseTree Launch',
+      projectName: 'BaseTree',
+      projectUrl: 'https://basetree.app',
+      seedLaunchBlueprint: false,
+    });
+    const repo = store.upsertGitHubRepo({
+      owner: 'sam-shariat',
+      repo: 'basetree',
+      branch: 'main',
+      projectName: 'BaseTree',
+      projectUrl: 'https://basetree.app',
+      accountHandle: 'samywalters',
+      campaignId: camp.campaign.id,
+      minFilesChanged: 3,
+      minLinesChanged: 80,
+    });
+
+    // Spin up HTTP server and verify signed GitHub webhook
+    const httpServer = createXGrowthHttpServer({
+      apiKey: 'gh-test-key',
+      deps: { store, getApifyToken: () => 'test-apify' },
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = httpServer.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const webhookPayload = JSON.stringify({
+        ref: 'refs/heads/main',
+        after: 'ccc333444555666',
+        compare: 'https://github.com/sam-shariat/basetree/compare/aaa111...ccc333444555666',
+        repository: { full_name: 'sam-shariat/basetree' },
+        commits: [
+          {
+            message: 'feat: launch custom themes and Base ENS profile resolution',
+            added: ['src/themes.ts', 'src/ens.ts'],
+            modified: ['src/app.tsx', 'src/profile.tsx'],
+            removed: [],
+          },
+        ],
+      });
+
+      // Invalid signature rejected 401
+      const badSig = await fetch(`${base}/webhooks/github`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-GitHub-Event': 'push',
+          'X-Hub-Signature-256': 'sha256=deadbeef',
+        },
+        body: webhookPayload,
+      });
+      assert.equal(badSig.status, 401);
+
+      // Valid HMAC signature accepted and generates post + campaign draft
+      const validSig = `sha256=${crypto.createHmac('sha256', 'whsec-test-123').update(webhookPayload).digest('hex')}`;
+      assert.equal(verifyGitHubWebhookSignature(webhookPayload, validSig, 'whsec-test-123'), true);
+
+      const okHook = await fetch(`${base}/webhooks/github`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-GitHub-Event': 'push',
+          'X-Hub-Signature-256': validSig,
+        },
+        body: webhookPayload,
+      });
+      assert.equal(okHook.status, 200);
+      const hookData = (await okHook.json()) as { ok: boolean; isMajor: boolean; generated: boolean };
+      assert.equal(hookData.ok, true);
+      assert.equal(hookData.isMajor, true);
+      assert.equal(hookData.generated, true);
+
+      const events = store.listGitHubPushEvents(10);
+      assert.equal(events.length, 1);
+      assert.ok(events[0]!.generatedPostText && events[0]!.generatedPostText.length > 20);
+      assert.equal(store.listCampaignPosts({ campaignId: camp.campaign.id }).length, 1);
+
+      // Polling mocked GitHub API detects a new major push and drafts a second post
+      const mockFetch = (async (input: string | URL) => {
+        const u = String(input);
+        if (u.includes('/commits?')) {
+          return new Response(JSON.stringify([{ sha: 'ddd444555', html_url: 'https://github.com/sam-shariat/basetree/commit/ddd444555', commit: { message: 'feat: add analytics dashboard for BaseTree links' } }]), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            html_url: 'https://github.com/sam-shariat/basetree/compare/ccc333...ddd444',
+            commits: [{ commit: { message: 'feat: add analytics dashboard for BaseTree links' } }],
+            files: [
+              { filename: 'src/analytics.ts', additions: 140, deletions: 10 },
+              { filename: 'src/chart.tsx', additions: 95, deletions: 5 },
+              { filename: 'src/api/clicks.ts', additions: 60, deletions: 2 },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const polled = await pollGitHubRepoCommits({
+        store,
+        repo: store.getGitHubRepoById(repo.id)!,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(polled.newPushFound, true);
+      assert.equal(polled.generated, true);
+      assert.equal(store.listGitHubPushEvents(10).length, 2);
+    } finally {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       store.close();
     }
   });

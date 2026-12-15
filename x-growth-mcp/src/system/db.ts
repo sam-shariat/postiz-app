@@ -191,6 +191,53 @@ export interface CustomPromptConfig {
   maxReplyChars: number;
 }
 
+export interface GitHubRepoRecord {
+  id: string;
+  owner: string;
+  repo: string;
+  fullName: string;
+  branch: string;
+  projectName: string;
+  projectUrl: string | null;
+  accountHandle: string;
+  campaignId: string | null;
+  minFilesChanged: number;
+  minLinesChanged: number;
+  minCommits: number;
+  autoPushPostizDraft: boolean;
+  enabled: boolean;
+  lastCommitSha: string | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type GitHubPushEventStatus = 'draft_ready' | 'scheduled' | 'posted' | 'ignored' | 'skipped';
+
+export interface GitHubPushEventRecord {
+  id: string;
+  repoId: string | null;
+  repoFullName: string;
+  branch: string;
+  headSha: string;
+  compareUrl: string | null;
+  commitCount: number;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  commitMessages: string[];
+  changedFiles: string[];
+  isMajor: boolean;
+  majorReason: string;
+  generatedPostText: string | null;
+  accountHandle: string;
+  campaignPostId: string | null;
+  postizPostId: string | null;
+  status: GitHubPushEventStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const DEFAULT_CUSTOM_PROMPT_CONFIG: CustomPromptConfig = {
   replyExtraRules:
     'Write like a real Web3 & AI engineer texting a smart peer on X. Keep it 1 short sentence (usually 8-22 words), lowercase casual for personal account, zero semicolons, zero essay setups, zero Setova/product pitching unless explicitly asked.',
@@ -776,6 +823,54 @@ export class GrowthStore {
         source TEXT NOT NULL DEFAULT 'seed' CHECK(source IN ('seed', 'harvested', 'manual')),
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS github_repos (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        project_name TEXT NOT NULL,
+        project_url TEXT,
+        account_handle TEXT NOT NULL DEFAULT 'samywalters',
+        campaign_id TEXT,
+        min_files_changed INTEGER NOT NULL DEFAULT 3,
+        min_lines_changed INTEGER NOT NULL DEFAULT 80,
+        min_commits INTEGER NOT NULL DEFAULT 1,
+        auto_push_postiz_draft INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_commit_sha TEXT,
+        last_checked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(owner, repo)
+      );
+
+      CREATE TABLE IF NOT EXISTS github_push_events (
+        id TEXT PRIMARY KEY,
+        repo_id TEXT REFERENCES github_repos(id) ON DELETE SET NULL,
+        repo_full_name TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        compare_url TEXT,
+        commit_count INTEGER NOT NULL DEFAULT 1,
+        files_changed INTEGER NOT NULL DEFAULT 0,
+        additions INTEGER NOT NULL DEFAULT 0,
+        deletions INTEGER NOT NULL DEFAULT 0,
+        commit_messages_json TEXT NOT NULL DEFAULT '[]',
+        changed_files_json TEXT NOT NULL DEFAULT '[]',
+        is_major INTEGER NOT NULL DEFAULT 0,
+        major_reason TEXT NOT NULL DEFAULT '',
+        generated_post_text TEXT,
+        account_handle TEXT NOT NULL DEFAULT 'samywalters',
+        campaign_post_id TEXT,
+        postiz_post_id TEXT,
+        status TEXT NOT NULL DEFAULT 'draft_ready' CHECK(status IN ('draft_ready', 'scheduled', 'posted', 'ignored', 'skipped')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(repo_full_name, head_sha)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_gh_events_created ON github_push_events(created_at DESC);
     `);
 
     // Safe additive column migrations for existing SQLite volumes
@@ -2546,5 +2641,260 @@ export class GrowthStore {
       )
       .all(...args, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapFeedbackRow(r));
+  }
+
+  // ---------------------------------------------------------------------------
+  // GitHub Build-in-Public Repositories & Push Events
+  // ---------------------------------------------------------------------------
+
+  private mapGitHubRepoRow(row: Record<string, unknown>): GitHubRepoRecord {
+    const owner = String(row.owner);
+    const repo = String(row.repo);
+    return {
+      id: String(row.id),
+      owner,
+      repo,
+      fullName: `${owner}/${repo}`,
+      branch: String(row.branch || 'main'),
+      projectName: String(row.project_name || repo),
+      projectUrl: row.project_url ? String(row.project_url) : null,
+      accountHandle: cleanXHandle(String(row.account_handle || 'samywalters')) || 'samywalters',
+      campaignId: row.campaign_id ? String(row.campaign_id) : null,
+      minFilesChanged: Number(row.min_files_changed) || 3,
+      minLinesChanged: Number(row.min_lines_changed) || 80,
+      minCommits: Number(row.min_commits) || 1,
+      autoPushPostizDraft: Number(row.auto_push_postiz_draft) === 1,
+      enabled: Number(row.enabled) !== 0,
+      lastCommitSha: row.last_commit_sha ? String(row.last_commit_sha) : null,
+      lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertGitHubRepo(input: {
+    owner: string;
+    repo: string;
+    branch?: string;
+    projectName?: string;
+    projectUrl?: string | null;
+    accountHandle?: string;
+    campaignId?: string | null;
+    minFilesChanged?: number;
+    minLinesChanged?: number;
+    minCommits?: number;
+    autoPushPostizDraft?: boolean;
+    enabled?: boolean;
+    lastCommitSha?: string | null;
+    lastCheckedAt?: string | null;
+  }): GitHubRepoRecord {
+    const owner = input.owner.trim().toLowerCase();
+    const repo = input.repo.trim().toLowerCase();
+    if (!owner || !repo) throw new Error('Valid GitHub owner and repo are required.');
+    const existing = this.getGitHubRepoByFullName(`${owner}/${repo}`);
+    const ts = nowIso();
+    const id = existing?.id ?? newId('ghrepo');
+    const branch = input.branch?.trim() || existing?.branch || 'main';
+    const projectName = input.projectName?.trim() || existing?.projectName || repo;
+    const projectUrl = input.projectUrl !== undefined ? (input.projectUrl?.trim() || null) : (existing?.projectUrl ?? null);
+    const accountHandle = cleanXHandle(input.accountHandle ?? existing?.accountHandle ?? 'samywalters') || 'samywalters';
+    const campaignId = input.campaignId !== undefined ? (input.campaignId?.trim() || null) : (existing?.campaignId ?? null);
+    const minFiles = Math.max(1, Number(input.minFilesChanged ?? existing?.minFilesChanged ?? 3) || 3);
+    const minLines = Math.max(10, Number(input.minLinesChanged ?? existing?.minLinesChanged ?? 80) || 80);
+    const minCommits = Math.max(1, Number(input.minCommits ?? existing?.minCommits ?? 1) || 1);
+    const autoPush = input.autoPushPostizDraft !== undefined ? input.autoPushPostizDraft : (existing?.autoPushPostizDraft ?? false);
+    const enabled = input.enabled !== undefined ? input.enabled : (existing?.enabled ?? true);
+    const lastSha = input.lastCommitSha !== undefined ? input.lastCommitSha : (existing?.lastCommitSha ?? null);
+    const lastChecked = input.lastCheckedAt !== undefined ? input.lastCheckedAt : (existing?.lastCheckedAt ?? null);
+
+    this.db
+      .prepare(
+        `INSERT INTO github_repos
+         (id, owner, repo, branch, project_name, project_url, account_handle, campaign_id,
+          min_files_changed, min_lines_changed, min_commits, auto_push_postiz_draft, enabled,
+          last_commit_sha, last_checked_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(owner, repo) DO UPDATE SET
+           branch = excluded.branch,
+           project_name = excluded.project_name,
+           project_url = excluded.project_url,
+           account_handle = excluded.account_handle,
+           campaign_id = excluded.campaign_id,
+           min_files_changed = excluded.min_files_changed,
+           min_lines_changed = excluded.min_lines_changed,
+           min_commits = excluded.min_commits,
+           auto_push_postiz_draft = excluded.auto_push_postiz_draft,
+           enabled = excluded.enabled,
+           last_commit_sha = excluded.last_commit_sha,
+           last_checked_at = excluded.last_checked_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        id, owner, repo, branch, projectName, projectUrl, accountHandle, campaignId,
+        minFiles, minLines, minCommits, autoPush ? 1 : 0, enabled ? 1 : 0,
+        lastSha, lastChecked, existing?.createdAt ?? ts, ts,
+      );
+    return this.getGitHubRepoByFullName(`${owner}/${repo}`)!;
+  }
+
+  getGitHubRepoById(id: string): GitHubRepoRecord | null {
+    const row = this.db.prepare('SELECT * FROM github_repos WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapGitHubRepoRow(row) : null;
+  }
+
+  getGitHubRepoByFullName(fullName: string): GitHubRepoRecord | null {
+    const [rawOwner, rawRepo] = fullName.trim().split('/');
+    if (!rawOwner || !rawRepo) return null;
+    const row = this.db
+      .prepare('SELECT * FROM github_repos WHERE LOWER(owner) = LOWER(?) AND LOWER(repo) = LOWER(?)')
+      .get(rawOwner.trim(), rawRepo.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapGitHubRepoRow(row) : null;
+  }
+
+  listGitHubRepos(onlyEnabled = false): GitHubRepoRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM github_repos ${onlyEnabled ? 'WHERE enabled = 1' : ''} ORDER BY created_at DESC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapGitHubRepoRow(r));
+  }
+
+  deleteGitHubRepo(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM github_repos WHERE id = ?').run(id);
+    return (Number(res.changes) || 0) > 0;
+  }
+
+  private mapGitHubPushEventRow(row: Record<string, unknown>): GitHubPushEventRecord {
+    return {
+      id: String(row.id),
+      repoId: row.repo_id ? String(row.repo_id) : null,
+      repoFullName: String(row.repo_full_name),
+      branch: String(row.branch),
+      headSha: String(row.head_sha),
+      compareUrl: row.compare_url ? String(row.compare_url) : null,
+      commitCount: Number(row.commit_count) || 1,
+      filesChanged: Number(row.files_changed) || 0,
+      additions: Number(row.additions) || 0,
+      deletions: Number(row.deletions) || 0,
+      commitMessages: safeJsonParse<string[]>(String(row.commit_messages_json), []),
+      changedFiles: safeJsonParse<string[]>(String(row.changed_files_json), []),
+      isMajor: Number(row.is_major) === 1,
+      majorReason: String(row.major_reason ?? ''),
+      generatedPostText: row.generated_post_text ? String(row.generated_post_text) : null,
+      accountHandle: cleanXHandle(String(row.account_handle || 'samywalters')) || 'samywalters',
+      campaignPostId: row.campaign_post_id ? String(row.campaign_post_id) : null,
+      postizPostId: row.postiz_post_id ? String(row.postiz_post_id) : null,
+      status: (row.status as GitHubPushEventStatus) ?? 'draft_ready',
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertGitHubPushEvent(input: {
+    repoId?: string | null;
+    repoFullName: string;
+    branch: string;
+    headSha: string;
+    compareUrl?: string | null;
+    commitCount: number;
+    filesChanged: number;
+    additions: number;
+    deletions: number;
+    commitMessages: string[];
+    changedFiles: string[];
+    isMajor: boolean;
+    majorReason: string;
+    generatedPostText?: string | null;
+    accountHandle: string;
+    campaignPostId?: string | null;
+    postizPostId?: string | null;
+    status: GitHubPushEventStatus;
+  }): { record: GitHubPushEventRecord; inserted: boolean } {
+    const existing = this.db
+      .prepare('SELECT id FROM github_push_events WHERE LOWER(repo_full_name) = LOWER(?) AND head_sha = ?')
+      .get(input.repoFullName, input.headSha) as { id?: string } | undefined;
+    if (existing?.id) {
+      return { record: this.getGitHubPushEvent(existing.id)!, inserted: false };
+    }
+    const id = newId('ghevt');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO github_push_events
+         (id, repo_id, repo_full_name, branch, head_sha, compare_url, commit_count, files_changed,
+          additions, deletions, commit_messages_json, changed_files_json, is_major, major_reason,
+          generated_post_text, account_handle, campaign_post_id, postiz_post_id, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.repoId ?? null,
+        input.repoFullName.toLowerCase(),
+        input.branch,
+        input.headSha,
+        input.compareUrl ?? null,
+        input.commitCount,
+        input.filesChanged,
+        input.additions,
+        input.deletions,
+        JSON.stringify(input.commitMessages.slice(0, 20)),
+        JSON.stringify(input.changedFiles.slice(0, 40)),
+        input.isMajor ? 1 : 0,
+        input.majorReason,
+        input.generatedPostText ?? null,
+        cleanXHandle(input.accountHandle) || 'samywalters',
+        input.campaignPostId ?? null,
+        input.postizPostId ?? null,
+        input.status,
+        ts,
+        ts,
+      );
+    return { record: this.getGitHubPushEvent(id)!, inserted: true };
+  }
+
+  getGitHubPushEvent(id: string): GitHubPushEventRecord | null {
+    const row = this.db.prepare('SELECT * FROM github_push_events WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapGitHubPushEventRow(row) : null;
+  }
+
+  listGitHubPushEvents(limit = 40): GitHubPushEventRecord[] {
+    const capped = Math.min(100, Math.max(1, limit));
+    const rows = this.db
+      .prepare('SELECT * FROM github_push_events ORDER BY created_at DESC LIMIT ?')
+      .all(capped) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapGitHubPushEventRow(r));
+  }
+
+  updateGitHubPushEvent(
+    id: string,
+    patch: {
+      generatedPostText?: string | null;
+      campaignPostId?: string | null;
+      postizPostId?: string | null;
+      status?: GitHubPushEventStatus;
+      isMajor?: boolean;
+      majorReason?: string;
+    },
+  ): GitHubPushEventRecord | null {
+    const existing = this.getGitHubPushEvent(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE github_push_events
+         SET generated_post_text = ?, campaign_post_id = ?, postiz_post_id = ?,
+             status = ?, is_major = ?, major_reason = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.generatedPostText !== undefined ? patch.generatedPostText : existing.generatedPostText,
+        patch.campaignPostId !== undefined ? patch.campaignPostId : existing.campaignPostId,
+        patch.postizPostId !== undefined ? patch.postizPostId : existing.postizPostId,
+        patch.status ?? existing.status,
+        patch.isMajor !== undefined ? (patch.isMajor ? 1 : 0) : (existing.isMajor ? 1 : 0),
+        patch.majorReason ?? existing.majorReason,
+        ts,
+        id,
+      );
+    return this.getGitHubPushEvent(id);
   }
 }

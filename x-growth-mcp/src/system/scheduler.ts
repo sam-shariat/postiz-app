@@ -2,6 +2,7 @@ import type { callGeminiJson } from '../draft.js';
 import type { GrowthStore } from './db.js';
 import { isAutoDispatchEnabled, processDueDispatches, type DirectReplySender } from './dispatcher.js';
 import { discoverOutboundOpportunities, scanInboundInteractions } from './engagement.js';
+import { pollAllGitHubRepos } from './github.js';
 import type { PostizClient } from './postiz.js';
 import type { XDataProvider } from './provider.js';
 import type { GrowthTelegramBot } from './telegram-bot.js';
@@ -170,11 +171,31 @@ export function startGrowthScheduler(
     const ms = Math.max(5, config.inboundIntervalMinutes) * 60_000;
     const t = setInterval(() => {
       void runInboundNow();
+      // Lightweight GitHub repo check alongside inbound monitor (no-op if no repos connected)
+      if (deps.store.listGitHubRepos(true).length > 0) {
+        void pollAllGitHubRepos({
+          store: deps.store,
+          getPostizClient: deps.getPostizClient,
+          getTelegramBot: deps.getTelegramBot,
+          getGeminiApiKey: deps.getGeminiApiKey,
+          geminiJson: deps.geminiJson,
+        })
+          .then((r) => {
+            if (r.newPushes > 0 || r.generatedPosts > 0) {
+              console.error(
+                `[x-growth-github] polled ${r.checkedRepos} repo(s): newPushes=${r.newPushes} generatedPosts=${r.generatedPosts}`,
+              );
+            }
+          })
+          .catch((err) => {
+            console.error('[x-growth-github] poll error:', err instanceof Error ? err.message : String(err));
+          });
+      }
     }, ms);
     t.unref();
     timers.push(t);
     console.error(
-      `[x-growth-scheduler] inbound monitor scheduled every ${Math.max(5, config.inboundIntervalMinutes)}m`,
+      `[x-growth-scheduler] inbound monitor (+ GitHub repo poll) scheduled every ${Math.max(5, config.inboundIntervalMinutes)}m`,
     );
   }
 

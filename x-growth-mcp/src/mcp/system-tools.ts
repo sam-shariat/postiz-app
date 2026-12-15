@@ -30,6 +30,11 @@ import {
   scanInboundInteractions,
 } from '../system/engagement.js';
 import {
+  generateBuildInPublicPost,
+  parseGitHubRepoInput,
+  pollAllGitHubRepos,
+} from '../system/github.js';
+import {
   applyWatchlistOptimization,
   buildClosedLoopOptimizationReport,
   formatOptimizationTelegramHtml,
@@ -1319,6 +1324,163 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
         ].join('\n');
 
         return ok(md, report as unknown as Record<string, unknown>);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 10. GitHub Build-in-Public Auto-Post Engine
+  // =========================================================================
+  server.registerTool(
+    'x_github_build_in_public',
+    {
+      title: 'GitHub Build-in-Public Repo & Major-Push Post Generator',
+      description:
+        'Connect GitHub repositories (public or private) so every major push or release automatically generates a build-in-public X post draft (and Telegram alert). Supports action="list_repos", "connect_repo", "remove_repo", "scan_now", "list_events", and "generate_for_event".',
+      inputSchema: {
+        action: z
+          .enum(['list_repos', 'connect_repo', 'remove_repo', 'scan_now', 'list_events', 'generate_for_event'])
+          .optional()
+          .describe('Default: list_events'),
+        repo: z.string().optional().describe('GitHub repo "owner/repo" or URL (required for connect_repo)'),
+        repo_id: z.string().optional().describe('Repo ID for remove_repo or targeted scan_now'),
+        event_id: z.string().optional().describe('Push event ID for generate_for_event'),
+        branch: z.string().optional().describe('Tracked branch (default: main)'),
+        project_name: z.string().optional().describe('Display name, e.g. "BaseTree" or "Setova"'),
+        project_url: z.string().optional().describe('Project URL, e.g. "https://basetree.app"'),
+        account_handle: z.string().optional().describe('Target X handle (default: samywalters)'),
+        campaign_id: z.string().optional().describe('Optional campaign ID to also insert drafts into'),
+        min_files_changed: z.number().int().min(1).max(100).optional().describe('Default: 3 code files'),
+        min_lines_changed: z.number().int().min(10).max(5000).optional().describe('Default: 80 lines'),
+        auto_push_postiz_draft: z.boolean().optional().describe('Auto-create Postiz draft on major push (never auto-publishes)'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'list_events';
+
+        if (action === 'connect_repo') {
+          if (!args.repo) return fail('repo ("owner/repo" or GitHub URL) is required.');
+          const { owner, repo } = parseGitHubRepoInput(args.repo);
+          const saved = deps.store.upsertGitHubRepo({
+            owner,
+            repo,
+            branch: args.branch ?? 'main',
+            projectName: args.project_name ?? repo,
+            projectUrl: args.project_url ?? null,
+            accountHandle: args.account_handle ?? 'samywalters',
+            campaignId: args.campaign_id ?? null,
+            minFilesChanged: args.min_files_changed ?? 3,
+            minLinesChanged: args.min_lines_changed ?? 80,
+            autoPushPostizDraft: args.auto_push_postiz_draft ?? false,
+            enabled: true,
+          });
+          return ok(
+            `Connected GitHub repo **${saved.fullName}** (branch \`${saved.branch}\`) → **@${saved.accountHandle}** for project **${saved.projectName}** (\`${saved.id}\`).\n- Webhook URL: \`https://xgrowth.ai-cdn.xyz/webhooks/github\` (or automatic 30m polling).\n- Major threshold: >= ${saved.minFilesChanged} code files & >= ${saved.minLinesChanged} lines (or \`feat:\` / release).`,
+            { repo: saved },
+          );
+        }
+
+        if (action === 'remove_repo') {
+          if (!args.repo_id) return fail('repo_id is required.');
+          const deleted = deps.store.deleteGitHubRepo(args.repo_id);
+          return ok(deleted ? `Removed GitHub repo \`${args.repo_id}\`.` : `Repo \`${args.repo_id}\` not found.`, {
+            deleted,
+          });
+        }
+
+        if (action === 'list_repos') {
+          const repos = deps.store.listGitHubRepos(false);
+          const md =
+            repos.length > 0
+              ? [
+                  `## Connected GitHub Repos (${repos.length})`,
+                  ...repos.map(
+                    (r) =>
+                      `- **${r.fullName}** (\`${r.branch}\`) → **@${r.accountHandle}** · ${r.projectName}${r.projectUrl ? ` (${r.projectUrl})` : ''} · ${r.enabled ? 'ENABLED' : 'PAUSED'} (\`${r.id}\`)`,
+                  ),
+                ].join('\n')
+              : 'No GitHub repos connected yet. Call `x_github_build_in_public` with `action="connect_repo"` or use the Dashboard GitHub tab.';
+          return ok(md, { repos });
+        }
+
+        if (action === 'scan_now') {
+          const res = await pollAllGitHubRepos({
+            store: deps.store,
+            repoId: args.repo_id,
+            getPostizClient: deps.getPostizClient,
+            getTelegramBot: deps.getTelegramBot,
+            getGeminiApiKey: deps.getGeminiApiKey,
+            geminiJson: deps.geminiJson,
+          });
+          const md = [
+            `## GitHub Scan Complete (${res.checkedRepos} repo(s))`,
+            `- **New pushes detected:** ${res.newPushes} · **Major posts generated:** ${res.generatedPosts}`,
+            ...res.results.map(
+              (r) =>
+                `- **${r.repo}**: ${r.error ? `ERROR (${r.error})` : r.generated ? 'MAJOR push → draft generated ✓' : r.newPushFound ? 'Minor push (ignored)' : 'No new commits'}`,
+            ),
+          ].join('\n');
+          return ok(md, res as unknown as Record<string, unknown>);
+        }
+
+        if (action === 'generate_for_event') {
+          if (!args.event_id) return fail('event_id is required.');
+          const ev = deps.store.getGitHubPushEvent(args.event_id);
+          if (!ev) return fail(`GitHub push event not found: ${args.event_id}`);
+          const repo =
+            (ev.repoId ? deps.store.getGitHubRepoById(ev.repoId) : null) ??
+            deps.store.getGitHubRepoByFullName(ev.repoFullName) ?? {
+              fullName: ev.repoFullName,
+              projectName: ev.repoFullName.split('/')[1] ?? ev.repoFullName,
+              projectUrl: null,
+              branch: ev.branch,
+            };
+          const acct = deps.store.getAccountByHandle(ev.accountHandle) ?? deps.store.listAccounts()[0]!;
+          const draft = await generateBuildInPublicPost({
+            repo,
+            push: {
+              repoFullName: ev.repoFullName,
+              branch: ev.branch,
+              headSha: ev.headSha,
+              compareUrl: ev.compareUrl,
+              commitCount: ev.commitCount,
+              filesChanged: ev.filesChanged,
+              additions: ev.additions,
+              deletions: ev.deletions,
+              commitMessages: ev.commitMessages,
+              changedFiles: ev.changedFiles,
+            },
+            account: acct,
+            store: deps.store,
+            geminiApiKey: deps.getGeminiApiKey?.() ?? '',
+            geminiJson: deps.geminiJson,
+          });
+          const updated = deps.store.updateGitHubPushEvent(ev.id, {
+            generatedPostText: draft.text,
+            isMajor: true,
+            status: 'draft_ready',
+          });
+          return ok(`Generated build-in-public draft for **${ev.repoFullName}** (\`${ev.headSha.slice(0, 7)}\`):\n\n\`\`\`\n${draft.text}\n\`\`\``, {
+            event: updated,
+            auditStatus: draft.auditStatus,
+          });
+        }
+
+        const events = deps.store.listGitHubPushEvents(20);
+        const md =
+          events.length > 0
+            ? [
+                `## Recent GitHub Pushes & Generated Posts (${events.length})`,
+                ...events.map(
+                  (e) =>
+                    `- **[${e.isMajor ? 'MAJOR' : 'MINOR'} · ${e.status}]** \`${e.repoFullName}\` (\`${e.headSha.slice(0, 7)}\`, +${e.additions}/-${e.deletions}, ${e.filesChanged} files) — ${e.generatedPostText ? `"${e.generatedPostText.slice(0, 140)}"` : e.majorReason} (\`${e.id}\`)`,
+                ),
+              ].join('\n')
+            : 'No GitHub push events recorded yet.';
+        return ok(md, { events });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

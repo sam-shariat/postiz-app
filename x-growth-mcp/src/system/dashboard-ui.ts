@@ -332,6 +332,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       <button class="tab-btn" data-tab="inbound" onclick="switchTab('inbound')">Inbound <span class="tab-cnt" id="cnt-inbound">0</span></button>
       <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')">Outbound <span class="tab-cnt" id="cnt-outbound">0</span></button>
       <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')">Campaigns <span class="tab-cnt" id="cnt-campaigns">0</span></button>
+      <button class="tab-btn" data-tab="github" onclick="switchTab('github')">GitHub <span class="tab-cnt" id="cnt-github">0</span></button>
       <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')">CRM <span class="tab-cnt" id="cnt-crm">0</span></button>
       <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')">Dispatch &amp; Optimizer <span class="tab-cnt" id="cnt-dispatch">0</span></button>
       <button class="tab-btn" data-tab="config" onclick="switchTab('config')">Config &amp; Prompts</button>
@@ -495,9 +496,11 @@ function renderTopbar() {
   const openIn = STATE.inbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
   const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
   const queuedDisp = STATE.dispatch.items.filter((d) => d.status === 'queued').length;
+  const ghDrafts = STATE.github ? STATE.github.events.filter((e) => e.status === 'draft_ready').length : 0;
   document.getElementById('cnt-inbound').textContent = openIn;
   document.getElementById('cnt-outbound').textContent = openOut;
   document.getElementById('cnt-campaigns').textContent = STATE.campaigns.length;
+  document.getElementById('cnt-github').textContent = ghDrafts;
   document.getElementById('cnt-crm').textContent = STATE.people.length;
   document.getElementById('cnt-dispatch').textContent = queuedDisp;
 
@@ -513,6 +516,7 @@ function renderCurrentTab() {
   else if (ACTIVE_TAB === 'inbound') root.innerHTML = renderConversationsTab('inbound');
   else if (ACTIVE_TAB === 'outbound') root.innerHTML = renderConversationsTab('outbound');
   else if (ACTIVE_TAB === 'campaigns') root.innerHTML = renderCampaignsTab();
+  else if (ACTIVE_TAB === 'github') root.innerHTML = renderGitHubTab();
   else if (ACTIVE_TAB === 'crm') root.innerHTML = renderCrmTab();
   else if (ACTIVE_TAB === 'dispatch') root.innerHTML = renderDispatchOptimizerTab();
   else if (ACTIVE_TAB === 'config') root.innerHTML = renderConfigTab();
@@ -1173,7 +1177,254 @@ async function pushApprovedToPostiz(mode) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
-/* ==================== TAB 5: CRM ==================== */
+/* ==================== TAB 5: GITHUB BUILD-IN-PUBLIC ==================== */
+function renderGitHubTab() {
+  const gh = STATE.github || { webhookUrl: '', tokenConfigured: false, webhookSecretConfigured: false, repos: [], events: [] };
+
+  const repoRows = gh.repos.length
+    ? \`<div class="table-wrap" style="margin-top:12px;"><table>
+        <thead><tr><th>Repository</th><th>Project &amp; Account</th><th>Major Threshold</th><th>Last Checked</th><th>Actions</th></tr></thead>
+        <tbody>\${gh.repos.map((r) => \`
+          <tr>
+            <td>
+              <div><a href="https://github.com/\${esc(r.fullName)}" target="_blank" rel="noreferrer"><strong>\${esc(r.fullName)}</strong></a> <span class="pill">\${esc(r.branch)}</span></div>
+              <div class="muted">\${r.lastCommitSha ? 'HEAD ' + esc(r.lastCommitSha.slice(0, 7)) : 'Not scanned yet'}\${r.autoPushPostizDraft ? ' · Auto Postiz Draft' : ''}</div>
+            </td>
+            <td>
+              <div><strong>\${esc(r.projectName)}</strong> → <span class="pill \${r.accountHandle === 'samywalters' ? 'lime' : 'ok'}">@\${esc(r.accountHandle)}</span></div>
+              \${r.projectUrl ? '<div class="muted">' + esc(r.projectUrl) + '</div>' : ''}
+            </td>
+            <td class="mono">&gt;= \${r.minFilesChanged} files · &gt;= \${r.minLinesChanged} lines</td>
+            <td class="muted">\${esc(fmtRel(r.lastCheckedAt))}</td>
+            <td>
+              <div class="row">
+                <button class="xs jade" onclick="scanGitHubNow('\${esc(r.id)}')">Scan</button>
+                <button class="xs ghost" onclick="toggleGitHubRepo('\${esc(r.id)}', \${!r.enabled})">\${r.enabled ? 'Pause' : 'Enable'}</button>
+                <button class="xs danger" onclick="removeGitHubRepo('\${esc(r.id)}', '\${esc(r.fullName)}')">Remove</button>
+              </div>
+            </td>
+          </tr>\`).join('')}
+        </tbody></table></div>\`
+    : '<div class="empty" style="margin-top:12px;">No GitHub repos connected yet. Add your first repo below (e.g. <code>sam-shariat/basetree</code> or <code>sam-shariat/setova</code>).</div>';
+
+  const eventsHtml = gh.events.length
+    ? gh.events.map((ev) => {
+        const text = ev.generatedPostText || '';
+        const stats = ev.additions + ev.deletions > 0
+          ? '+' + ev.additions + '/-' + ev.deletions + ' · ' + ev.filesChanged + ' files'
+          : ev.commitCount + ' commit(s) · ' + ev.filesChanged + ' files';
+        return \`
+          <div class="item-card">
+            <div class="row between">
+              <div class="row">
+                <span class="pill \${ev.isMajor ? 'lime' : ''}">\${ev.isMajor ? 'MAJOR PUSH' : 'MINOR'}</span>
+                <strong>\${esc(ev.repoFullName)}</strong>
+                <span class="mono muted">\${esc(ev.branch)}@\${esc(ev.headSha.slice(0, 7))}</span>
+                <span class="pill blue">\${esc(stats)}</span>
+                <span class="pill \${ev.status === 'scheduled' || ev.status === 'posted' ? 'ok' : ev.status === 'draft_ready' ? 'lime' : ''}">\${esc(ev.status.toUpperCase())}</span>
+              </div>
+              <div class="row">
+                <span class="muted">\${esc(fmtRel(ev.createdAt))}</span>
+                \${ev.compareUrl ? '<a class="btn xs ghost" href="' + esc(ev.compareUrl) + '" target="_blank" rel="noreferrer">View Diff ↗</a>' : ''}
+              </div>
+            </div>
+
+            <div class="post-box">
+              <div class="muted" style="margin-bottom:4px;"><strong>Detection:</strong> \${esc(ev.majorReason)}</div>
+              <div class="mono" style="color:var(--ink2);">\${ev.commitMessages.slice(0, 5).map((m) => '• ' + esc(m.split('\\n')[0])).join('<br/>')}</div>
+            </div>
+
+            \${text ? \`
+              <div class="reply-zone">
+                <div class="row between" style="margin-bottom:6px;">
+                  <span class="pill \${ev.accountHandle === 'samywalters' ? 'lime' : 'ok'}">Build-in-Public Draft · @\${esc(ev.accountHandle)}</span>
+                  <div class="row">
+                    <span class="char-counter \${text.length > 280 ? 'over' : ''}" id="ghcc-\${esc(ev.id)}">\${text.length}/280</span>
+                    <button class="xs ghost" onclick="generateGitHubPost('\${esc(ev.id)}')">↻ Regenerate</button>
+                  </div>
+                </div>
+                <textarea id="ghta-\${esc(ev.id)}" oninput="const c=document.getElementById('ghcc-\${esc(ev.id)}'); if(c){c.textContent=this.value.length+'/280'; c.className='char-counter'+(this.value.length>280?' over':'');}">\${esc(text)}</textarea>
+                <div class="row between" style="margin-top:8px;">
+                  <div class="row">
+                    <button class="sm primary" onclick="copyGhDraft('\${esc(ev.id)}')">Copy Post</button>
+                    <button class="sm jade" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'draft' })">Send to Postiz Draft</button>
+                    <button class="sm primary" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'schedule' })">Schedule in Postiz</button>
+                  </div>
+                  <div class="row">
+                    <button class="sm" onclick="updateGhEvent('\${esc(ev.id)}', { status: 'posted' })">Mark Posted</button>
+                    <button class="sm danger" onclick="updateGhEvent('\${esc(ev.id)}', { status: 'skipped' })">Skip</button>
+                  </div>
+                </div>
+                \${ev.postizPostId ? '<div class="muted" style="margin-top:6px;">Postiz ID: <code>' + esc(ev.postizPostId) + '</code></div>' : ''}
+              </div>
+            \` : \`
+              <div class="row" style="margin-top:8px;">
+                <button class="sm jade" onclick="generateGitHubPost('\${esc(ev.id)}')">Generate Post Anyway</button>
+              </div>
+            \`}
+          </div>\`;
+      }).join('')
+    : '<div class="empty">No GitHub pushes detected yet. Connect a repo above and click <strong>Scan All Repos Now</strong> (or add the webhook URL to GitHub for instant real-time posts).</div>';
+
+  return \`
+    <div class="grid2">
+      <div class="card">
+        <div class="row between" style="margin-bottom:8px;">
+          <strong style="font-size:15px;">1. Connect GitHub (Webhook + 30m Auto-Poll)</strong>
+          <div class="row">
+            <span class="pill \${gh.tokenConfigured ? 'ok' : 'warn'}">\${gh.tokenConfigured ? 'PAT Set (Private OK)' : 'Public Repos Only'}</span>
+            <span class="pill \${gh.webhookSecretConfigured ? 'ok' : ''}">\${gh.webhookSecretConfigured ? 'Webhook Secret Set' : 'Secret Optional'}</span>
+          </div>
+        </div>
+        <div class="subcard" style="margin-bottom:10px;">
+          <div class="kpi-label">Instant Webhook URL (GitHub Repo → Settings → Webhooks)</div>
+          <div class="row between" style="margin-top:4px;">
+            <code style="font-size:12.5px;">\${esc(gh.webhookUrl)}</code>
+            <button class="xs" onclick="navigator.clipboard.writeText('\${esc(gh.webhookUrl)}'); toast('Copied webhook URL');">Copy URL</button>
+          </div>
+          <div class="muted" style="margin-top:5px;">Content type: <code>application/json</code> · Events: <code>push</code> + <code>release</code>. Even without a webhook, connected repos auto-poll every 30 min.</div>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input type="text" id="ghTokenInput" placeholder="GitHub PAT (only needed for private repos)" style="flex:1;min-width:200px;" />
+          <input type="text" id="ghSecretInput" placeholder="Optional webhook secret" style="flex:1;min-width:170px;" />
+        </div>
+        <button class="sm primary" onclick="saveGitHubCredentials()">Save Credentials (Stored Safely in SQLite)</button>
+      </div>
+
+      <div class="card">
+        <strong style="display:block;font-size:15px;margin-bottom:10px;">2. Connect a Repository</strong>
+        <div class="row" style="margin-bottom:8px;">
+          <input type="text" id="ghRepoInput" placeholder="owner/repo (e.g. sam-shariat/basetree)" style="flex:2;min-width:210px;" />
+          <input type="text" id="ghBranchInput" value="main" placeholder="Branch" style="width:100px;" />
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input type="text" id="ghProjName" placeholder="Project Name (e.g. BaseTree)" style="flex:1;min-width:140px;" />
+          <input type="url" id="ghProjUrl" placeholder="https://basetree.app" style="flex:1;min-width:160px;" />
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="ghAcctHandle">
+            \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}
+          </select>
+          <select id="ghCampId" style="flex:1;min-width:160px;">
+            <option value="">No campaign link (GitHub feed only)</option>
+            \${STATE.campaigns.map((c) => '<option value="' + esc(c.id) + '">Link → ' + esc(c.name) + '</option>').join('')}
+          </select>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label class="row muted" style="font-size:12px;">Min files <input type="number" id="ghMinFiles" value="3" min="1" style="width:64px;" /></label>
+          <label class="row muted" style="font-size:12px;">Min lines <input type="number" id="ghMinLines" value="80" min="10" style="width:74px;" /></label>
+          <label class="row muted" style="font-size:12px;"><input type="checkbox" id="ghAutoPostiz" /> Auto-send Postiz Draft</label>
+        </div>
+        <button class="sm primary" onclick="connectGitHubRepo()">+ Connect Repo</button>
+      </div>
+    </div>
+
+    <div class="section-title">
+      <span>Connected Repositories (\${gh.repos.length})</span>
+      <button class="sm jade" id="btnScanAllGh" onclick="scanGitHubNow()">Scan All Repos Now</button>
+    </div>
+    \${repoRows}
+
+    <div class="section-title"><span>Recent Pushes &amp; Generated Build-in-Public Posts (\${gh.events.length})</span></div>
+    \${eventsHtml}
+  \`;
+}
+
+async function saveGitHubCredentials() {
+  const githubToken = document.getElementById('ghTokenInput').value.trim();
+  const webhookSecret = document.getElementById('ghSecretInput').value.trim();
+  if (!githubToken && !webhookSecret) return toast('Enter a GitHub PAT or webhook secret first', 'err');
+  try {
+    const payload = {};
+    if (githubToken) payload.githubToken = githubToken;
+    if (webhookSecret) payload.webhookSecret = webhookSecret;
+    await api('/api/dashboard/github/save-settings', { method: 'POST', body: JSON.stringify(payload) });
+    toast('Saved GitHub credentials');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function connectGitHubRepo() {
+  const repo = document.getElementById('ghRepoInput').value.trim();
+  if (!repo) return toast('Enter owner/repo or GitHub URL', 'err');
+  try {
+    await api('/api/dashboard/github/connect-repo', {
+      method: 'POST',
+      body: JSON.stringify({
+        repo,
+        branch: document.getElementById('ghBranchInput').value.trim() || 'main',
+        projectName: document.getElementById('ghProjName').value.trim(),
+        projectUrl: document.getElementById('ghProjUrl').value.trim(),
+        accountHandle: document.getElementById('ghAcctHandle').value,
+        campaignId: document.getElementById('ghCampId').value || null,
+        minFilesChanged: Number(document.getElementById('ghMinFiles').value) || 3,
+        minLinesChanged: Number(document.getElementById('ghMinLines').value) || 80,
+        autoPushPostizDraft: document.getElementById('ghAutoPostiz').checked,
+      }),
+    });
+    toast('Connected ' + repo);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function toggleGitHubRepo(id, enabled) {
+  try {
+    await api('/api/dashboard/github/toggle-repo', { method: 'POST', body: JSON.stringify({ id, enabled }) });
+    toast(enabled ? 'Repo enabled' : 'Repo paused');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function removeGitHubRepo(id, fullName) {
+  if (!confirm('Disconnect ' + fullName + '?')) return;
+  try {
+    await api('/api/dashboard/github/remove-repo', { method: 'POST', body: JSON.stringify({ id }) });
+    toast('Removed ' + fullName);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function scanGitHubNow(repoId) {
+  try {
+    toast('Scanning GitHub commits...');
+    const r = await api('/api/dashboard/github/scan-now', { method: 'POST', body: JSON.stringify(repoId ? { repoId } : {}) });
+    const errs = (r.results || []).filter((x) => x.error).map((x) => x.repo + ': ' + x.error);
+    if (errs.length) toast(errs[0], 'err');
+    else toast('Checked ' + r.checkedRepos + ' repo(s) · ' + r.newPushes + ' new push(es) · ' + r.generatedPosts + ' post(s) drafted');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function generateGitHubPost(eventId) {
+  try {
+    toast('Generating build-in-public post...');
+    await api('/api/dashboard/github/generate-post', { method: 'POST', body: JSON.stringify({ eventId }) });
+    toast('Generated post draft');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function copyGhDraft(eventId) {
+  const ta = document.getElementById('ghta-' + eventId);
+  if (!ta || !ta.value.trim()) return toast('Draft is empty', 'err');
+  try { await navigator.clipboard.writeText(ta.value.trim()); toast('Copied post to clipboard'); }
+  catch { toast('Select text in box to copy', 'err'); }
+}
+
+async function updateGhEvent(eventId, patch) {
+  const ta = document.getElementById('ghta-' + eventId);
+  const generatedPostText = ta ? ta.value.trim() : undefined;
+  try {
+    const res = await api('/api/dashboard/github/update-event', {
+      method: 'POST',
+      body: JSON.stringify({ eventId, generatedPostText, ...patch }),
+    });
+    toast(patch.sendToPostiz ? ('Sent to Postiz (' + patch.sendToPostiz + ')') : ('Updated status: ' + res.event.status));
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+/* ==================== TAB 6: CRM ==================== */
 function renderCrmTab() {
   const personalAcct = STATE.accounts.find((a) => a.accountType === 'personal') || STATE.accounts[0];
   const wlSet = new Set((personalAcct ? personalAcct.watchlist : []).map((h) => h.toLowerCase()));

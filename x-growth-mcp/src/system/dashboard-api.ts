@@ -35,6 +35,13 @@ import {
   generateThreeReplyOptions,
 } from './engagement.js';
 import {
+  generateBuildInPublicPost,
+  parseGitHubRepoInput,
+  pollAllGitHubRepos,
+  resolveGitHubToken,
+  resolveGitHubWebhookSecret,
+} from './github.js';
+import {
   applyWatchlistOptimization,
   buildClosedLoopOptimizationReport,
   recordFeedbackOutcome,
@@ -232,11 +239,15 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     });
   }
 
+  const githubRepos = store.listGitHubRepos(false);
+  const githubEvents = store.listGitHubPushEvents(40);
+  const mcpPublicBase = (process.env.X_GROWTH_PUBLIC_URL || 'https://xgrowth.ai-cdn.xyz').replace(/\/+$/, '');
+
   return {
     ok: true,
     server: {
       version: MCP_SERVER_VERSION,
-      tools: 28,
+      tools: 29,
       generatedAt: now.toISOString(),
       notificationsPaused: store.isNotificationsPaused(),
       autoDispatchEnabled: isAutoDispatchEnabled(),
@@ -290,6 +301,13 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
         examples: replyExamples,
       },
       livePromptPreviews,
+    },
+    github: {
+      webhookUrl: `${mcpPublicBase}/webhooks/github`,
+      tokenConfigured: Boolean(resolveGitHubToken(store)),
+      webhookSecretConfigured: Boolean(resolveGitHubWebhookSecret(store)),
+      repos: githubRepos,
+      events: githubEvents,
     },
   };
 }
@@ -921,6 +939,190 @@ export async function handleDashboardApiRequest(params: {
       const dryRun = Boolean(body.dryRun);
       const resOpt = applyWatchlistOptimization(store, handle, { dryRun });
       sendJson(res, 200, { ok: true, ...resOpt });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/save-settings') {
+      if (typeof body.githubToken === 'string') {
+        store.setSetting('github_token', body.githubToken.trim());
+      }
+      if (typeof body.webhookSecret === 'string') {
+        store.setSetting('github_webhook_secret', body.webhookSecret.trim());
+      }
+      sendJson(res, 200, {
+        ok: true,
+        tokenConfigured: Boolean(resolveGitHubToken(store)),
+        webhookSecretConfigured: Boolean(resolveGitHubWebhookSecret(store)),
+      });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/connect-repo') {
+      const rawRepo = String(body.repo ?? '').trim();
+      const { owner, repo } = parseGitHubRepoInput(rawRepo);
+      const saved = store.upsertGitHubRepo({
+        owner,
+        repo,
+        branch: typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : 'main',
+        projectName: typeof body.projectName === 'string' && body.projectName.trim() ? body.projectName.trim() : repo,
+        projectUrl: typeof body.projectUrl === 'string' && body.projectUrl.trim() ? body.projectUrl.trim() : null,
+        accountHandle: typeof body.accountHandle === 'string' && body.accountHandle.trim() ? body.accountHandle.trim() : 'samywalters',
+        campaignId: typeof body.campaignId === 'string' && body.campaignId.trim() ? body.campaignId.trim() : null,
+        minFilesChanged: Number(body.minFilesChanged) || 3,
+        minLinesChanged: Number(body.minLinesChanged) || 80,
+        minCommits: Number(body.minCommits) || 1,
+        autoPushPostizDraft: Boolean(body.autoPushPostizDraft),
+        enabled: body.enabled !== false,
+      });
+      sendJson(res, 200, { ok: true, repo: saved });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/toggle-repo') {
+      const id = String(body.id ?? '').trim();
+      const existing = store.getGitHubRepoById(id);
+      if (!existing) {
+        sendJson(res, 404, { ok: false, error: 'GitHub repo not found.' });
+        return true;
+      }
+      const updated = store.upsertGitHubRepo({
+        owner: existing.owner,
+        repo: existing.repo,
+        enabled: Boolean(body.enabled),
+      });
+      sendJson(res, 200, { ok: true, repo: updated });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/remove-repo') {
+      const id = String(body.id ?? '').trim();
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required.' });
+        return true;
+      }
+      const deleted = store.deleteGitHubRepo(id);
+      sendJson(res, 200, { ok: true, deleted });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/scan-now') {
+      const repoId = typeof body.repoId === 'string' && body.repoId.trim() ? body.repoId.trim() : undefined;
+      const result = await pollAllGitHubRepos({
+        store,
+        repoId,
+        getPostizClient: deps.getPostizClient,
+        getTelegramBot: deps.getTelegramBot,
+        getGeminiApiKey: deps.getGeminiApiKey,
+        geminiJson: deps.geminiJson,
+      });
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/generate-post') {
+      const eventId = String(body.eventId ?? '').trim();
+      const ev = store.getGitHubPushEvent(eventId);
+      if (!ev) {
+        sendJson(res, 404, { ok: false, error: 'GitHub push event not found.' });
+        return true;
+      }
+      const repo =
+        (ev.repoId ? store.getGitHubRepoById(ev.repoId) : null) ??
+        store.getGitHubRepoByFullName(ev.repoFullName) ?? {
+          fullName: ev.repoFullName,
+          projectName: ev.repoFullName.split('/')[1] ?? ev.repoFullName,
+          projectUrl: null,
+          branch: ev.branch,
+        };
+      const account =
+        store.getAccountByHandle(ev.accountHandle) ?? store.listAccounts()[0]!;
+      const draft = await generateBuildInPublicPost({
+        repo,
+        push: {
+          repoFullName: ev.repoFullName,
+          branch: ev.branch,
+          headSha: ev.headSha,
+          compareUrl: ev.compareUrl,
+          commitCount: ev.commitCount,
+          filesChanged: ev.filesChanged,
+          additions: ev.additions,
+          deletions: ev.deletions,
+          commitMessages: ev.commitMessages,
+          changedFiles: ev.changedFiles,
+        },
+        account,
+        store,
+        geminiApiKey: deps.getGeminiApiKey?.() ?? '',
+        geminiJson: deps.geminiJson,
+      });
+      const updated = store.updateGitHubPushEvent(ev.id, {
+        generatedPostText: draft.text,
+        isMajor: true,
+        status: 'draft_ready',
+      });
+      sendJson(res, 200, { ok: true, event: updated, auditStatus: draft.auditStatus });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/github/update-event') {
+      const eventId = String(body.eventId ?? '').trim();
+      const ev = store.getGitHubPushEvent(eventId);
+      if (!ev) {
+        sendJson(res, 404, { ok: false, error: 'GitHub push event not found.' });
+        return true;
+      }
+      const text = typeof body.generatedPostText === 'string' ? body.generatedPostText.trim() : ev.generatedPostText;
+      const sendMode = body.sendToPostiz === 'schedule' ? 'schedule' : body.sendToPostiz === 'draft' ? 'draft' : null;
+
+      if (sendMode) {
+        if (!text) {
+          sendJson(res, 400, { ok: false, error: 'Post text is empty.' });
+          return true;
+        }
+        const postiz = deps.getPostizClient?.();
+        const acct = store.getAccountByHandle(ev.accountHandle);
+        if (!postiz || !acct?.connectedIntegrationId) {
+          sendJson(res, 400, { ok: false, error: `Postiz integration not linked for @${ev.accountHandle}.` });
+          return true;
+        }
+        const audit = auditXDraft(text, 'standard');
+        if (audit.status === 'FAIL') {
+          sendJson(res, 400, { ok: false, error: `Post failed audit: ${audit.blockers.join('; ')}` });
+          return true;
+        }
+        const dateIso =
+          (typeof body.scheduledAt === 'string' && body.scheduledAt.trim()) ||
+          (sendMode === 'schedule'
+            ? ((await postiz.findNextSlot(acct.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString())
+            : new Date(Date.now() + 86_400_000).toISOString());
+        const created = await postiz.createXPost({
+          integrationId: acct.connectedIntegrationId,
+          content: text,
+          type: sendMode,
+          dateIso,
+        });
+        const updated = store.updateGitHubPushEvent(ev.id, {
+          generatedPostText: text,
+          postizPostId: created.postId || 'created',
+          status: sendMode === 'schedule' ? 'scheduled' : 'draft_ready',
+        });
+        sendJson(res, 200, { ok: true, event: updated, postizPostId: created.postId });
+        return true;
+      }
+
+      const status =
+        body.status === 'draft_ready' ||
+        body.status === 'scheduled' ||
+        body.status === 'posted' ||
+        body.status === 'ignored' ||
+        body.status === 'skipped'
+          ? body.status
+          : ev.status;
+      const updated = store.updateGitHubPushEvent(ev.id, {
+        generatedPostText: text,
+        status,
+      });
+      sendJson(res, 200, { ok: true, event: updated });
       return true;
     }
 

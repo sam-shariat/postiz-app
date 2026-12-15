@@ -1714,6 +1714,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             'off_topic',
             'too_ai_or_wrong_tone',
             'low_value_author',
+            'non_english',
             'already_covered',
             'too_late_stale',
             'not_worth_replying',

@@ -10,7 +10,7 @@ import type {
   VoiceReplyPosture,
   VoiceStyleSettings,
 } from './db.js';
-import { harvestAccountTimelineViaBrowser } from './browser-harvester.js';
+import { harvestAccountTimelineViaBrowser, type BrowserHarvestProgress } from './browser-harvester.js';
 import type { XDataProvider } from './provider.js';
 import { hashVectorText, type PgVectorStore } from './vectors.js';
 import { embedTextsWithVertex, resolveVertexConfig, type VertexConfig } from './vertex.js';
@@ -699,11 +699,14 @@ export async function ingestAccountCorpusFromBrowser(params: {
   corpusRole?: AccountCorpusRole;
   maxPosts?: number;
   includeReplies?: boolean;
+  maxScrollStepsPerTab?: number;
+  onProgress?: (progress: BrowserHarvestProgress) => void;
   vectorStore?: PgVectorStore | null;
   vertexConfig?: VertexConfig;
 }): Promise<
   IngestCorpusResult & {
     graphqlResponsesCaptured: number;
+    skippedRetweetsCount: number;
     scrollStepsExecuted: number;
     urlsVisited: string[];
   }
@@ -718,6 +721,8 @@ export async function ingestAccountCorpusFromBrowser(params: {
     handle: targetClean,
     includeReplies: params.includeReplies,
     maxPosts: params.maxPosts ?? 500,
+    maxScrollStepsPerTab: params.maxScrollStepsPerTab,
+    onProgress: params.onProgress,
   });
   const ingested = await ingestTweetsIntoCorpus({
     store: params.store,
@@ -732,6 +737,7 @@ export async function ingestAccountCorpusFromBrowser(params: {
   return {
     ...ingested,
     graphqlResponsesCaptured: harvested.graphqlResponsesCaptured,
+    skippedRetweetsCount: harvested.skippedRetweetsCount,
     scrollStepsExecuted: harvested.scrollStepsExecuted,
     urlsVisited: harvested.urlsVisited,
   };

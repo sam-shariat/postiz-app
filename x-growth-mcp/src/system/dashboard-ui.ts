@@ -466,6 +466,8 @@ let PLAYBOOK_DRAFTS = null;
 let SHOW_NEW_PLAYBOOK = false;
 let OVERLAP_RESULT = null;
 let VOICE_RAG_PREVIEW = null;
+let BR_HARVEST_JOB = (STATE && STATE.browserHarvestJob) || null;
+let BR_POLL_TIMER = null;
 const VOICE_MIX_DRAFTS = {};
 const DRAFT_STATE = {};
 const EXPANDED_POSTS = {};
@@ -801,7 +803,8 @@ function renderConversationsTab(kind) {
         <option value="all" \${actionFilter === 'all' ? 'selected' : ''}>All Actions</option>
         <option value="reply" \${actionFilter === 'reply' ? 'selected' : ''}>Reply</option>
         <option value="quote_tweet" \${actionFilter === 'quote_tweet' ? 'selected' : ''}>Quote Tweet</option>
-      </select>\` : ''}
+      </select>
+      <button class="xs ghost" onclick="purgeNonEnglishOutbound()" title="Skip any open non-English posts from queue">Clean Non-English</button>\` : ''}
       <input type="text" placeholder="Search author, topic, keywords..." value="\${esc(search)}"
         oninput="FILTERS.\${isInbound ? 'inboundSearch' : 'outboundSearch'}=this.value; renderCurrentTab();" style="min-width:220px;flex:1;" />
       <span class="muted">\${filtered.length} shown</span>
@@ -890,6 +893,7 @@ function renderConversationsTab(kind) {
                   ['off_topic', 'Off-topic'],
                   ['too_ai_or_wrong_tone', 'Too AI / wrong tone'],
                   ['low_value_author', 'Low-value / bait author'],
+                  ['non_english', 'Non-English'],
                   ['already_covered', 'Already covered'],
                   ['too_late_stale', 'Too stale'],
                   ['not_worth_replying', 'Nothing additive'],
@@ -2453,13 +2457,14 @@ function renderLearningTab() {
         </div>
         <div class="subcard">
           <div class="kpi-label" style="margin-bottom:6px;">Harvest Full Timeline via VM Chromium</div>
-          <div class="muted" style="margin-bottom:8px;">Scrolls main timeline + <code>/with_replies</code> and auto-indexes new posts into 768d <code>pgvector</code>.</div>
+          <div class="muted" style="margin-bottom:8px;">Scrolls main timeline + <code>/with_replies</code>, captures X GraphQL feeds + auto-indexes into 768d <code>pgvector</code>.</div>
           <div class="row" style="margin-bottom:8px;">
             <input type="text" id="brHarvestHandle" value="samywalters" placeholder="@handle to harvest" style="flex:1;min-width:140px;" />
             <select id="brHarvestRole"><option value="own">Own Account</option><option value="reference">Reference Voice</option></select>
             <input type="number" id="brHarvestMax" value="500" min="50" max="1000" style="width:85px;" />
-            <button class="sm primary" id="btnBrHarvest" onclick="runBrowserCorpusHarvest()">Harvest via VM Browser</button>
+            <button class="sm primary" id="btnBrHarvest" onclick="runBrowserCorpusHarvest()" \${BR_HARVEST_JOB && BR_HARVEST_JOB.status === 'running' ? 'disabled' : ''}>\${BR_HARVEST_JOB && BR_HARVEST_JOB.status === 'running' ? 'Scrolling X...' : 'Harvest via VM Browser'}</button>
           </div>
+          <div id="brProgressBox">\${renderBrowserProgressInner()}</div>
           <details>
             <summary class="muted" style="cursor:pointer;font-size:12px;">Or attempt 1-time X username/password login inside VM</summary>
             <div class="row" style="margin-top:8px;">
@@ -2633,26 +2638,78 @@ async function attemptBrowserLogin() {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+function renderBrowserProgressInner() {
+  const j = BR_HARVEST_JOB || (STATE && STATE.browserHarvestJob);
+  if (!j) return '';
+  const pct = j.status === 'done'
+    ? 100
+    : Math.min(95, Math.max(5, Math.round((j.capturedCount / Math.max(1, j.maxPosts || 500)) * 100)));
+  const pillCls = j.status === 'done' ? 'ok' : j.status === 'error' ? 'danger' : 'lime';
+  return '<div class="subcard" style="margin-bottom:10px;border-color:rgba(216,255,64,.25);">'
+    + '<div class="row between" style="margin-bottom:6px;">'
+    + '<span><strong>' + esc(j.handle) + '</strong> · <span class="pill ' + pillCls + '">' + esc(j.stage) + '</span></span>'
+    + '<span class="mono">' + j.capturedCount + ' captured · ' + j.graphqlResponsesCaptured + ' GraphQL feeds · ' + j.skippedRetweetsCount + ' reposts skipped</span>'
+    + '</div>'
+    + '<div class="meter ' + (j.status === 'error' ? 'danger' : j.status === 'done' ? 'jade' : '') + '"><div style="width:' + pct + '%"></div></div>'
+    + (j.status === 'done'
+      ? '<div style="margin-top:6px;color:var(--jade);font-size:12px;">✓ Done: +' + j.insertedCount + ' new (' + j.updatedCount + ' refreshed) · ' + j.originalsCount + ' orig / ' + j.repliesCount + ' replies · ' + j.vectorsIndexedCount + ' vectors indexed</div>'
+      : j.error
+        ? '<div style="margin-top:6px;color:var(--red);font-size:12px;">' + esc(j.error) + '</div>'
+        : '<div class="muted" style="margin-top:5px;">Step ' + j.scrollStep + '/' + j.maxSteps + ' · ' + esc(j.currentUrl || '') + '</div>')
+    + (j.logs && j.logs.length
+      ? '<pre class="prompt-view" style="margin-top:8px;max-height:110px;font-size:11px;padding:8px;">' + esc(j.logs.slice(-6).join('\\n')) + '</pre>'
+      : '')
+    + '</div>';
+}
+
+function startBrowserHarvestPolling() {
+  if (typeof clearInterval === 'function' && BR_POLL_TIMER) clearInterval(BR_POLL_TIMER);
+  BR_POLL_TIMER = setInterval(async () => {
+    try {
+      const r = await api('/api/dashboard/browser/ingest-status');
+      if (r && r.job) {
+        BR_HARVEST_JOB = r.job;
+        const box = document.getElementById('brProgressBox');
+        if (box) box.innerHTML = renderBrowserProgressInner();
+        if (r.job.status !== 'running') {
+          if (typeof clearInterval === 'function' && BR_POLL_TIMER) { clearInterval(BR_POLL_TIMER); BR_POLL_TIMER = null; }
+          toast(r.job.status === 'done'
+            ? (r.job.handle + ': +' + r.job.insertedCount + ' new (' + r.job.graphqlResponsesCaptured + ' GraphQL batches)')
+            : (r.job.error || 'Harvest failed'), r.job.status === 'done' ? 'ok' : 'err');
+          await loadState();
+        }
+      }
+    } catch {}
+  }, 1500);
+}
+
 async function runBrowserCorpusHarvest() {
   const handle = document.getElementById('brHarvestHandle').value.trim();
   const corpusRole = document.getElementById('brHarvestRole').value;
   const maxPosts = Number(document.getElementById('brHarvestMax').value) || 500;
   if (!handle) return toast('Enter an X handle first', 'err');
-  const btn = document.getElementById('btnBrHarvest');
-  if (btn) { btn.disabled = true; btn.textContent = 'Scrolling X...'; }
-  toast('VM Chromium scrolling @' + handle.replace(/^@/, '') + ' timeline & /with_replies (30-60s)...');
   try {
     const r = await api('/api/dashboard/browser/ingest-corpus', {
       method: 'POST',
       body: JSON.stringify({ handle, corpusRole, maxPosts, includeReplies: true }),
     });
-    toast(r.handle + ': +' + r.insertedCount + ' new (' + r.updatedCount + ' refreshed, ' + r.graphqlResponsesCaptured + ' GraphQL batches) · ' + r.originalsCount + ' orig / ' + r.repliesCount + ' replies');
-    await loadState();
+    if (r && r.job) {
+      BR_HARVEST_JOB = r.job;
+      renderCurrentTab();
+      startBrowserHarvestPolling();
+      toast('Started VM Chromium harvest for ' + r.job.handle + ' — live progress below');
+    }
   } catch (err) {
     toast(err.message, 'err');
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Harvest via VM Browser'; }
   }
+}
+
+async function purgeNonEnglishOutbound() {
+  try {
+    const r = await api('/api/dashboard/outbound/purge-non-english', { method: 'POST', body: '{}' });
+    toast('Filtered ' + r.purgedCount + ' non-English open post(s) from queue');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 /* ==================== TAB 6: DISPATCH & OPTIMIZER ==================== */

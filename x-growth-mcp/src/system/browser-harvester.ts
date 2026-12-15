@@ -520,10 +520,21 @@ export async function attemptXBrowserCredentialLogin(params: {
   }
 }
 
+export interface BrowserHarvestProgress {
+  stage: 'opening_profile' | 'scrolling_timeline' | 'scrolling_replies' | 'indexing_vectors' | 'done' | 'error';
+  currentUrl: string;
+  scrollStep: number;
+  maxSteps: number;
+  capturedCount: number;
+  graphqlResponsesCaptured: number;
+  skippedRetweetsCount: number;
+  message: string;
+}
+
 /**
  * Scrolls `https://x.com/<handle>` and `https://x.com/<handle>/with_replies` inside headless VM Chromium
- * while intercepting X's live GraphQL (`UserTweets` / `UserTweetsAndReplies`) JSON responses + DOM fallback,
- * capturing hundreds of historical posts & replies that X Search hides or truncates.
+ * while intercepting X's live GraphQL (`UserTweets`, `UserRepliesTimeline`, `UserTweetsAndReplies`, etc.)
+ * JSON responses + DOM fallback, capturing hundreds of historical posts & replies that X Search hides or truncates.
  */
 export async function harvestAccountTimelineViaBrowser(params: {
   store: GrowthStore;
@@ -532,9 +543,11 @@ export async function harvestAccountTimelineViaBrowser(params: {
   includeReplies?: boolean;
   maxPosts?: number;
   maxScrollStepsPerTab?: number;
+  onProgress?: (progress: BrowserHarvestProgress) => void;
 }): Promise<{
   tweets: XTweet[];
   graphqlResponsesCaptured: number;
+  skippedRetweetsCount: number;
   scrollStepsExecuted: number;
   urlsVisited: string[];
 }> {
@@ -560,23 +573,40 @@ export async function harvestAccountTimelineViaBrowser(params: {
   }
 
   const maxPosts = Math.min(1000, Math.max(20, Math.round(params.maxPosts ?? 500)));
-  const maxSteps = Math.min(90, Math.max(8, Math.round(params.maxScrollStepsPerTab ?? 45)));
+  const maxSteps = Math.min(120, Math.max(10, Math.round(params.maxScrollStepsPerTab ?? 80)));
   const includeReplies = params.includeReplies !== false;
 
   const { browser, context } = await launchXBrowserContext(session.cookies);
   const collected = new Map<string, XTweet>();
+  const pendingParses: Array<Promise<void>> = [];
   let graphqlResponsesCaptured = 0;
+  let skippedRetweetsCount = 0;
   let scrollStepsExecuted = 0;
   const urlsVisited: string[] = [];
+
+  const emit = (stage: BrowserHarvestProgress['stage'], currentUrl: string, scrollStep: number, message: string) => {
+    console.error(`[x-growth-browser] @${clean} [${stage}] step=${scrollStep}/${maxSteps} captured=${collected.size} gql=${graphqlResponsesCaptured} — ${message}`);
+    params.onProgress?.({
+      stage,
+      currentUrl,
+      scrollStep,
+      maxSteps,
+      capturedCount: collected.size,
+      graphqlResponsesCaptured,
+      skippedRetweetsCount,
+      message,
+    });
+  };
 
   try {
     const page = await context.newPage();
 
     page.on('response', (res) => {
       const url = res.url();
-      if (!/\/i\/api\/graphql\/.*\/(UserTweets|UserTweetsAndReplies|UserMedia)/i.test(url)) return;
+      // Match all X GraphQL endpoints (handles UserTweets, UserRepliesTimeline, UserTweetsAndReplies, etc.)
+      if (!/\/i\/api\/graphql\//i.test(url)) return;
       if (res.status() !== 200) return;
-      void res
+      const job = res
         .json()
         .then((json: unknown) => {
           const parsed = extractTweetsFromGraphQlPayload(json, { targetAuthorFilter: clean });
@@ -584,33 +614,46 @@ export async function harvestAccountTimelineViaBrowser(params: {
             graphqlResponsesCaptured += 1;
             for (const t of parsed) collected.set(t.id, t);
           }
+          // Count skipped reposts authored on timeline so progress clearly reflects header post totals
+          try {
+            const rawStr = JSON.stringify(json);
+            const rtMatches = rawStr.match(/"retweeted_status_result"/g);
+            if (rtMatches && parsed.length > 0) {
+              skippedRetweetsCount += Math.max(0, rtMatches.length);
+            }
+          } catch {}
         })
         .catch(() => {});
+      pendingParses.push(job);
     });
 
-    const tabs = [`https://x.com/${clean}`];
+    const tabs: Array<{ url: string; stage: BrowserHarvestProgress['stage'] }> = [
+      { url: `https://x.com/${clean}`, stage: 'scrolling_timeline' },
+    ];
     if (includeReplies) {
-      tabs.push(`https://x.com/${clean}/with_replies`);
+      tabs.push({ url: `https://x.com/${clean}/with_replies`, stage: 'scrolling_replies' });
     }
 
-    for (const tabUrl of tabs) {
+    for (const tab of tabs) {
       if (collected.size >= maxPosts) break;
-      urlsVisited.push(tabUrl);
-      await page.goto(tabUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await page.waitForTimeout(2_800);
+      urlsVisited.push(tab.url);
+      emit('opening_profile', tab.url, 0, `Opening ${tab.url}...`);
+      await page.goto(tab.url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await page.waitForTimeout(3_000);
 
       if (/\/i\/flow\/login|\/login/i.test(page.url())) {
         throw new Error(
-          `X redirected to login while visiting ${tabUrl}. Your auth_token/ct0 session cookies may have expired.`,
+          `X redirected to login while visiting ${tab.url}. Your auth_token/ct0 session cookies may have expired.`,
         );
       }
 
       let staleRounds = 0;
       for (let step = 0; step < maxSteps; step++) {
         if (collected.size >= maxPosts) break;
+        await Promise.allSettled(pendingParses.splice(0, pendingParses.length));
         const prevCount = collected.size;
 
-        // DOM fallback sweep in case older cards already rendered before listener attached
+        // DOM fallback ONLY populates tweets missing from GraphQL (never overwrites full GraphQL metadata)
         const domCards = await page
           .evaluate((targetHandle: string) => {
             const out: Array<{
@@ -673,20 +716,33 @@ export async function harvestAccountTimelineViaBrowser(params: {
         }
 
         scrollStepsExecuted += 1;
-        await page.evaluate(() => {
-          window.scrollBy(0, 1250);
-        });
-        await page.waitForTimeout(950 + (step % 3) * 200);
+        await page.evaluate((round: number) => {
+          // Occasional tiny nudge up on stalled virtualizer triggers lazy load of older timeline pages
+          if (round === 3 || round === 6) {
+            window.scrollBy(0, -600);
+          }
+          window.scrollTo(0, document.documentElement.scrollHeight);
+        }, staleRounds);
+        await page.waitForTimeout(1_450 + (step % 3) * 200);
+        await Promise.allSettled(pendingParses.splice(0, pendingParses.length));
+
+        emit(
+          tab.stage,
+          tab.url,
+          step + 1,
+          `Scrolled ${tab.url.endsWith('with_replies') ? 'Replies tab' : 'Main timeline'} (step ${step + 1}/${maxSteps}, captured ${collected.size})`,
+        );
 
         if (collected.size === prevCount) {
           staleRounds += 1;
-          if (staleRounds >= 7) break;
+          if (staleRounds >= 9) break;
         } else {
           staleRounds = 0;
         }
       }
     }
 
+    await Promise.allSettled(pendingParses);
     session.verifiedUsername = clean;
     session.lastError = null;
     session.updatedAt = new Date().toISOString();
@@ -695,6 +751,7 @@ export async function harvestAccountTimelineViaBrowser(params: {
     return {
       tweets: [...collected.values()].sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, maxPosts),
       graphqlResponsesCaptured,
+      skippedRetweetsCount,
       scrollStepsExecuted,
       urlsVisited,
     };

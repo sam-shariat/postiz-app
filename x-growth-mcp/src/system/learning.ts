@@ -11,6 +11,7 @@ export const SKIP_REASON_LABELS: Record<SkipReasonCode, string> = {
   off_topic: 'Off-topic / wrong niche',
   too_ai_or_wrong_tone: 'Draft too AI / wrong tone',
   low_value_author: 'Low-value / bait / bot author',
+  non_english: 'Non-English post',
   already_covered: 'Already covered this angle',
   too_late_stale: 'Thread moved on / stale',
   not_worth_replying: 'Nothing additive to say',

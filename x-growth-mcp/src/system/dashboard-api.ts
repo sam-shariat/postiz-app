@@ -60,6 +60,7 @@ import {
   discoverOutboundOpportunities,
   extractPostArgument,
   generateThreeReplyOptions,
+  purgeNonAllowedLanguageConversations,
 } from './engagement.js';
 import {
   buildGitHubPostPrompt,
@@ -89,6 +90,32 @@ import {
 } from './watchlist-sync.js';
 
 export const DASHBOARD_COOKIE_NAME = 'xgrowth_dash_session';
+
+export interface BrowserHarvestJobState {
+  jobId: string;
+  handle: string;
+  status: 'running' | 'done' | 'error';
+  stage: string;
+  currentUrl: string;
+  scrollStep: number;
+  maxSteps: number;
+  maxPosts: number;
+  capturedCount: number;
+  graphqlResponsesCaptured: number;
+  skippedRetweetsCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  originalsCount: number;
+  repliesCount: number;
+  quotesCount: number;
+  vectorsIndexedCount: number;
+  startedAt: string;
+  finishedAt: string | null;
+  error: string | null;
+  logs: string[];
+}
+
+let LATEST_BROWSER_HARVEST_JOB: BrowserHarvestJobState | null = null;
 
 const VALID_CONV_STATUSES = new Set<ConversationStatus>([
   'new',
@@ -390,6 +417,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       lastAnalyzedAt: a.voiceProfile.lastAnalyzedAt ?? null,
     })),
     browserSessions: accounts.map((a) => getXBrowserSessionStatus(store, a.handle)),
+    browserHarvestJob: LATEST_BROWSER_HARVEST_JOB,
     cursors,
     notifications,
     inbound,
@@ -535,6 +563,11 @@ export async function handleDashboardApiRequest(params: {
       });
       const person = handle ? store.getPerson(handle) : null;
       sendJson(res, 200, { ok: true, turns, person });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/ingest-status' && method === 'GET') {
+      sendJson(res, 200, { ok: true, job: LATEST_BROWSER_HARVEST_JOB });
       return true;
     }
 
@@ -1597,6 +1630,12 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/outbound/purge-non-english') {
+      const result = purgeNonAllowedLanguageConversations(store);
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/browser/ingest-corpus') {
       const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
       if (!handle) {
@@ -1606,15 +1645,97 @@ export async function handleDashboardApiRequest(params: {
       const maxPosts = Math.min(1000, Math.max(20, Number(body.maxPosts) || 500));
       const includeReplies = body.includeReplies !== false;
       const corpusRole: AccountCorpusRole = body.corpusRole === 'reference' ? 'reference' : 'own';
-      const result = await ingestAccountCorpusFromBrowser({
+      const waitSync = body.wait === true;
+
+      if (LATEST_BROWSER_HARVEST_JOB && LATEST_BROWSER_HARVEST_JOB.status === 'running') {
+        sendJson(res, 200, { ok: true, alreadyRunning: true, job: LATEST_BROWSER_HARVEST_JOB });
+        return true;
+      }
+
+      const job: BrowserHarvestJobState = {
+        jobId: `brjob_${Date.now()}`,
+        handle: `@${handle}`,
+        status: 'running',
+        stage: 'opening_profile',
+        currentUrl: `https://x.com/${handle}`,
+        scrollStep: 0,
+        maxSteps: 80,
+        maxPosts,
+        capturedCount: 0,
+        graphqlResponsesCaptured: 0,
+        skippedRetweetsCount: 0,
+        insertedCount: 0,
+        updatedCount: 0,
+        originalsCount: 0,
+        repliesCount: 0,
+        quotesCount: 0,
+        vectorsIndexedCount: 0,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        error: null,
+        logs: [`[${new Date().toISOString().slice(11, 19)}] Starting VM Chromium harvest for @${handle} (target ${maxPosts})...`],
+      };
+      LATEST_BROWSER_HARVEST_JOB = job;
+
+      const appendLog = (msg: string) => {
+        job.logs.push(`[${new Date().toISOString().slice(11, 19)}] ${msg}`);
+        if (job.logs.length > 25) job.logs.shift();
+      };
+
+      const runPromise = ingestAccountCorpusFromBrowser({
         store,
         handle,
         corpusRole,
         maxPosts,
         includeReplies,
         vectorStore: deps.vectorStore,
-      });
-      sendJson(res, 200, { ok: true, ...result });
+        onProgress: (p) => {
+          job.stage = p.stage;
+          job.currentUrl = p.currentUrl;
+          job.scrollStep = p.scrollStep;
+          job.maxSteps = p.maxSteps;
+          job.capturedCount = p.capturedCount;
+          job.graphqlResponsesCaptured = p.graphqlResponsesCaptured;
+          job.skippedRetweetsCount = p.skippedRetweetsCount;
+          appendLog(p.message);
+        },
+      })
+        .then((result) => {
+          job.status = 'done';
+          job.stage = 'done';
+          job.capturedCount = result.fetchedCount;
+          job.graphqlResponsesCaptured = result.graphqlResponsesCaptured;
+          job.skippedRetweetsCount = result.skippedRetweetsCount;
+          job.insertedCount = result.insertedCount;
+          job.updatedCount = result.updatedCount;
+          job.originalsCount = result.originalsCount;
+          job.repliesCount = result.repliesCount;
+          job.quotesCount = result.quotesCount;
+          job.vectorsIndexedCount = result.vectorsIndexedCount;
+          job.finishedAt = new Date().toISOString();
+          appendLog(
+            `Complete: +${result.insertedCount} new (${result.updatedCount} refreshed) · ${result.originalsCount} orig / ${result.repliesCount} replies · ${result.vectorsIndexedCount} vectors indexed.`,
+          );
+          return result;
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          job.status = 'error';
+          job.stage = 'error';
+          job.error = msg;
+          job.finishedAt = new Date().toISOString();
+          appendLog(`Error: ${msg}`);
+          throw err;
+        });
+
+      if (!waitSync) {
+        void runPromise.catch(() => {});
+        sendJson(res, 200, { ok: true, started: true, job });
+        return true;
+      }
+
+      const result = await runPromise;
+      sendJson(res, 200, { ok: true, ...result, job });
       return true;
     }
 

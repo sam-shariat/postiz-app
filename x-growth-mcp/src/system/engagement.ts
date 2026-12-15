@@ -85,7 +85,7 @@ function clamp01(n: number): number {
 }
 
 const NON_LATIN_SCRIPT_REGEX =
-  /[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+  /[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF¿¡]/;
 const TURKISH_CHAR_REGEX = /[ğĞşŞıİçÇöÖüÜ]/g;
 const NON_ENGLISH_LATIN_STOPWORDS = new Set([
   'los', 'las', 'del', 'que', 'para', 'por', 'una', 'unos', 'unas', 'con', 'como', 'pero',
@@ -160,6 +160,38 @@ export function buildSearchLanguageSuffix(allowedLanguages: string[] = ['en']): 
   if (codes.length === 0) return ' lang:en';
   if (codes.length === 1) return ` lang:${codes[0]}`;
   return ` (${codes.map((c) => `lang:${c}`).join(' OR ')})`;
+}
+
+/**
+ * Purges / marks as skipped any existing open outbound conversations (`new`, `saved`, `remind_later`)
+ * whose text violates the currently configured `allowedLanguages` (e.g. stale Spanish posts queued before Phase 3.5).
+ */
+export function purgeNonAllowedLanguageConversations(store: GrowthStore): {
+  checkedCount: number;
+  purgedCount: number;
+  purgedIds: string[];
+} {
+  const allowedLangs = store.getCustomPromptConfig().allowedLanguages ?? ['en'];
+  const open = store.listConversations({
+    conversationType: 'outbound',
+    status: ['new', 'saved', 'remind_later'],
+    limit: 500,
+  });
+  const purgedIds: string[] = [];
+  for (const conv of open) {
+    if (!matchesAllowedLanguages(conv.originalPostText, allowedLangs)) {
+      store.updateConversationStatus(conv.id, 'skipped', {
+        skipReasonCode: 'non_english',
+        skipNote: `Filtered by allowedLanguages (${allowedLangs.join(',')})`,
+      });
+      purgedIds.push(conv.id);
+    }
+  }
+  return {
+    checkedCount: open.length,
+    purgedCount: purgedIds.length,
+    purgedIds,
+  };
 }
 
 /**

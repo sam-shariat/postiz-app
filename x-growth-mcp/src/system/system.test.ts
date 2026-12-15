@@ -97,6 +97,7 @@ import {
   extractPostArgument,
   generateThreeReplyOptions,
   matchesAllowedLanguages,
+  purgeNonAllowedLanguageConversations,
   scanInboundInteractions,
   scoreOutboundCandidate,
   validateReplySpecificity,
@@ -2714,7 +2715,21 @@ describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Histori
       assert.equal(matchesAllowedLanguages('Yapay zeka ajanları için Base ağında akıllı cüzdanlar nasıl çalışıyor?', ['en']), false);
       assert.equal(matchesAllowedLanguages('これは暗号資産ウォレットとAIエージェントの未来です', ['en']), false);
       assert.equal(matchesAllowedLanguages('El futuro de los monederos inteligentes en Base para agentes', ['en']), false);
+      assert.equal(matchesAllowedLanguages('¿Quieres empezar a crear en Base? - Builders: construye con stablecoins', ['en']), false);
       assert.equal(matchesAllowedLanguages('El futuro de los monederos en Base', ['all']), true);
+      const acctLang = store.upsertAccount({ handle: 'samywalters', accountType: 'personal' });
+      const badConv = store.upsertConversation({
+        socialAccountId: acctLang.id,
+        sourcePostId: 'es_stale_1',
+        authorHandle: 'acidlazzer',
+        originalPostUrl: 'https://x.com/acidlazzer/status/es_stale_1',
+        originalPostText: '¿Quieres empezar a crear en Base?\n\n- Builders: construye con stablecoins',
+        conversationType: 'outbound',
+        relevanceScore: 70,
+      }).record;
+      const purged = purgeNonAllowedLanguageConversations(store);
+      assert.equal(purged.purgedCount, 1);
+      assert.equal(store.getConversation(badConv.id)?.status, 'skipped');
       assert.equal(buildSearchLanguageSuffix(['en']), ' lang:en');
       assert.equal(buildSearchLanguageSuffix(['all']), '');
 

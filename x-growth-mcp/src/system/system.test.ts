@@ -17,6 +17,14 @@ import {
 } from './github.js';
 import { harvestGoodXReplies } from './reply-patterns.js';
 import {
+  generatePlaybookPostOptions,
+  syncPlaybookWatchlistToAccounts,
+} from './playbooks.js';
+import {
+  syncWatchlistFromEngagements,
+  syncWatchlistFromLikes,
+} from './watchlist-sync.js';
+import {
   createCustomCampaign,
   createThirtyDayCampaign,
   scheduleApprovedPostsInPostiz,
@@ -1486,7 +1494,7 @@ describe('Interactive Command Center Dashboard & API', () => {
         accounts: Array<{ handle: string }>;
       };
       assert.equal(state.ok, true);
-      assert.equal(state.server.tools, 29);
+      assert.equal(state.server.tools, 30);
       assert.equal(state.accounts.length, 2);
 
       // 4. Pause toggle
@@ -1868,6 +1876,109 @@ describe('GitHub Build-in-Public Major Push Detector, Webhook, and Polling', () 
       assert.equal(store.listGitHubPushEvents(10).length, 2);
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      store.close();
+    }
+  });
+});
+
+describe('Liked/Engaged Watchlist Auto-Sync, Dynamic Ecosystem Playbooks, and Custom Prompt Overrides', () => {
+  it('auto-adds authors liked >=2 times via X API v2 and engaged >=2 times via Apify, plus runs Base Builders playbook & dynamic prompt overrides', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      // 1. Default Base Builders playbook seeded automatically
+      const basePb = store.getPlaybookBySlug('base');
+      assert.ok(basePb);
+      assert.ok(basePb.mentionHandles.includes('@base'));
+      assert.ok(basePb.communityWatchlist.includes('jessepollak'));
+
+      // Sync Base Builders watchlist into accounts
+      const syncedPb = syncPlaybookWatchlistToAccounts(store, basePb.id);
+      assert.ok(syncedPb.accountsUpdated.includes('@samywalters'));
+      assert.ok(store.getAccountByHandle('samywalters')!.watchlist.includes('jessepollak'));
+
+      // Generate Base Builders post options
+      const acct = store.getAccountByHandle('samywalters')!;
+      const drafts = await generatePlaybookPostOptions({
+        store,
+        playbook: basePb,
+        account: acct,
+        topic: 'launching BaseTree ENS profiles on Base',
+      });
+      assert.equal(drafts.length, 3);
+      assert.ok(drafts[0]!.text.includes('@base'));
+
+      // 2. Dynamic full prompt override works with {{placeholders}}
+      store.setCustomPromptConfig({
+        customReplyPromptOverride: 'CUSTOM_OVERRIDE for {{account_handle}} replying to {{target_post}} (max {{max_chars}})',
+      });
+      const sampleTweet = makeTweet({ id: '9001', authorHandle: 'jessepollak', text: 'Base smart wallets just hit a new milestone.' });
+      const compiled = buildReplyGenerationPrompt({
+        tweet: sampleTweet,
+        account: acct,
+        arg: extractPostArgument(sampleTweet.text),
+        store,
+      });
+      assert.ok(compiled.startsWith('CUSTOM_OVERRIDE for @samywalters replying to Base smart wallets'));
+
+      // 3. Official X API v2 Liked-Posts Watchlist Sync (threshold >= 2 likes)
+      const mockXFetch = (async (input: string | URL) => {
+        const u = String(input);
+        if (u.endsWith('/2/users/me')) {
+          return new Response(JSON.stringify({ data: { id: '42', username: 'samywalters' } }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 't1', author_id: 'u_hot' },
+              { id: 't2', author_id: 'u_hot' },
+              { id: 't3', author_id: 'u_once' },
+            ],
+            includes: {
+              users: [
+                { id: 'u_hot', username: 'base_builder_fan', name: 'Base Fan', public_metrics: { followers_count: 14000 } },
+                { id: 'u_once', username: 'one_like_only', name: 'Once', public_metrics: { followers_count: 5000 } },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const likedRes = await syncWatchlistFromLikes({
+        store,
+        handle: 'samywalters',
+        minLikes: 2,
+        accessToken: 'test-oauth2-token',
+        fetchImpl: mockXFetch,
+      });
+      assert.equal(likedRes.scannedItems, 3);
+      assert.deepEqual(likedRes.addedHandles, ['@base_builder_fan']);
+      assert.ok(store.getAccountByHandle('samywalters')!.watchlist.includes('base_builder_fan'));
+      assert.ok(!store.getAccountByHandle('samywalters')!.watchlist.includes('one_like_only'));
+      assert.equal(store.getPerson('base_builder_fan')?.warmthTier, 'warm');
+
+      // 4. $0 Apify Engagement Sync (replies/quotes >= 2 times)
+      const mockProv: XDataProvider = {
+        name: 'mock',
+        searchTweets: async () => [
+          makeTweet({ id: 'e1', authorHandle: 'samywalters', text: '@ai_shipper nice setup', isReply: true, inReplyToHandle: 'ai_shipper' }),
+          makeTweet({ id: 'e2', authorHandle: 'samywalters', text: '@ai_shipper agreed on latency', isReply: true, inReplyToHandle: 'ai_shipper' }),
+          makeTweet({ id: 'e3', authorHandle: 'samywalters', text: '@once_replied cool', isReply: true, inReplyToHandle: 'once_replied' }),
+        ],
+        fetchInboundInteractions: async () => [],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async () => [],
+      };
+      const engRes = await syncWatchlistFromEngagements({
+        store,
+        provider: mockProv,
+        handle: 'samywalters',
+        minInteractions: 2,
+      });
+      assert.equal(engRes.estimatedApiCostUsd, 0);
+      assert.deepEqual(engRes.addedHandles, ['@ai_shipper']);
+      assert.ok(store.getAccountByHandle('samywalters')!.watchlist.includes('ai_shipper'));
+    } finally {
       store.close();
     }
   });

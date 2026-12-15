@@ -35,6 +35,7 @@ import {
   generateThreeReplyOptions,
 } from './engagement.js';
 import {
+  buildGitHubPostPrompt,
   generateBuildInPublicPost,
   parseGitHubRepoInput,
   pollAllGitHubRepos,
@@ -46,8 +47,18 @@ import {
   buildClosedLoopOptimizationReport,
   recordFeedbackOutcome,
 } from './optimizer.js';
+import {
+  buildPlaybookPostPrompt,
+  generatePlaybookPostOptions,
+  syncPlaybookWatchlistToAccounts,
+} from './playbooks.js';
 import { analyzeReplyStyleCorpus, DEFAULT_HARVEST_REPLY_QUERY, harvestGoodXReplies } from './reply-patterns.js';
 import { runInboundSchedulerTick } from './scheduler.js';
+import {
+  resolveXUserAccessToken,
+  syncWatchlistFromEngagements,
+  syncWatchlistFromLikes,
+} from './watchlist-sync.js';
 
 export const DASHBOARD_COOKIE_NAME = 'xgrowth_dash_session';
 
@@ -241,13 +252,51 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
 
   const githubRepos = store.listGitHubRepos(false);
   const githubEvents = store.listGitHubPushEvents(40);
+  const playbooks = store.listPlaybooks(false);
   const mcpPublicBase = (process.env.X_GROWTH_PUBLIC_URL || 'https://xgrowth.ai-cdn.xyz').replace(/\/+$/, '');
+
+  const primaryAccount = accounts[0]!;
+  const liveGitHubPromptPreview = buildGitHubPostPrompt({
+    repo: {
+      fullName: 'sam-shariat/basetree-app',
+      projectName: 'BaseTree',
+      projectUrl: 'https://basetree.app',
+      branch: 'main',
+    },
+    push: {
+      repoFullName: 'sam-shariat/basetree-app',
+      branch: 'main',
+      headSha: 'a1b2c3d',
+      compareUrl: null,
+      commitCount: 2,
+      filesChanged: 5,
+      additions: 240,
+      deletions: 35,
+      commitMessages: ['feat: add Base ENS profile resolution and 1-tap smart wallet login'],
+      changedFiles: ['src/ens.ts', 'src/profile.tsx', 'src/wallet.ts'],
+    },
+    account: primaryAccount,
+    store,
+  });
+
+  const livePlaybookPromptPreview = playbooks[0]
+    ? buildPlaybookPostPrompt({
+        playbook: playbooks[0],
+        account: primaryAccount,
+        store,
+      })
+    : '';
+
+  const xUserTokensConfigured: Record<string, boolean> = {};
+  for (const a of accounts) {
+    xUserTokensConfigured[a.handle] = Boolean(resolveXUserAccessToken(store, a.handle));
+  }
 
   return {
     ok: true,
     server: {
       version: MCP_SERVER_VERSION,
-      tools: 29,
+      tools: 30,
       generatedAt: now.toISOString(),
       notificationsPaused: store.isNotificationsPaused(),
       autoDispatchEnabled: isAutoDispatchEnabled(),
@@ -301,7 +350,11 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
         examples: replyExamples,
       },
       livePromptPreviews,
+      liveGitHubPromptPreview,
+      livePlaybookPromptPreview,
+      xUserTokensConfigured,
     },
+    playbooks,
     github: {
       webhookUrl: `${mcpPublicBase}/webhooks/github`,
       tokenConfigured: Boolean(resolveGitHubToken(store)),
@@ -658,6 +711,15 @@ export async function handleDashboardApiRequest(params: {
       }
       if (typeof body.maxReplyChars === 'number' && Number.isFinite(body.maxReplyChars)) {
         promptPatch.maxReplyChars = Math.min(240, Math.max(80, Math.round(body.maxReplyChars)));
+      }
+      if (typeof body.customReplyPromptOverride === 'string') {
+        promptPatch.customReplyPromptOverride = body.customReplyPromptOverride;
+      }
+      if (typeof body.customGitHubPromptOverride === 'string') {
+        promptPatch.customGitHubPromptOverride = body.customGitHubPromptOverride;
+      }
+      if (typeof body.customPlaybookPromptOverride === 'string') {
+        promptPatch.customPlaybookPromptOverride = body.customPlaybookPromptOverride;
       }
       const promptConfig = store.setCustomPromptConfig(promptPatch);
 
@@ -1123,6 +1185,161 @@ export async function handleDashboardApiRequest(params: {
         status,
       });
       sendJson(res, 200, { ok: true, event: updated });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/config/save-x-token') {
+      const handle = cleanXHandle(String(body.handle ?? '')).toLowerCase();
+      const token = typeof body.token === 'string' ? body.token.trim() : '';
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'handle is required.' });
+        return true;
+      }
+      store.setSetting(`x_user_token_${handle}`, token);
+      sendJson(res, 200, { ok: true, handle: `@${handle}`, configured: Boolean(token) });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/watchlist/sync-likes') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const minThreshold = Math.max(1, Number(body.minLikes ?? body.minThreshold) || 2);
+      const mode = body.mode === 'x_api_likes' ? 'x_api_likes' : 'apify_engagements';
+      if (mode === 'x_api_likes') {
+        const resLikes = await syncWatchlistFromLikes({
+          store,
+          handle,
+          minLikes: minThreshold,
+        });
+        sendJson(res, 200, { ok: true, ...resLikes });
+        return true;
+      }
+      if (!deps.provider) {
+        sendJson(res, 400, { ok: false, error: 'Apify provider is not configured.' });
+        return true;
+      }
+      const resEng = await syncWatchlistFromEngagements({
+        store,
+        provider: deps.provider,
+        handle,
+        minInteractions: minThreshold,
+      });
+      sendJson(res, 200, { ok: true, ...resEng });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/playbooks/upsert') {
+      const name = String(body.name ?? '').trim();
+      if (!name) {
+        sendJson(res, 400, { ok: false, error: 'Playbook name is required.' });
+        return true;
+      }
+      const splitList = (v: unknown, sep: RegExp): string[] | undefined => {
+        if (Array.isArray(v)) return v.map((s) => String(s).trim()).filter(Boolean);
+        if (typeof v === 'string') return v.split(sep).map((s) => s.trim()).filter(Boolean);
+        return undefined;
+      };
+      const pb = store.upsertPlaybook({
+        id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined,
+        slug: typeof body.slug === 'string' && body.slug.trim() ? body.slug.trim() : undefined,
+        name,
+        enabled: body.enabled !== false,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        targetAccounts: splitList(body.targetAccounts, /[,\n]+/),
+        mentionHandles: splitList(body.mentionHandles, /[,\n]+/),
+        tagsKeywords: splitList(body.tagsKeywords, /[,\n]+/),
+        communityWatchlist: splitList(body.communityWatchlist, /[,\n]+/),
+        contentAngles: splitList(body.contentAngles, /\n+/),
+        promptRules: typeof body.promptRules === 'string' ? body.promptRules : undefined,
+        maxMentionsPerPost: typeof body.maxMentionsPerPost === 'number' ? body.maxMentionsPerPost : undefined,
+        includeInReplies: typeof body.includeInReplies === 'boolean' ? body.includeInReplies : undefined,
+        includeInGithub: typeof body.includeInGithub === 'boolean' ? body.includeInGithub : undefined,
+      });
+      sendJson(res, 200, { ok: true, playbook: pb });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/playbooks/delete') {
+      const id = String(body.id ?? '').trim();
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'Playbook id is required.' });
+        return true;
+      }
+      const deleted = store.deletePlaybook(id);
+      sendJson(res, 200, { ok: true, deleted });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/playbooks/sync-watchlist') {
+      const id = String(body.id ?? '').trim();
+      const result = syncPlaybookWatchlistToAccounts(store, id);
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/playbooks/generate-post') {
+      const id = String(body.id ?? '').trim();
+      const pb = store.getPlaybookById(id) ?? store.getPlaybookBySlug(id);
+      if (!pb) {
+        sendJson(res, 404, { ok: false, error: 'Playbook not found.' });
+        return true;
+      }
+      const handle = cleanXHandle(String(body.handle ?? pb.targetAccounts[0] ?? 'samywalters'));
+      const account = store.getAccountByHandle(handle) ?? store.listAccounts()[0]!;
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : undefined;
+      const options = await generatePlaybookPostOptions({
+        store,
+        playbook: pb,
+        account,
+        topic,
+        geminiApiKey: deps.getGeminiApiKey?.() ?? '',
+        geminiJson: deps.geminiJson,
+      });
+      sendJson(res, 200, { ok: true, playbook: pb.name, account: `@${account.handle}`, options });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/playbooks/push-post') {
+      const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
+      const text = String(body.text ?? '').trim();
+      const mode = body.mode === 'schedule' ? 'schedule' : body.mode === 'campaign' ? 'campaign' : 'draft';
+      if (!text) {
+        sendJson(res, 400, { ok: false, error: 'Post text is required.' });
+        return true;
+      }
+      const audit = auditXDraft(text, 'standard');
+      if (audit.status === 'FAIL') {
+        sendJson(res, 400, { ok: false, error: `Post failed audit: ${audit.blockers.join('; ')}` });
+        return true;
+      }
+      if (mode === 'campaign') {
+        const added = addCampaignPost(store, {
+          campaignId: typeof body.campaignId === 'string' && body.campaignId.trim() ? body.campaignId.trim() : undefined,
+          handle,
+          title: String(body.title ?? 'Playbook post').trim() || 'Playbook post',
+          content: text,
+          contentPillar: 'founder_update',
+          status: 'draft',
+        });
+        sendJson(res, 200, { ok: true, campaignPost: added.post });
+        return true;
+      }
+      const postiz = deps.getPostizClient?.();
+      const acct = store.getAccountByHandle(handle);
+      if (!postiz || !acct?.connectedIntegrationId) {
+        sendJson(res, 400, { ok: false, error: `Postiz integration not linked for @${handle}.` });
+        return true;
+      }
+      const dateIso =
+        mode === 'schedule'
+          ? ((await postiz.findNextSlot(acct.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString())
+          : new Date(Date.now() + 86_400_000).toISOString();
+      const created = await postiz.createXPost({
+        integrationId: acct.connectedIntegrationId,
+        content: text,
+        type: mode,
+        dateIso,
+      });
+      sendJson(res, 200, { ok: true, postizPostId: created.postId, mode });
       return true;
     }
 

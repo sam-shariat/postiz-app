@@ -102,10 +102,24 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
     }
     * { box-sizing:border-box; }
     body {
-      margin:0; background:var(--bg); color:var(--ink);
-      font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
+      margin:0;
+      background:radial-gradient(ellipse 80% 420px at 50% -140px, rgba(216,255,64,.06), transparent 70%), var(--bg);
+      color:var(--ink);
+      font:13.5px/1.52 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
       padding-bottom:84px; -webkit-font-smoothing:antialiased;
     }
+    details.accordion {
+      background:var(--surface); border:1px solid var(--line); border-radius:14px;
+      padding:14px 18px; margin-top:14px;
+    }
+    details.accordion > summary {
+      cursor:pointer; font-weight:700; font-size:14.5px; list-style:none;
+      display:flex; align-items:center; justify-content:space-between; user-select:none;
+    }
+    details.accordion > summary::-webkit-details-marker { display:none; }
+    details.accordion > summary::after { content:"▾"; color:var(--muted); font-size:13px; transition:transform .15s; }
+    details.accordion[open] > summary::after { transform:rotate(180deg); }
+    details.accordion[open] > summary { margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid var(--line); }
     a { color:var(--jade); text-decoration:none; }
     a:hover { text-decoration:underline; }
     code { font-family:ui-monospace,Menlo,monospace; background:rgba(255,255,255,.06); padding:1px 5px; border-radius:4px; font-size:12px; }
@@ -181,8 +195,9 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
     @media (max-width:560px) { .grid2 { grid-template-columns:1fr; } .topbar-inner, .wrap, .tabs-wrap { padding-inline:14px; } }
 
     .card {
-      background:var(--surface); border:1px solid var(--line); border-radius:14px;
-      padding:16px 18px;
+      background:linear-gradient(180deg, rgba(255,255,255,.018), rgba(255,255,255,0)), var(--surface);
+      border:1px solid var(--line); border-radius:15px;
+      padding:17px 19px; box-shadow:0 8px 24px rgba(0,0,0,.22);
     }
     .card + .card { margin-top:14px; }
     .subcard { background:var(--inset); border:1px solid var(--line); border-radius:11px; padding:12px 14px; }
@@ -332,6 +347,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       <button class="tab-btn" data-tab="inbound" onclick="switchTab('inbound')">Inbound <span class="tab-cnt" id="cnt-inbound">0</span></button>
       <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')">Outbound <span class="tab-cnt" id="cnt-outbound">0</span></button>
       <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')">Campaigns <span class="tab-cnt" id="cnt-campaigns">0</span></button>
+      <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')">Playbooks <span class="tab-cnt" id="cnt-playbooks">0</span></button>
       <button class="tab-btn" data-tab="github" onclick="switchTab('github')">GitHub <span class="tab-cnt" id="cnt-github">0</span></button>
       <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')">CRM <span class="tab-cnt" id="cnt-crm">0</span></button>
       <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')">Dispatch &amp; Optimizer <span class="tab-cnt" id="cnt-dispatch">0</span></button>
@@ -375,8 +391,12 @@ const FILTERS = {
   crmTier: 'all',
   crmSearch: '',
   promptPreviewHandle: '@samywalters',
+  promptPreviewKind: 'reply',
   voiceEditHandle: 'samywalters',
+  playbookId: '',
 };
+let PLAYBOOK_DRAFTS = null;
+let SHOW_NEW_PLAYBOOK = false;
 const DRAFT_STATE = {};
 const EXPANDED_POSTS = {};
 const POST_EDIT_OPEN = {};
@@ -497,9 +517,11 @@ function renderTopbar() {
   const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
   const queuedDisp = STATE.dispatch.items.filter((d) => d.status === 'queued').length;
   const ghDrafts = STATE.github ? STATE.github.events.filter((e) => e.status === 'draft_ready').length : 0;
+  const pbCount = STATE.playbooks ? STATE.playbooks.filter((p) => p.enabled).length : 0;
   document.getElementById('cnt-inbound').textContent = openIn;
   document.getElementById('cnt-outbound').textContent = openOut;
   document.getElementById('cnt-campaigns').textContent = STATE.campaigns.length;
+  document.getElementById('cnt-playbooks').textContent = pbCount;
   document.getElementById('cnt-github').textContent = ghDrafts;
   document.getElementById('cnt-crm').textContent = STATE.people.length;
   document.getElementById('cnt-dispatch').textContent = queuedDisp;
@@ -516,6 +538,7 @@ function renderCurrentTab() {
   else if (ACTIVE_TAB === 'inbound') root.innerHTML = renderConversationsTab('inbound');
   else if (ACTIVE_TAB === 'outbound') root.innerHTML = renderConversationsTab('outbound');
   else if (ACTIVE_TAB === 'campaigns') root.innerHTML = renderCampaignsTab();
+  else if (ACTIVE_TAB === 'playbooks') root.innerHTML = renderPlaybooksTab();
   else if (ACTIVE_TAB === 'github') root.innerHTML = renderGitHubTab();
   else if (ACTIVE_TAB === 'crm') root.innerHTML = renderCrmTab();
   else if (ACTIVE_TAB === 'dispatch') root.innerHTML = renderDispatchOptimizerTab();
@@ -1177,6 +1200,232 @@ async function pushApprovedToPostiz(mode) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+/* ==================== TAB: ECOSYSTEM PLAYBOOKS (BASE, ETC.) ==================== */
+function renderPlaybooksTab() {
+  const list = STATE.playbooks || [];
+  if (!FILTERS.playbookId && list.length > 0) FILTERS.playbookId = list[0].id;
+  const active = list.find((p) => p.id === FILTERS.playbookId) || list[0] || null;
+
+  const topBar = \`
+    <div class="filters">
+      <div class="row" style="flex:1;">
+        \${list.map((p) => '<button class="sm ' + (active && active.id === p.id ? 'primary' : 'ghost') + '" onclick="FILTERS.playbookId=\\'' + esc(p.id) + '\\'; PLAYBOOK_DRAFTS=null; renderCurrentTab();">' + esc(p.name) + (p.enabled ? '' : ' (OFF)') + '</button>').join('')}
+      </div>
+      <button class="sm jade" onclick="SHOW_NEW_PLAYBOOK=!SHOW_NEW_PLAYBOOK; renderCurrentTab();">\${SHOW_NEW_PLAYBOOK ? 'Close' : '+ New Ecosystem Playbook'}</button>
+    </div>\`;
+
+  const newDrawer = SHOW_NEW_PLAYBOOK ? \`
+    <div class="card" style="margin-bottom:14px;border-color:rgba(96,165,250,.4);">
+      <strong style="display:block;margin-bottom:10px;">Create New Dynamic Community Playbook</strong>
+      <div class="grid3">
+        <label class="field"><span>Name</span><input type="text" id="npbName" placeholder="e.g. Solana Builders or AI Agents" style="width:100%;" /></label>
+        <label class="field"><span>Natural Mentions (comma-separated)</span><input type="text" id="npbMentions" placeholder="@solana, @toly" style="width:100%;" /></label>
+        <label class="field"><span>Keywords / Tags (comma-separated)</span><input type="text" id="npbTags" placeholder="Solana, Blinks, DeFi" style="width:100%;" /></label>
+      </div>
+      <label class="field"><span>Description</span><input type="text" id="npbDesc" placeholder="How to show up authentically in this community..." style="width:100%;" /></label>
+      <label class="field"><span>Community Watchlist Handles (comma-separated)</span><input type="text" id="npbWatchlist" placeholder="toly, mert, solana" style="width:100%;" /></label>
+      <label class="field"><span>Playbook Prompt Rules</span><textarea id="npbRules" placeholder="Tone, mention etiquette, proof style..."></textarea></label>
+      <button class="sm primary" onclick="createNewPlaybook()">Create Playbook</button>
+    </div>\` : '';
+
+  if (!active) {
+    return topBar + newDrawer + '<div class="empty">No community playbooks yet. Create one above.</div>';
+  }
+
+  const draftsHtml = PLAYBOOK_DRAFTS && PLAYBOOK_DRAFTS.options && PLAYBOOK_DRAFTS.options.length
+    ? \`<div class="card" style="margin-top:14px;border-color:rgba(216,255,64,.35);">
+        <div class="row between" style="margin-bottom:10px;">
+          <strong>Generated \${esc(PLAYBOOK_DRAFTS.playbook)} Drafts for \${esc(PLAYBOOK_DRAFTS.account)}</strong>
+          <button class="xs ghost" onclick="PLAYBOOK_DRAFTS=null; renderCurrentTab();">Clear</button>
+        </div>
+        \${PLAYBOOK_DRAFTS.options.map((o, idx) => \`
+          <div class="subcard" style="margin-bottom:10px;">
+            <div class="row between" style="margin-bottom:6px;">
+              <span class="pill blue">\${esc(o.angle)}</span>
+              <span class="pill \${o.auditStatus === 'PASS' ? 'ok' : o.auditStatus === 'FAIL' ? 'danger' : 'warn'}">\${esc(o.auditStatus)} · \${o.charCount}/280</span>
+            </div>
+            <textarea id="pbdraft-\${idx}">\${esc(o.text)}</textarea>
+            \${o.selfReplyNote ? '<div class="muted" style="margin-top:5px;"><strong>+15m self-reply:</strong> ' + esc(o.selfReplyNote) + '</div>' : ''}
+            <div class="row" style="margin-top:8px;">
+              <button class="xs primary" onclick="copyPlaybookDraft(\${idx})">Copy</button>
+              <button class="xs jade" onclick="pushPlaybookDraft(\${idx}, 'draft')">Send Postiz Draft</button>
+              <button class="xs primary" onclick="pushPlaybookDraft(\${idx}, 'schedule')">Schedule in Postiz</button>
+              <button class="xs" onclick="pushPlaybookDraft(\${idx}, 'campaign')">Add to Campaign</button>
+            </div>
+          </div>\`).join('')}
+      </div>\`
+    : '';
+
+  return topBar + newDrawer + \`
+    <div class="card" style="border-color:rgba(96,165,250,.32);margin-bottom:14px;">
+      <div class="row between" style="margin-bottom:10px;">
+        <div>
+          <div class="row">
+            <strong style="font-size:16px;">Draft a \${esc(active.name)} Post Now</strong>
+            <span class="pill blue">\${esc(active.mentionHandles.slice(0, 4).join(' · '))}</span>
+          </div>
+          <div class="muted">Generates 3 audited posts using this playbook's dynamic voice, natural mentions (max \${active.maxMentionsPerPost}), and +15m link/BaseScan self-reply note.</div>
+        </div>
+        <button class="sm jade" onclick="syncPlaybookWatchlist('\${esc(active.id)}')">Sync \${active.communityWatchlist.length} Handles → Watchlist</button>
+      </div>
+      <div class="row">
+        <select id="pbGenAcct">
+          \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}
+        </select>
+        <input type="text" id="pbGenTopic" placeholder="What are you shipping/sharing on \${esc(active.name)}? (leave blank for a fresh angle)" style="flex:1;min-width:260px;" />
+        <button class="sm primary" id="btnGenPb" onclick="generatePlaybookPosts('\${esc(active.id)}')">Draft 3 Posts</button>
+      </div>
+    </div>
+    \${draftsHtml}
+
+    <div class="card">
+      <div class="row between" style="margin-bottom:12px;">
+        <div>
+          <strong style="font-size:15.5px;">Edit Playbook: \${esc(active.name)}</strong>
+          <div class="muted">Active playbooks automatically feed outbound discovery keywords/watchlists, reply context, and GitHub build-in-public drafts.</div>
+        </div>
+        <div class="row">
+          <label class="row muted"><input type="checkbox" id="pbEnabled" \${active.enabled ? 'checked' : ''} /> Enabled</label>
+          <button class="xs danger" onclick="deletePlaybook('\${esc(active.id)}', '\${esc(active.name)}')">Delete</button>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div>
+          <label class="field"><span>Playbook Name</span><input type="text" id="pbName" value="\${esc(active.name)}" style="width:100%;" /></label>
+          <label class="field"><span>Description &amp; Community Culture</span><textarea id="pbDesc" style="min-height:60px;">\${esc(active.description)}</textarea></label>
+          <label class="field"><span>Target Accounts (comma-separated)</span><input type="text" id="pbAccts" value="\${esc(active.targetAccounts.join(', '))}" style="width:100%;" /></label>
+          <label class="field"><span>Natural Mention Handles (comma-separated)</span><input type="text" id="pbMentions" value="\${esc(active.mentionHandles.join(', '))}" style="width:100%;" /></label>
+          <div class="row" style="margin-bottom:10px;">
+            <label class="row muted" style="font-size:12px;">Max mentions/post <input type="number" id="pbMaxMentions" value="\${active.maxMentionsPerPost}" min="0" max="5" style="width:62px;" /></label>
+            <label class="row muted" style="font-size:12px;"><input type="checkbox" id="pbInReplies" \${active.includeInReplies ? 'checked' : ''} /> Inject into replies</label>
+            <label class="row muted" style="font-size:12px;"><input type="checkbox" id="pbInGithub" \${active.includeInGithub ? 'checked' : ''} /> Inject into GitHub posts</label>
+          </div>
+        </div>
+        <div>
+          <label class="field"><span>Discovery Keywords &amp; Tags (comma-separated)</span><input type="text" id="pbTags" value="\${esc(active.tagsKeywords.join(', '))}" style="width:100%;" /></label>
+          <label class="field"><span>Community Watchlist Handles (comma-separated)</span><textarea id="pbWatchlist" style="min-height:56px;">\${esc(active.communityWatchlist.join(', '))}</textarea></label>
+          <label class="field"><span>Winning Content Angles (one per line)</span><textarea id="pbAngles" style="min-height:76px;">\${esc(active.contentAngles.join('\\n'))}</textarea></label>
+          <label class="field"><span>Playbook Prompt Rules</span><textarea id="pbRules" style="min-height:76px;">\${esc(active.promptRules)}</textarea></label>
+        </div>
+      </div>
+      <button class="sm primary" onclick="savePlaybook('\${esc(active.id)}', '\${esc(active.slug)}')">Save Playbook Changes</button>
+    </div>
+  \`;
+}
+
+async function createNewPlaybook() {
+  const name = document.getElementById('npbName').value.trim();
+  if (!name) return toast('Enter a playbook name', 'err');
+  try {
+    const res = await api('/api/dashboard/playbooks/upsert', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        description: document.getElementById('npbDesc').value,
+        mentionHandles: document.getElementById('npbMentions').value,
+        tagsKeywords: document.getElementById('npbTags').value,
+        communityWatchlist: document.getElementById('npbWatchlist').value,
+        promptRules: document.getElementById('npbRules').value,
+      }),
+    });
+    FILTERS.playbookId = res.playbook.id;
+    SHOW_NEW_PLAYBOOK = false;
+    toast('Created playbook "' + res.playbook.name + '"');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function savePlaybook(id, slug) {
+  try {
+    await api('/api/dashboard/playbooks/upsert', {
+      method: 'POST',
+      body: JSON.stringify({
+        id,
+        slug,
+        name: document.getElementById('pbName').value,
+        enabled: document.getElementById('pbEnabled').checked,
+        description: document.getElementById('pbDesc').value,
+        targetAccounts: document.getElementById('pbAccts').value,
+        mentionHandles: document.getElementById('pbMentions').value,
+        tagsKeywords: document.getElementById('pbTags').value,
+        communityWatchlist: document.getElementById('pbWatchlist').value,
+        contentAngles: document.getElementById('pbAngles').value,
+        promptRules: document.getElementById('pbRules').value,
+        maxMentionsPerPost: Number(document.getElementById('pbMaxMentions').value) || 2,
+        includeInReplies: document.getElementById('pbInReplies').checked,
+        includeInGithub: document.getElementById('pbInGithub').checked,
+      }),
+    });
+    toast('Playbook saved');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function deletePlaybook(id, name) {
+  if (!confirm('Delete playbook "' + name + '"?')) return;
+  try {
+    await api('/api/dashboard/playbooks/delete', { method: 'POST', body: JSON.stringify({ id }) });
+    FILTERS.playbookId = '';
+    toast('Deleted playbook');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function syncPlaybookWatchlist(id) {
+  try {
+    const r = await api('/api/dashboard/playbooks/sync-watchlist', { method: 'POST', body: JSON.stringify({ id }) });
+    toast('Synced ' + r.playbook + ' → ' + r.accountsUpdated.join(', ') + ' (+' + r.addedTotal + ' handles)');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function generatePlaybookPosts(id) {
+  const btn = document.getElementById('btnGenPb');
+  if (btn) { btn.disabled = true; btn.textContent = 'Drafting...'; }
+  try {
+    const r = await api('/api/dashboard/playbooks/generate-post', {
+      method: 'POST',
+      body: JSON.stringify({
+        id,
+        handle: document.getElementById('pbGenAcct').value,
+        topic: document.getElementById('pbGenTopic').value.trim(),
+      }),
+    });
+    PLAYBOOK_DRAFTS = r;
+    toast('Drafted ' + r.options.length + ' posts');
+    renderCurrentTab();
+  } catch (err) {
+    toast(err.message, 'err');
+    if (btn) { btn.disabled = false; btn.textContent = 'Draft 3 Posts'; }
+  }
+}
+
+async function copyPlaybookDraft(idx) {
+  const ta = document.getElementById('pbdraft-' + idx);
+  if (!ta) return;
+  try { await navigator.clipboard.writeText(ta.value.trim()); toast('Copied draft'); }
+  catch { toast('Select text to copy', 'err'); }
+}
+
+async function pushPlaybookDraft(idx, mode) {
+  const ta = document.getElementById('pbdraft-' + idx);
+  if (!ta || !PLAYBOOK_DRAFTS) return;
+  try {
+    await api('/api/dashboard/playbooks/push-post', {
+      method: 'POST',
+      body: JSON.stringify({
+        handle: PLAYBOOK_DRAFTS.account,
+        text: ta.value.trim(),
+        mode,
+        title: PLAYBOOK_DRAFTS.playbook + ' draft',
+      }),
+    });
+    toast(mode === 'campaign' ? 'Added to campaign' : ('Sent to Postiz (' + mode + ')'));
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 /* ==================== TAB 5: GITHUB BUILD-IN-PUBLIC ==================== */
 function renderGitHubTab() {
   const gh = STATE.github || { webhookUrl: '', tokenConfigured: false, webhookSecretConfigured: false, repos: [], events: [] };
@@ -1456,8 +1705,26 @@ function renderCrmTab() {
       <button class="sm primary" onclick="addCrmPerson()">+ Add Contact</button>
     </div>\`;
 
+  const syncPanel = \`
+    <div class="card" style="margin-bottom:14px;padding:13px 16px;">
+      <div class="row between">
+        <div>
+          <strong>Auto-Add Accounts You Engage With to Watchlist</strong>
+          <div class="muted">Threshold <strong>&gt;= 2</strong> likes/interactions auto-adds them to your watchlist + CRM <code>warm</code>. Replies/Quotes sync is <strong>$0</strong> (Apify); Liked-Posts sync uses official X API v2 (~$0.005/like, needs X user token in Config).</div>
+        </div>
+        <div class="row">
+          <select id="wlSyncAcct">
+            \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}
+          </select>
+          <input type="number" id="wlSyncMin" value="2" min="1" max="10" style="width:62px;" title="Minimum count" />
+          <button class="sm jade" id="btnSyncEng" onclick="runWatchlistSync('apify_engagements')">Sync Replies &amp; Quotes ($0)</button>
+          <button class="sm" id="btnSyncLikes" onclick="runWatchlistSync('x_api_likes')">Sync Liked Posts (X API)</button>
+        </div>
+      </div>
+    </div>\`;
+
   if (!list.length) {
-    return bar + '<div class="empty">No CRM contacts yet. Contacts are added automatically on scans, or add VIP handles above.</div>';
+    return syncPanel + bar + '<div class="empty">No CRM contacts yet. Contacts are added automatically on scans, or add VIP handles above.</div>';
   }
 
   const rows = list.map((p) => {
@@ -1492,7 +1759,7 @@ function renderCrmTab() {
       </tr>\`;
   }).join('');
 
-  return bar + \`
+  return syncPanel + bar + \`
     <div class="table-wrap">
       <table>
         <thead><tr><th>Account</th><th>Warmth Tier</th><th>Us / Them (Rate)</th><th>48h Cooldown</th><th>Reply Watchlist</th><th>Private Note &amp; History</th></tr></thead>
@@ -1545,6 +1812,27 @@ async function toggleWatchlist(accountHandle, targetHandle, action) {
     toast((action === 'add' ? 'Added @' : 'Removed @') + targetHandle + ' watchlist');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
+}
+
+async function runWatchlistSync(mode) {
+  const handle = document.getElementById('wlSyncAcct').value;
+  const minLikes = Number(document.getElementById('wlSyncMin').value) || 2;
+  const btnId = mode === 'x_api_likes' ? 'btnSyncLikes' : 'btnSyncEng';
+  const btn = document.getElementById(btnId);
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }
+  try {
+    const r = await api('/api/dashboard/watchlist/sync-likes', {
+      method: 'POST',
+      body: JSON.stringify({ handle, minLikes, mode }),
+    });
+    toast(r.account + ': scanned ' + r.scannedItems + ', added ' + r.addedHandles.length + ' account(s) to watchlist' + (r.addedHandles.length ? ' (' + r.addedHandles.slice(0, 4).join(', ') + ')' : ''));
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 
 /* ==================== TAB 6: DISPATCH & OPTIMIZER ==================== */
@@ -1719,11 +2007,18 @@ function renderConfigTab() {
   const a = rp.analysis;
   const s = STATE.server;
 
+  const previewKind = FILTERS.promptPreviewKind || 'reply';
   const previewHandle = FILTERS.promptPreviewHandle;
-  const previewText = (cfg.livePromptPreviews && cfg.livePromptPreviews[previewHandle]) || Object.values(cfg.livePromptPreviews || {})[0] || '';
+  const previewText =
+    previewKind === 'github'
+      ? (cfg.liveGitHubPromptPreview || '')
+      : previewKind === 'playbook'
+        ? (cfg.livePlaybookPromptPreview || '')
+        : ((cfg.livePromptPreviews && cfg.livePromptPreviews[previewHandle]) || Object.values(cfg.livePromptPreviews || {})[0] || '');
 
   const editAcct = STATE.accounts.find((x) => x.rawHandle.toLowerCase() === FILTERS.voiceEditHandle.toLowerCase()) || STATE.accounts[0];
   const vp = editAcct ? editAcct.voiceProfile : null;
+  const xTokens = cfg.xUserTokensConfigured || {};
 
   const exRows = rp.examples.map((e) => \`
     <tr>
@@ -1741,12 +2036,15 @@ function renderConfigTab() {
     <div class="card">
       <div class="row between" style="margin-bottom:10px;">
         <div>
-          <strong style="font-size:15.5px;">Live Reply Generation Prompt (Exact Prompt Sent to LLM)</strong>
+          <strong style="font-size:15.5px;">Live Compiled Prompts (Exact Text Sent to LLM)</strong>
           <div class="muted">Active drafter: <code>\${esc(s.draftModel)}</code> · Classifier: <code>\${esc(s.classifyModel)}</code> · Gemini: \${s.geminiConfigured ? 'ON' : 'OFF'} · OpenRouter: \${s.openRouterConfigured ? 'ON' : 'OFF'}</div>
         </div>
         <div class="row">
-          \${STATE.accounts.map((acct) => '<button class="sm ' + (previewHandle === acct.handle ? 'primary' : 'ghost') + '" onclick="FILTERS.promptPreviewHandle=\\'' + esc(acct.handle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('')}
-          <button class="sm" onclick="copyLivePrompt()">Copy Prompt</button>
+          <button class="xs \${previewKind === 'reply' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='reply'; renderCurrentTab();">Reply Prompt</button>
+          <button class="xs \${previewKind === 'github' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='github'; renderCurrentTab();">GitHub Push Prompt</button>
+          <button class="xs \${previewKind === 'playbook' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='playbook'; renderCurrentTab();">Playbook Post Prompt</button>
+          \${previewKind === 'reply' ? STATE.accounts.map((acct) => '<button class="xs ' + (previewHandle === acct.handle ? 'jade' : 'ghost') + '" onclick="FILTERS.promptPreviewHandle=\\'' + esc(acct.handle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('') : ''}
+          <button class="xs" onclick="copyLivePrompt()">Copy</button>
         </div>
       </div>
       <pre class="prompt-view" id="livePromptPre">\${esc(previewText)}</pre>
@@ -1815,13 +2113,47 @@ function renderConfigTab() {
       </div>
     </div>
 
-    <div class="card" style="margin-top:14px;">
-      <div class="row between" style="margin-bottom:10px;">
-        <div>
-          <strong style="font-size:15.5px;">X-Native Human Reply Pattern Lab (De-AI Engine)</strong>
-          <div class="muted">Real human X replies are analyzed below and injected as few-shot rhythm examples into every reply prompt.</div>
-        </div>
+    <details class="accordion">
+      <summary>Full Dynamic Prompt Template Overrides (Optional — Leave Blank for Smart Defaults)</summary>
+      <div class="muted" style="margin-bottom:10px;">Want total control over the entire prompt structure? Paste a custom template below using <code>{{placeholders}}</code>. Leave any box empty to use the built-in smart prompt automatically.</div>
+      <label class="field">
+        <span>Custom Reply Prompt Override (placeholders: <code>{{account_handle}}</code>, <code>{{voice_role}}</code>, <code>{{pattern_block}}</code>, <code>{{playbook_block}}</code>, <code>{{target_post}}</code>, <code>{{core_claim}}</code>, <code>{{max_chars}}</code>)</span>
+        <textarea id="cfgReplyOverride" style="min-height:90px;" placeholder="Leave empty to use default dynamic reply prompt...">\${esc(pc.customReplyPromptOverride || '')}</textarea>
+      </label>
+      <label class="field">
+        <span>Custom GitHub Build-in-Public Prompt Override (placeholders: <code>{{account_handle}}</code>, <code>{{project_name}}</code>, <code>{{commit_messages}}</code>, <code>{{playbook_block}}</code>, <code>{{files_changed}}</code>)</span>
+        <textarea id="cfgGhOverride" style="min-height:80px;" placeholder="Leave empty to use default dynamic GitHub push prompt...">\${esc(pc.customGitHubPromptOverride || '')}</textarea>
+      </label>
+      <label class="field">
+        <span>Custom Playbook Post Prompt Override (placeholders: <code>{{account_handle}}</code>, <code>{{playbook_name}}</code>, <code>{{mention_handles}}</code>, <code>{{playbook_rules}}</code>, <code>{{topic}}</code>)</span>
+        <textarea id="cfgPbOverride" style="min-height:80px;" placeholder="Leave empty to use default dynamic Playbook prompt...">\${esc(pc.customPlaybookPromptOverride || '')}</textarea>
+      </label>
+      <div class="row">
+        <button class="sm primary" onclick="savePromptConfig()">Save Dynamic Overrides</button>
+        <button class="sm ghost" onclick="resetPromptOverrides()">Reset All Overrides to Default</button>
       </div>
+    </details>
+
+    <details class="accordion">
+      <summary>X API v2 User OAuth Tokens (Optional — Required for Liked-Posts Watchlist Sync &amp; Direct API Replies)</summary>
+      <div class="muted" style="margin-bottom:10px;">X made Likes private to scrapers. Paste an OAuth 2.0 User Context token (with <code>like.read</code> + <code>tweet.read</code> + <code>users.read</code>) per account to enable <strong>Sync Liked Posts</strong> in the CRM tab (~$0.005/like via Pay-Per-Use). Stored safely in SQLite; never displayed back.</div>
+      <div class="grid2">
+        \${STATE.accounts.map((acct) => \`
+          <div class="subcard">
+            <div class="row between" style="margin-bottom:6px;">
+              <strong>\${esc(acct.handle)}</strong>
+              <span class="pill \${xTokens[acct.rawHandle] ? 'ok' : ''}">\${xTokens[acct.rawHandle] ? 'Token Set' : 'Not Set'}</span>
+            </div>
+            <div class="row">
+              <input type="text" id="xtok-\${esc(acct.rawHandle)}" placeholder="Paste OAuth 2.0 Bearer token..." style="flex:1;" />
+              <button class="xs primary" onclick="saveXUserToken('\${esc(acct.rawHandle)}')">Save</button>
+            </div>
+          </div>\`).join('')}
+      </div>
+    </details>
+
+    <details class="accordion" open>
+      <summary>X-Native Human Reply Pattern Lab (De-AI Engine · \${a.sampleCount} examples)</summary>
 
       <div class="grid4" style="margin-bottom:14px;">
         <div class="subcard"><div class="kpi-label">Median Length</div><div style="font-size:18px;font-weight:700;margin-top:3px;">\${a.medianWords} words · \${a.medianChars} chars</div><div class="muted">Measured across \${a.sampleCount} replies</div></div>
@@ -1861,7 +2193,7 @@ function renderConfigTab() {
           <tbody>\${exRows}</tbody>
         </table>
       </div>
-    </div>
+    </details>
   \`;
 }
 
@@ -1875,6 +2207,9 @@ async function copyLivePrompt() {
 
 async function savePromptConfig() {
   try {
+    const rOv = document.getElementById('cfgReplyOverride');
+    const gOv = document.getElementById('cfgGhOverride');
+    const pOv = document.getElementById('cfgPbOverride');
     await api('/api/dashboard/config/update-prompts', {
       method: 'POST',
       body: JSON.stringify({
@@ -1883,6 +2218,9 @@ async function savePromptConfig() {
         maxReplyChars: Number(document.getElementById('cfgMaxChars').value) || 165,
         includeProductFactsOnPersonal: document.getElementById('cfgProdPersonal').checked,
         outboundTopics: document.getElementById('cfgTopics').value,
+        ...(rOv ? { customReplyPromptOverride: rOv.value } : {}),
+        ...(gOv ? { customGitHubPromptOverride: gOv.value } : {}),
+        ...(pOv ? { customPlaybookPromptOverride: pOv.value } : {}),
         rankingWeights: {
           topicRelevance: Number(document.getElementById('rwTopic').value) || 0.3,
           conversationPotential: Number(document.getElementById('rwConv').value) || 0.25,
@@ -1892,7 +2230,35 @@ async function savePromptConfig() {
         },
       }),
     });
-    toast('Saved prompt rules, topics, and ranking weights');
+    toast('Saved dynamic prompts, topics, and ranking weights');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function resetPromptOverrides() {
+  try {
+    await api('/api/dashboard/config/update-prompts', {
+      method: 'POST',
+      body: JSON.stringify({
+        customReplyPromptOverride: '',
+        customGitHubPromptOverride: '',
+        customPlaybookPromptOverride: '',
+      }),
+    });
+    toast('Reset all prompt template overrides to smart defaults');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function saveXUserToken(handle) {
+  const input = document.getElementById('xtok-' + handle);
+  const token = input ? input.value.trim() : '';
+  try {
+    await api('/api/dashboard/config/save-x-token', {
+      method: 'POST',
+      body: JSON.stringify({ handle, token }),
+    });
+    toast(token ? ('Saved X OAuth token for @' + handle) : ('Cleared X OAuth token for @' + handle));
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }

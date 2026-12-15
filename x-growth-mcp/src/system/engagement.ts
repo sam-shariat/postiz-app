@@ -34,6 +34,11 @@ import {
   shouldContinueThread,
 } from './crm.js';
 import type { XDataProvider } from './provider.js';
+import {
+  formatPlaybooksForPrompt,
+  getActivePlaybooksForAccount,
+  renderDynamicTemplate,
+} from './playbooks.js';
 import { analyzeReplyStyleCorpus } from './reply-patterns.js';
 
 export const DEFAULT_OUTBOUND_TOPICS = [
@@ -624,6 +629,40 @@ export function buildReplyGenerationPrompt(params: {
     ? `\nCUSTOM BUILDER RULES:\n${customCfg.replyExtraRules.trim()}\n`
     : '';
 
+  const playbooksBlock = params.store
+    ? formatPlaybooksForPrompt(
+        getActivePlaybooksForAccount(params.store, params.account.handle, combinedText),
+        'reply',
+      )
+    : '';
+
+  if (customCfg?.customReplyPromptOverride?.trim()) {
+    return renderDynamicTemplate(customCfg.customReplyPromptOverride.trim(), {
+      account_handle: `@${params.account.handle}`,
+      account_type: params.account.accountType,
+      voice_role: vp.role,
+      voice_tone: vp.tone.join('; '),
+      vocab_rules: vp.vocabularyRules.join('; '),
+      topics_to_avoid: vp.topicsToAvoid.join('; '),
+      product_block: productBlock,
+      pattern_block: corpus.promptGuidelines,
+      playbook_block: playbooksBlock,
+      extra_rules: customCfg.replyExtraRules,
+      crm_block: crmBlock,
+      thread_block: threadBlock,
+      linked_block: linkedBlock,
+      parent_post: params.parentPostText ?? '',
+      author_handle: `@${params.tweet.authorHandle}`,
+      target_post: params.tweet.text,
+      core_claim: params.arg.coreClaim,
+      entities: params.arg.entities.join(', '),
+      question: params.arg.question ?? 'none',
+      stance: params.arg.stance,
+      max_chars: String(maxReplyChars),
+      retry_feedback: params.retryFeedback ?? '',
+    });
+  }
+
   return `
 You are drafting 3 distinct, natural X replies for @${params.account.handle} (${params.account.accountType} account).
 
@@ -635,7 +674,7 @@ ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
 ${productBlock}
 
 ${corpus.promptGuidelines}
-${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
+${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
 ${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
 TARGET POST BY @${params.tweet.authorHandle}:
 "${params.tweet.text}"
@@ -842,17 +881,22 @@ export async function discoverOutboundOpportunities(params: {
   const cursorKey = `outbound:${account.handle.toLowerCase()}`;
 
   const configuredTopics = params.store.getOutboundTopics();
+  const activePlaybooks = getActivePlaybooksForAccount(params.store, account.handle);
+  const playbookKeywords = activePlaybooks.flatMap((pb) => pb.tagsKeywords).slice(0, 4);
+  const playbookWatchlist = activePlaybooks.flatMap((pb) => pb.communityWatchlist);
+  const mergedWatchlist = Array.from(new Set([...account.watchlist, ...playbookWatchlist]));
+  const baseTopics =
+    configuredTopics && configuredTopics.length > 0
+      ? configuredTopics
+      : [...DEFAULT_OUTBOUND_TOPICS];
   const activeTopics =
     params.topics && params.topics.length > 0
       ? params.topics
-      : (configuredTopics && configuredTopics.length > 0
-          ? configuredTopics
-          : [...DEFAULT_OUTBOUND_TOPICS]
-        ).slice(0, 8);
+      : Array.from(new Set([...baseTopics, ...playbookKeywords])).slice(0, 10);
 
   const queries: string[] = [buildDynamicDebatesQuery(activeTopics, sinceDate, 12)];
-  if (account.watchlist.length > 0) {
-    queries.push(buildReplyRadarQuery(account.watchlist.slice(0, 12), sinceDate));
+  if (mergedWatchlist.length > 0) {
+    queries.push(buildReplyRadarQuery(mergedWatchlist.slice(0, 14), sinceDate));
   }
 
   let rawTweets: XTweet[];

@@ -189,6 +189,28 @@ export interface CustomPromptConfig {
   postExtraRules: string;
   includeProductFactsOnPersonal: boolean;
   maxReplyChars: number;
+  customReplyPromptOverride: string;
+  customGitHubPromptOverride: string;
+  customPlaybookPromptOverride: string;
+}
+
+export interface EcosystemPlaybookRecord {
+  id: string;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  description: string;
+  targetAccounts: string[];
+  mentionHandles: string[];
+  tagsKeywords: string[];
+  communityWatchlist: string[];
+  contentAngles: string[];
+  promptRules: string;
+  maxMentionsPerPost: number;
+  includeInReplies: boolean;
+  includeInGithub: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface GitHubRepoRecord {
@@ -245,6 +267,9 @@ export const DEFAULT_CUSTOM_PROMPT_CONFIG: CustomPromptConfig = {
     'Lead with a sharp concrete observation, metric, or builder lesson in under 12 words. Zero AI clichés, zero hashtags, zero links in tweet 1.',
   includeProductFactsOnPersonal: false,
   maxReplyChars: 165,
+  customReplyPromptOverride: '',
+  customGitHubPromptOverride: '',
+  customPlaybookPromptOverride: '',
 };
 
 export interface CampaignPostRecord {
@@ -418,6 +443,37 @@ export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
   audienceProfile: 'Web3 & AI engineers, indie builders, crypto UX designers, and technical founders on Base, Solana, and AI dev-tool Twitter.',
   engagementGoals: ['real peer-to-peer conversations', 'mutual builder relationships', 'bookmarks', 'authentic technical voice'],
   historicalWinners: [],
+};
+
+const SEED_BASE_ECOSYSTEM_PLAYBOOK = {
+  slug: 'base',
+  name: 'Base Builders',
+  enabled: true,
+  description:
+    'Grow with the Base onchain builder community: ship real demos, smart-wallet UX breakthroughs, BaseScan tx proofs, and thoughtful takes that @base and Base builders naturally amplify.',
+  targetAccounts: ['samywalters', 'setova_xyz'],
+  mentionHandles: ['@base', '@jessepollak', '@baseapp', '@buildonbase'],
+  tagsKeywords: ['Base', 'onchain', 'smart wallet', 'BaseScan', 'miniapps', 'consumer crypto', 'BaseTree'],
+  communityWatchlist: [
+    'jessepollak',
+    'base',
+    'buildonbase',
+    'wilsoncusack',
+    '0xAneri',
+    'kabir',
+    'brian_armstrong',
+  ],
+  contentAngles: [
+    'Ship real Base demos with a 15-sec clip + put the BaseScan receipt or live link in the +15m self-reply',
+    'Break down one real engineering tradeoff building on Base (gas sponsorship, smart wallets, session keys, UX)',
+    'Build-in-public milestones for BaseTree & Setova showing concrete before/after user flow',
+    'Sharp builder replies & quote-tweets on @base / @jessepollak threads adding real shipping data',
+  ],
+  promptRules:
+    'Write in authentic Base builder culture: optimistic, concrete, shipping-first, zero cringe shill. Mention @base (and @jessepollak ONLY on major shipped demos/milestones, max 1-2 mentions total, never spam-tag). Zero hashtags unless explicitly requested. Put URLs/BaseScan links in the self-reply note, never in tweet 1.',
+  maxMentionsPerPost: 2,
+  includeInReplies: true,
+  includeInGithub: true,
 };
 
 const SEED_X_NATIVE_REPLY_EXAMPLES: ReadonlyArray<{
@@ -871,6 +927,25 @@ export class GrowthStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_gh_events_created ON github_push_events(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS ecosystem_playbooks (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        description TEXT NOT NULL DEFAULT '',
+        target_accounts_json TEXT NOT NULL DEFAULT '["samywalters"]',
+        mention_handles_json TEXT NOT NULL DEFAULT '[]',
+        tags_keywords_json TEXT NOT NULL DEFAULT '[]',
+        community_watchlist_json TEXT NOT NULL DEFAULT '[]',
+        content_angles_json TEXT NOT NULL DEFAULT '[]',
+        prompt_rules TEXT NOT NULL DEFAULT '',
+        max_mentions_per_post INTEGER NOT NULL DEFAULT 2,
+        include_in_replies INTEGER NOT NULL DEFAULT 1,
+        include_in_github INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     // Safe additive column migrations for existing SQLite volumes
@@ -903,6 +978,12 @@ export class GrowthStore {
       for (const seed of SEED_X_NATIVE_REPLY_EXAMPLES) {
         this.upsertReplyStyleExample({ ...seed, source: 'seed' });
       }
+    }
+
+    // Seed Base Builders ecosystem playbook if none exist yet
+    const pbCount = this.db.prepare('SELECT COUNT(*) AS c FROM ecosystem_playbooks').get() as { c?: number };
+    if ((Number(pbCount?.c) || 0) === 0) {
+      this.upsertPlaybook(SEED_BASE_ECOSYSTEM_PLAYBOOK);
     }
   }
 
@@ -2896,5 +2977,148 @@ export class GrowthStore {
         id,
       );
     return this.getGitHubPushEvent(id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dynamic Ecosystem / Community Playbooks (Base Builders, Solana, AI, etc.)
+  // ---------------------------------------------------------------------------
+
+  private mapPlaybookRow(row: Record<string, unknown>): EcosystemPlaybookRecord {
+    return {
+      id: String(row.id),
+      slug: String(row.slug),
+      name: String(row.name),
+      enabled: Number(row.enabled) !== 0,
+      description: String(row.description ?? ''),
+      targetAccounts: safeJsonParse<string[]>(String(row.target_accounts_json), ['samywalters']),
+      mentionHandles: safeJsonParse<string[]>(String(row.mention_handles_json), []),
+      tagsKeywords: safeJsonParse<string[]>(String(row.tags_keywords_json), []),
+      communityWatchlist: safeJsonParse<string[]>(String(row.community_watchlist_json), []),
+      contentAngles: safeJsonParse<string[]>(String(row.content_angles_json), []),
+      promptRules: String(row.prompt_rules ?? ''),
+      maxMentionsPerPost: Number(row.max_mentions_per_post) || 2,
+      includeInReplies: Number(row.include_in_replies) !== 0,
+      includeInGithub: Number(row.include_in_github) !== 0,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertPlaybook(input: {
+    id?: string;
+    slug?: string;
+    name: string;
+    enabled?: boolean;
+    description?: string;
+    targetAccounts?: string[];
+    mentionHandles?: string[];
+    tagsKeywords?: string[];
+    communityWatchlist?: string[];
+    contentAngles?: string[];
+    promptRules?: string;
+    maxMentionsPerPost?: number;
+    includeInReplies?: boolean;
+    includeInGithub?: boolean;
+  }): EcosystemPlaybookRecord {
+    const cleanSlug = (input.slug?.trim() || input.name)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || `pb-${Date.now()}`;
+    const existing =
+      (input.id ? this.getPlaybookById(input.id) : null) ?? this.getPlaybookBySlug(cleanSlug);
+    const id = existing?.id ?? newId('pbook');
+    const ts = nowIso();
+
+    const targetAccounts = (input.targetAccounts ?? existing?.targetAccounts ?? ['samywalters'])
+      .map(cleanXHandle)
+      .filter(Boolean);
+    const mentionHandles = Array.from(
+      new Set(
+        (input.mentionHandles ?? existing?.mentionHandles ?? [])
+          .map((h) => h.trim())
+          .filter(Boolean)
+          .map((h) => (h.startsWith('@') ? h : `@${h}`)),
+      ),
+    );
+    const tagsKeywords = Array.from(
+      new Set((input.tagsKeywords ?? existing?.tagsKeywords ?? []).map((t) => t.trim()).filter(Boolean)),
+    );
+    const communityWatchlist = Array.from(
+      new Set(
+        (input.communityWatchlist ?? existing?.communityWatchlist ?? [])
+          .map(cleanXHandle)
+          .filter(Boolean),
+      ),
+    );
+    const contentAngles = (input.contentAngles ?? existing?.contentAngles ?? [])
+      .map((a) => a.trim())
+      .filter(Boolean);
+
+    this.db
+      .prepare(
+        `INSERT INTO ecosystem_playbooks
+         (id, slug, name, enabled, description, target_accounts_json, mention_handles_json,
+          tags_keywords_json, community_watchlist_json, content_angles_json, prompt_rules,
+          max_mentions_per_post, include_in_replies, include_in_github, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           name = excluded.name,
+           enabled = excluded.enabled,
+           description = excluded.description,
+           target_accounts_json = excluded.target_accounts_json,
+           mention_handles_json = excluded.mention_handles_json,
+           tags_keywords_json = excluded.tags_keywords_json,
+           community_watchlist_json = excluded.community_watchlist_json,
+           content_angles_json = excluded.content_angles_json,
+           prompt_rules = excluded.prompt_rules,
+           max_mentions_per_post = excluded.max_mentions_per_post,
+           include_in_replies = excluded.include_in_replies,
+           include_in_github = excluded.include_in_github,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        id,
+        cleanSlug,
+        input.name.trim(),
+        (input.enabled ?? existing?.enabled ?? true) ? 1 : 0,
+        (input.description ?? existing?.description ?? '').trim(),
+        JSON.stringify(targetAccounts.length > 0 ? targetAccounts : ['samywalters']),
+        JSON.stringify(mentionHandles),
+        JSON.stringify(tagsKeywords),
+        JSON.stringify(communityWatchlist),
+        JSON.stringify(contentAngles),
+        (input.promptRules ?? existing?.promptRules ?? '').trim(),
+        Math.max(0, Math.min(5, Number(input.maxMentionsPerPost ?? existing?.maxMentionsPerPost ?? 2))),
+        (input.includeInReplies ?? existing?.includeInReplies ?? true) ? 1 : 0,
+        (input.includeInGithub ?? existing?.includeInGithub ?? true) ? 1 : 0,
+        existing?.createdAt ?? ts,
+        ts,
+      );
+    return this.getPlaybookBySlug(cleanSlug)!;
+  }
+
+  getPlaybookById(id: string): EcosystemPlaybookRecord | null {
+    const row = this.db.prepare('SELECT * FROM ecosystem_playbooks WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapPlaybookRow(row) : null;
+  }
+
+  getPlaybookBySlug(slug: string): EcosystemPlaybookRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM ecosystem_playbooks WHERE LOWER(slug) = LOWER(?)')
+      .get(slug.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapPlaybookRow(row) : null;
+  }
+
+  listPlaybooks(onlyEnabled = false): EcosystemPlaybookRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM ecosystem_playbooks ${onlyEnabled ? 'WHERE enabled = 1' : ''} ORDER BY created_at ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPlaybookRow(r));
+  }
+
+  deletePlaybook(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM ecosystem_playbooks WHERE id = ?').run(id);
+    return (Number(res.changes) || 0) > 0;
   }
 }

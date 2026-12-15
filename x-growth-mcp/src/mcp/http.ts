@@ -140,7 +140,7 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
         version: MCP_SERVER_VERSION,
         transport: 'streamable-http-stateless',
         authRequired: !allowUnauth,
-        tools: 29,
+        tools: 30,
       });
       return;
     }

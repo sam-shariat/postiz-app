@@ -9,6 +9,11 @@ import type {
   GrowthStore,
   SocialAccountRecord,
 } from './db.js';
+import {
+  formatPlaybooksForPrompt,
+  getActivePlaybooksForAccount,
+  renderDynamicTemplate,
+} from './playbooks.js';
 import type { PostizClient } from './postiz.js';
 import type { GrowthTelegramBot } from './telegram-bot.js';
 
@@ -195,6 +200,36 @@ export function buildGitHubPostPrompt(params: {
     ),
   ).slice(0, 8);
 
+  const contextHint = `${params.repo.projectName} ${params.repo.fullName} ${params.push.commitMessages.join(' ')}`;
+  const playbookBlock = params.store
+    ? formatPlaybooksForPrompt(
+        getActivePlaybooksForAccount(params.store, params.account.handle, contextHint),
+        'github',
+      )
+    : '';
+
+  if (customCfg?.customGitHubPromptOverride?.trim()) {
+    return renderDynamicTemplate(customCfg.customGitHubPromptOverride.trim(), {
+      account_handle: `@${params.account.handle}`,
+      account_type: params.account.accountType,
+      project_name: params.repo.projectName,
+      project_url: params.repo.projectUrl ?? '',
+      branch: params.push.branch,
+      commit_count: String(params.push.commitCount),
+      files_changed: String(params.push.filesChanged),
+      additions: String(params.push.additions),
+      deletions: String(params.push.deletions),
+      areas: areaBuckets.join(', ') || 'core app',
+      commit_messages: params.push.commitMessages.slice(0, 8).map((m) => `- ${m.split('\n')[0]}`).join('\n'),
+      release_notes: params.push.releaseBody?.slice(0, 350) ?? '',
+      voice_role: vp.role,
+      voice_tone: vp.tone.join('; '),
+      vocab_rules: vp.vocabularyRules.join('; '),
+      playbook_block: playbookBlock,
+      post_extra_rules: customCfg.postExtraRules ?? '',
+    });
+  }
+
   return `
 You are writing ONE crisp, authentic build-in-public X post for @${params.account.handle} (${params.account.accountType} account) about a major code push just shipped for ${params.repo.projectName}.
 
@@ -203,6 +238,7 @@ ACCOUNT VOICE:
 - Tone: ${vp.tone.join('; ')}
 - Vocabulary rules: ${vp.vocabularyRules.join('; ')}
 ${customCfg?.postExtraRules ? `- Extra post rules: ${customCfg.postExtraRules}` : ''}
+${playbookBlock ? `\n${playbookBlock}\n` : ''}
 
 SHIPPED CODE SUMMARY (translate engineering work into a sharp, human builder post — NEVER dump raw git hashes, internal file paths, or secret details):
 - Project: ${params.repo.projectName}${params.repo.projectUrl ? ` (${params.repo.projectUrl} — DO NOT put URL in tweet 1; put it in selfReplyNote)` : ''}

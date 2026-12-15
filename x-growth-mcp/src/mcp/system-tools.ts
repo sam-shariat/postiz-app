@@ -40,6 +40,14 @@ import {
   formatOptimizationTelegramHtml,
   recordFeedbackOutcome,
 } from '../system/optimizer.js';
+import {
+  generatePlaybookPostOptions,
+  syncPlaybookWatchlistToAccounts,
+} from '../system/playbooks.js';
+import {
+  syncWatchlistFromEngagements,
+  syncWatchlistFromLikes,
+} from '../system/watchlist-sync.js';
 import { sniffMediaType, type PostizClient } from '../system/postiz.js';
 import type { XDataProvider } from '../system/provider.js';
 import type { GrowthTelegramBot } from '../system/telegram-bot.js';
@@ -1481,6 +1489,134 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
               ].join('\n')
             : 'No GitHub push events recorded yet.';
         return ok(md, { events });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 11. Dynamic Ecosystem Playbooks (Base, Solana, AI, etc.) & Watchlist Sync
+  // =========================================================================
+  server.registerTool(
+    'x_community_playbook',
+    {
+      title: 'Dynamic Community Playbooks (Base, etc.) & Liked/Engaged Watchlist Sync',
+      description:
+        'Manage dynamic ecosystem playbooks (like Base Builders: target mentions, keywords, community watchlist, prompt rules), generate ecosystem-native posts, OR sync accounts you liked/engaged >= 2 times into your watchlist.',
+      inputSchema: {
+        action: z
+          .enum([
+            'list_playbooks',
+            'upsert_playbook',
+            'generate_post',
+            'sync_playbook_watchlist',
+            'sync_watchlist_from_likes',
+            'sync_watchlist_from_engagements',
+          ])
+          .optional()
+          .describe('Default: list_playbooks'),
+        slug: z.string().optional().describe('Playbook slug, e.g. "base"'),
+        name: z.string().optional().describe('Playbook name, e.g. "Base Builders"'),
+        description: z.string().optional(),
+        mention_handles: z.array(z.string()).optional(),
+        tags_keywords: z.array(z.string()).optional(),
+        community_watchlist: z.array(z.string()).optional(),
+        content_angles: z.array(z.string()).optional(),
+        prompt_rules: z.string().optional(),
+        handle: z.string().optional().describe('X handle (default: samywalters)'),
+        topic: z.string().optional().describe('Topic or milestone to draft a playbook post about'),
+        min_threshold: z.number().int().min(1).max(20).optional().describe('Minimum likes/interactions to auto-add to watchlist (default: 2)'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'list_playbooks';
+        const handle = args.handle ?? 'samywalters';
+
+        if (action === 'sync_watchlist_from_likes') {
+          const r = await syncWatchlistFromLikes({
+            store: deps.store,
+            handle,
+            minLikes: args.min_threshold ?? 2,
+          });
+          return ok(
+            `## Liked-Posts Watchlist Sync (${r.account})\n- Scanned **${r.scannedItems}** liked tweets (est. API cost ~\$${r.estimatedApiCostUsd})\n- Qualified (>= ${r.minThreshold} likes): **${r.qualifiedAuthors.length}**\n- Added to watchlist: ${r.addedHandles.length > 0 ? r.addedHandles.join(', ') : 'none new'}`,
+            r as unknown as Record<string, unknown>,
+          );
+        }
+
+        if (action === 'sync_watchlist_from_engagements') {
+          const r = await syncWatchlistFromEngagements({
+            store: deps.store,
+            provider: deps.provider,
+            handle,
+            minInteractions: args.min_threshold ?? 2,
+          });
+          return ok(
+            `## Engagement Watchlist Sync (${r.account} · \$0 Apify)\n- Scanned **${r.scannedItems}** recent replies/quotes\n- Qualified (>= ${r.minThreshold} interactions): **${r.qualifiedAuthors.length}**\n- Added to watchlist: ${r.addedHandles.length > 0 ? r.addedHandles.join(', ') : 'none new'}`,
+            r as unknown as Record<string, unknown>,
+          );
+        }
+
+        if (action === 'upsert_playbook') {
+          if (!args.name && !args.slug) return fail('name or slug is required.');
+          const pb = deps.store.upsertPlaybook({
+            slug: args.slug,
+            name: args.name ?? args.slug!,
+            description: args.description,
+            mentionHandles: args.mention_handles,
+            tagsKeywords: args.tags_keywords,
+            communityWatchlist: args.community_watchlist,
+            contentAngles: args.content_angles,
+            promptRules: args.prompt_rules,
+          });
+          return ok(`Saved community playbook **${pb.name}** (\`${pb.slug}\`, ${pb.mentionHandles.join(', ')}).`, {
+            playbook: pb,
+          });
+        }
+
+        if (action === 'sync_playbook_watchlist') {
+          const pb = deps.store.getPlaybookBySlug(args.slug ?? 'base') ?? deps.store.listPlaybooks()[0];
+          if (!pb) return fail('Playbook not found.');
+          const res = syncPlaybookWatchlistToAccounts(deps.store, pb.id);
+          return ok(
+            `Synced **${res.playbook}** watchlist into ${res.accountsUpdated.join(', ')} (+${res.addedTotal} handles added).`,
+            res as unknown as Record<string, unknown>,
+          );
+        }
+
+        if (action === 'generate_post') {
+          const pb = deps.store.getPlaybookBySlug(args.slug ?? 'base') ?? deps.store.listPlaybooks()[0];
+          if (!pb) return fail('Playbook not found.');
+          const acct = deps.store.getAccountByHandle(handle) ?? deps.store.listAccounts()[0]!;
+          const options = await generatePlaybookPostOptions({
+            store: deps.store,
+            playbook: pb,
+            account: acct,
+            topic: args.topic,
+            geminiApiKey: deps.getGeminiApiKey?.() ?? '',
+            geminiJson: deps.geminiJson,
+          });
+          const md = [
+            `## ${pb.name} Post Drafts for @${acct.handle}`,
+            ...options.map(
+              (o, i) =>
+                `### Option ${i + 1}: ${o.angle} (${o.charCount} chars · ${o.auditStatus})\n\`\`\`\n${o.text}\n\`\`\`${o.selfReplyNote ? `\n*+15m self-reply:* ${o.selfReplyNote}` : ''}`,
+            ),
+          ].join('\n\n');
+          return ok(md, { playbook: pb.slug, account: `@${acct.handle}`, options });
+        }
+
+        const list = deps.store.listPlaybooks(false);
+        const md = [
+          `## Community Playbooks (${list.length})`,
+          ...list.map(
+            (p) =>
+              `- **${p.name}** (\`${p.slug}\`, ${p.enabled ? 'ACTIVE' : 'PAUSED'}): mentions ${p.mentionHandles.join(', ')} · watchlist ${p.communityWatchlist.length} handles`,
+          ),
+        ].join('\n');
+        return ok(md, { playbooks: list });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

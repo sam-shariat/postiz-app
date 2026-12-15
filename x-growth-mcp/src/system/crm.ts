@@ -130,7 +130,7 @@ export function shouldContinueThread(
 }
 
 const CONCRETE_MECHANISM_PATTERN =
-  /\b(cap|caps|limit|limits|bound|bounded|revoke|revoking|latency|slippage|gas|fee|fees|signing|signer|custody|non-custodial|allowance|session|hook|preflight|audit|retention|exit|unwind|spread|liquidity|margin|orderbook|fill|timeout|retry|cursor|webhook|latency|cost|reliability|drop-off|blast radius|state drift)\b/i;
+  /\b(cap|caps|limit|limits|bound|bounded|revoke|revoking|latency|slippage|gas|fee|fees|signing|signer|custody|non-custodial|allowance|session|hook|preflight|audit|retention|exit|unwind|spread|liquidity|margin|orderbook|fill|timeout|retry|retries|cursor|webhook|cost|reliability|drop-off|blast radius|state drift|rpc|eval|evals|prompt|prompts|model|models|agent|agents|mcp|sdk|api|cache|reorg|block|blockhash|tx|auth|keys?|infra|prod|rate limit|demo|flow|ui|ux|sqlite|postgres|contract)\b/i;
 
 /**
  * Mirrors X's open-source `grox/` reply grader (`0–3` scale) BEFORE a reply ever reaches Telegram:
@@ -163,11 +163,11 @@ export function gradeReplyGroxStyle(params: {
   const hasQuestion = cleaned.includes('?');
   const hasMechanism = CONCRETE_MECHANISM_PATTERN.test(cleaned);
   const hasNumberOrMetric = /\b\d+(?:\.\d+)?(?:%|x|k|m|b|h|m|s|\/\d+)?\b/i.test(cleaned);
-  const hasCleanLength = cleaned.length >= 55 && cleaned.length <= 205;
+  const hasCleanLength = cleaned.length >= 28 && cleaned.length <= 185;
   const hasMultiTurnContext = (params.priorTurns?.length ?? 0) > 0;
 
   // Score 1: barely passed specificity (too short or zero concrete angle/question)
-  if (cleaned.length < 45 && !hasQuestion && !hasMechanism) {
+  if (cleaned.length < 24 && !hasQuestion && !hasMechanism) {
     return {
       score: 1,
       reason: 'Grox 1/3 (too shallow — lacks concrete mechanism, example, or targeted question)',

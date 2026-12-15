@@ -1,5 +1,5 @@
 /**
- * Interactive 6-tab Setova Social Growth OS Command Center UI.
+ * Interactive 7-tab Setova Social Growth OS Command Center UI.
  * Zero external CDN dependencies; all dynamic strings are HTML-escaped on render.
  */
 
@@ -9,7 +9,7 @@ export function renderDashboardLoginHtml(): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Sign In · Setova Social Growth OS</title>
+  <title>Sign In · Social Growth OS</title>
   <style>
     :root {
       --bg:#090C0A; --surface:#111613; --border:rgba(242,245,239,.1);
@@ -45,8 +45,8 @@ export function renderDashboardLoginHtml(): string {
 </head>
 <body>
   <form class="card" id="loginForm">
-    <div class="brand"><span class="dot"></span><h1>Setova Social Growth OS</h1></div>
-    <p>Enter your <code>X_GROWTH_MCP_API_KEY</code> to open the Command Center. Your browser receives an HttpOnly session cookie so the key never stays in the URL.</p>
+    <div class="brand"><span class="dot"></span><h1>Social Growth OS</h1></div>
+    <p>Enter your <code>X_GROWTH_MCP_API_KEY</code> to open the Command Center. Sets an HttpOnly session cookie so the key never stays in the URL.</p>
     <label for="apiKey">MCP API Key</label>
     <input id="apiKey" type="password" autocomplete="current-password" placeholder="Paste X_GROWTH_MCP_API_KEY..." required />
     <button type="submit" id="submitBtn">Unlock Command Center</button>
@@ -68,9 +68,7 @@ export function renderDashboardLoginHtml(): string {
           body: JSON.stringify({ apiKey: document.getElementById('apiKey').value.trim() }),
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Authentication failed');
-        }
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Authentication failed');
         window.location.href = '/dashboard';
       } catch (ex) {
         err.textContent = ex.message || 'Sign in failed';
@@ -88,6 +86,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
     initialState !== undefined
       ? JSON.stringify(initialState).replace(/</g, '\\u003c').replace(/-->/g, '--\\u003e')
       : 'null';
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -96,149 +95,180 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
   <title>Setova Social Growth OS · Command Center</title>
   <style>
     :root {
-      --bg:#090C0A; --surface:#111613; --surface2:#161D19; --inset:#0B0F0D;
-      --line:rgba(242,245,239,.09); --line-strong:rgba(242,245,239,.18);
-      --ink:#F2F5EF; --muted:#8EA096; --lime:#D8FF40; --jade:#3FBF8A;
-      --amber:#FBBF24; --red:#F87171; --blue:#60A5FA; --purple:#C084FC;
+      --bg:#080B09; --surface:#101512; --surface2:#161E19; --inset:#0A0E0C;
+      --line:rgba(242,245,239,.085); --line-strong:rgba(242,245,239,.17);
+      --ink:#F3F6F0; --ink2:#D4DDD7; --muted:#889A90;
+      --lime:#D8FF40; --jade:#3FBF8A; --amber:#FBBF24; --red:#F87171; --blue:#60A5FA; --purple:#C084FC;
     }
     * { box-sizing:border-box; }
     body {
       margin:0; background:var(--bg); color:var(--ink);
       font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
-      padding-bottom:80px;
+      padding-bottom:84px; -webkit-font-smoothing:antialiased;
     }
     a { color:var(--jade); text-decoration:none; }
     a:hover { text-decoration:underline; }
     code { font-family:ui-monospace,Menlo,monospace; background:rgba(255,255,255,.06); padding:1px 5px; border-radius:4px; font-size:12px; }
 
-    /* Sticky Topbar */
+    /* Topbar */
     .topbar {
-      position:sticky; top:0; z-index:40; backdrop-filter:blur(14px);
-      background:rgba(9,12,10,.88); border-bottom:1px solid var(--line);
+      position:sticky; top:0; z-index:40; backdrop-filter:blur(16px);
+      background:rgba(8,11,9,.9); border-bottom:1px solid var(--line);
     }
     .topbar-inner {
-      max-width:1280px; margin:0 auto; padding:12px 20px;
+      max-width:1300px; margin:0 auto; padding:11px 22px;
       display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;
     }
     .brand { display:flex; align-items:center; gap:10px; }
     .brand-dot { width:9px; height:9px; border-radius:999px; background:var(--lime); box-shadow:0 0 12px var(--lime); }
-    .brand-title { font-weight:700; font-size:15.5px; letter-spacing:-.02em; }
-    .brand-sub { color:var(--muted); font-size:12px; }
+    .brand-title { font-weight:700; font-size:15px; letter-spacing:-.02em; }
+    .brand-sub { color:var(--muted); font-size:11.5px; }
 
     .pills { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
     .pill {
-      display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
-      font-size:11.5px; font-weight:600; border:1px solid var(--line); background:var(--surface);
-      color:var(--muted);
+      display:inline-flex; align-items:center; gap:5px; padding:2.5px 8.5px; border-radius:999px;
+      font-size:11px; font-weight:600; border:1px solid var(--line); background:var(--surface);
+      color:var(--muted); letter-spacing:.01em;
     }
-    .pill.ok { color:var(--jade); border-color:rgba(63,191,138,.35); background:rgba(63,191,138,.1); }
-    .pill.warn { color:var(--amber); border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.1); }
-    .pill.danger { color:var(--red); border-color:rgba(248,113,113,.4); background:rgba(248,113,113,.12); }
-    .pill.lime { color:var(--lime); border-color:rgba(216,255,64,.35); background:rgba(216,255,64,.1); }
-    .pill.blue { color:var(--blue); border-color:rgba(96,165,250,.35); background:rgba(96,165,250,.1); }
-    .pill.purple { color:var(--purple); border-color:rgba(192,132,252,.35); background:rgba(192,132,252,.1); }
+    .pill.ok { color:var(--jade); border-color:rgba(63,191,138,.32); background:rgba(63,191,138,.1); }
+    .pill.warn { color:var(--amber); border-color:rgba(251,191,36,.32); background:rgba(251,191,36,.1); }
+    .pill.danger { color:var(--red); border-color:rgba(248,113,113,.38); background:rgba(248,113,113,.12); }
+    .pill.lime { color:var(--lime); border-color:rgba(216,255,64,.32); background:rgba(216,255,64,.1); }
+    .pill.blue { color:var(--blue); border-color:rgba(96,165,250,.32); background:rgba(96,165,250,.1); }
+    .pill.purple { color:var(--purple); border-color:rgba(192,132,252,.32); background:rgba(192,132,252,.1); }
 
-    .actions { display:flex; flex-wrap:wrap; gap:7px; align-items:center; }
+    .actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
     button, .btn {
-      display:inline-flex; align-items:center; justify-content:center; gap:6px;
+      display:inline-flex; align-items:center; justify-content:center; gap:5px;
       padding:7px 12px; border-radius:9px; border:1px solid var(--line-strong);
-      background:var(--surface2); color:var(--ink); font:600 12.5px/1.2 inherit;
-      cursor:pointer; transition:border-color .15s, background .15s, opacity .15s;
+      background:var(--surface2); color:var(--ink); font:600 12.2px/1.2 inherit;
+      cursor:pointer; transition:border-color .14s, background .14s, transform .08s;
     }
-    button:hover, .btn:hover { border-color:rgba(242,245,239,.35); background:#1C2520; text-decoration:none; }
-    button:disabled { opacity:.5; cursor:not-allowed; }
-    button.primary { background:var(--lime); color:#090C0A; border-color:var(--lime); }
-    button.primary:hover { background:#E2FF6A; }
-    button.jade { background:rgba(63,191,138,.16); color:var(--jade); border-color:rgba(63,191,138,.4); }
-    button.jade:hover { background:rgba(63,191,138,.25); }
-    button.danger { background:rgba(248,113,113,.14); color:var(--red); border-color:rgba(248,113,113,.38); }
-    button.danger:hover { background:rgba(248,113,113,.24); }
-    button.sm { padding:5px 9px; font-size:12px; border-radius:7px; }
+    button:hover, .btn:hover { border-color:rgba(242,245,239,.34); background:#1B241F; text-decoration:none; }
+    button:active { transform:translateY(0.5px); }
+    button:disabled { opacity:.48; cursor:not-allowed; }
+    button.primary { background:var(--lime); color:#080B09; border-color:var(--lime); }
+    button.primary:hover { background:#E3FF6B; }
+    button.jade { background:rgba(63,191,138,.14); color:var(--jade); border-color:rgba(63,191,138,.36); }
+    button.jade:hover { background:rgba(63,191,138,.24); }
+    button.danger { background:rgba(248,113,113,.12); color:var(--red); border-color:rgba(248,113,113,.34); }
+    button.danger:hover { background:rgba(248,113,113,.22); }
+    button.sm { padding:5px 9.5px; font-size:11.8px; border-radius:8px; }
+    button.xs { padding:3px 7.5px; font-size:11px; border-radius:6px; }
     button.ghost { background:transparent; border-color:var(--line); color:var(--muted); }
-    button.ghost:hover { color:var(--ink); }
+    button.ghost:hover { color:var(--ink); border-color:var(--line-strong); }
 
     /* Tabs */
-    .tabs-wrap { max-width:1280px; margin:0 auto; padding:0 20px; border-top:1px solid var(--line); display:flex; gap:4px; overflow-x:auto; }
+    .tabs-wrap { max-width:1300px; margin:0 auto; padding:0 22px; border-top:1px solid var(--line); display:flex; gap:2px; overflow-x:auto; }
     .tab-btn {
       border:none; border-bottom:2px solid transparent; border-radius:0; background:transparent;
-      color:var(--muted); padding:11px 14px; font-weight:600; font-size:13px; white-space:nowrap;
+      color:var(--muted); padding:10px 13px; font-weight:600; font-size:12.8px; white-space:nowrap;
     }
     .tab-btn:hover { color:var(--ink); background:transparent; }
     .tab-btn.active { color:var(--lime); border-bottom-color:var(--lime); }
     .tab-cnt {
-      display:inline-block; padding:1px 6px; border-radius:999px; font-size:11px;
-      background:rgba(255,255,255,.08); color:var(--ink); margin-left:4px;
+      display:inline-block; padding:1px 6px; border-radius:999px; font-size:10.8px;
+      background:rgba(255,255,255,.07); color:var(--ink2); margin-left:4px;
       font-variant-numeric:tabular-nums;
     }
     .tab-btn.active .tab-cnt { background:rgba(216,255,64,.16); color:var(--lime); }
 
-    /* Main Container */
-    .wrap { max-width:1280px; margin:20px auto 0; padding:0 20px; }
+    /* Layout */
+    .wrap { max-width:1300px; margin:20px auto 0; padding:0 22px; }
     .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }
-    .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:14px; }
-    @media (max-width:520px) { .grid2 { grid-template-columns:1fr; } }
+    .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
+    .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:14px; }
+    @media (max-width:560px) { .grid2 { grid-template-columns:1fr; } .topbar-inner, .wrap, .tabs-wrap { padding-inline:14px; } }
 
     .card {
       background:var(--surface); border:1px solid var(--line); border-radius:14px;
       padding:16px 18px;
     }
     .card + .card { margin-top:14px; }
+    .subcard { background:var(--inset); border:1px solid var(--line); border-radius:11px; padding:12px 14px; }
     .section-title {
-      font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.07em;
-      color:var(--muted); margin:20px 0 10px; display:flex; align-items:center; justify-content:space-between;
+      font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:.08em;
+      color:var(--muted); margin:22px 0 10px; display:flex; align-items:center; justify-content:space-between;
     }
-    .kpi-label { font-size:11.5px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
-    .kpi-val { font-size:24px; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
+    .kpi-label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; font-weight:600; }
+    .kpi-val { font-size:23px; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
     .kpi-sub { font-size:12px; color:var(--muted); margin-top:2px; }
 
     .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .between { justify-content:space-between; }
-    .muted { color:var(--muted); font-size:12.5px; }
+    .muted { color:var(--muted); font-size:12.2px; }
     .mono { font-family:ui-monospace,Menlo,monospace; font-size:12px; }
 
-    /* Filter Bar */
+    /* Filters */
     .filters {
       display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:14px;
       padding:10px 12px; background:var(--surface); border:1px solid var(--line); border-radius:12px;
     }
-    select, input[type="text"], input[type="number"], input[type="datetime-local"], input[type="date"], textarea {
+    select, input[type="text"], input[type="url"], input[type="number"], input[type="datetime-local"], input[type="date"], textarea {
       background:var(--inset); color:var(--ink); border:1px solid var(--line-strong);
       border-radius:8px; padding:7px 10px; font:13px/1.4 inherit; outline:none;
     }
     select:focus, input:focus, textarea:focus { border-color:var(--lime); }
-    textarea { width:100%; resize:vertical; min-height:76px; font-family:ui-monospace,Menlo,monospace; font-size:12.5px; }
+    textarea { width:100%; resize:vertical; min-height:66px; font-family:ui-monospace,Menlo,monospace; font-size:12.5px; }
+    label.field { display:block; margin-bottom:10px; }
+    label.field > span { display:block; font-size:11.5px; color:var(--muted); margin-bottom:4px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
 
-    /* Conversation / Post Item */
+    /* Post Cards (Polished + Clamped) */
     .item-card {
       background:var(--surface); border:1px solid var(--line); border-radius:14px;
-      padding:16px 18px; margin-bottom:12px;
+      padding:15px 17px; margin-bottom:12px; transition:border-color .15s;
     }
-    .item-card.high { border-color:rgba(248,113,113,.38); }
-    .parent-box {
-      margin:8px 0; padding:8px 11px; border-left:2px solid var(--muted);
-      background:rgba(255,255,255,.025); border-radius:0 8px 8px 0; font-size:12.5px; color:var(--muted);
-    }
-    .post-text { margin:9px 0; font-size:13.8px; color:#E4ECE7; white-space:pre-wrap; }
-    .why-line { font-size:12px; color:var(--jade); margin:4px 0 10px; }
+    .item-card:hover { border-color:rgba(242,245,239,.18); }
+    .item-card.high { border-left:3px solid var(--red); }
 
-    .variant-tabs { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 8px; }
+    .post-box {
+      margin:10px 0 8px; padding:11px 13px; background:var(--inset);
+      border:1px solid var(--line); border-radius:10px;
+    }
+    .parent-box {
+      margin-bottom:8px; padding:7px 10px; border-left:2px solid var(--muted);
+      background:rgba(255,255,255,.025); border-radius:0 7px 7px 0; font-size:12px; color:var(--muted);
+    }
+    .post-text { font-size:13.6px; color:#E7EFEA; white-space:pre-wrap; line-height:1.52; }
+    .post-text.clamped {
+      display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;
+    }
+    .expand-link {
+      background:none; border:none; padding:4px 0 0; color:var(--lime); font-size:11.8px; font-weight:600;
+      cursor:pointer;
+    }
+    .expand-link:hover { background:none; text-decoration:underline; }
+
+    .why-line { font-size:11.8px; color:var(--jade); margin:6px 0 0; }
+
+    .reply-zone {
+      margin-top:10px; padding:10px 12px; background:rgba(216,255,64,.025);
+      border:1px solid rgba(216,255,64,.12); border-radius:10px;
+    }
+    .variant-tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; align-items:center; justify-content:space-between; }
     .var-btn {
-      padding:4px 10px; border-radius:999px; font-size:11.5px; font-weight:600;
+      padding:4px 10px; border-radius:999px; font-size:11.3px; font-weight:600;
       background:var(--inset); border:1px solid var(--line); color:var(--muted);
     }
-    .var-btn.active { background:rgba(216,255,64,.14); border-color:rgba(216,255,64,.45); color:var(--lime); }
-
+    .var-btn.active { background:rgba(216,255,64,.15); border-color:rgba(216,255,64,.48); color:var(--lime); }
     .char-counter { font-family:ui-monospace,Menlo,monospace; font-size:11.5px; color:var(--muted); }
     .char-counter.over { color:var(--red); font-weight:700; }
 
+    /* Prompt Pre */
+    pre.prompt-view {
+      margin:0; padding:14px; background:var(--inset); border:1px solid var(--line);
+      border-radius:10px; white-space:pre-wrap; word-break:break-word;
+      font:12px/1.55 ui-monospace,Menlo,monospace; color:#CFE3D7; max-height:420px; overflow:auto;
+    }
+
     /* Table */
     .table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:12px; background:var(--surface); }
-    table { width:100%; border-collapse:collapse; font-size:12.8px; }
-    th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; }
-    th { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); background:rgba(255,255,255,.02); }
+    table { width:100%; border-collapse:collapse; font-size:12.6px; }
+    th, td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--line); vertical-align:middle; }
+    th { font-size:10.8px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); background:rgba(255,255,255,.02); }
     tr:last-child td { border-bottom:none; }
 
-    /* Meter Bar */
+    /* Meter */
     .meter { height:7px; background:rgba(255,255,255,.08); border-radius:999px; overflow:hidden; margin-top:5px; }
     .meter > div { height:100%; background:var(--lime); border-radius:999px; transition:width .25s; }
     .meter.jade > div { background:var(--jade); }
@@ -246,18 +276,18 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
 
     /* Toast */
     .toast {
-      position:fixed; bottom:20px; right:20px; z-index:90; max-width:420px;
+      position:fixed; bottom:20px; right:20px; z-index:90; max-width:440px;
       padding:11px 15px; border-radius:11px; border:1px solid var(--line-strong);
-      background:#161E19; color:var(--ink); font-size:13px; box-shadow:0 16px 40px rgba(0,0,0,.55);
+      background:#151E19; color:var(--ink); font-size:12.8px; box-shadow:0 16px 40px rgba(0,0,0,.55);
       display:none;
     }
     .toast.show { display:block; }
-    .toast.ok { border-color:rgba(63,191,138,.5); }
-    .toast.err { border-color:rgba(248,113,113,.6); color:#FECACA; }
+    .toast.ok { border-color:rgba(63,191,138,.55); }
+    .toast.err { border-color:rgba(248,113,113,.65); color:#FECACA; }
 
     /* Modal */
     .modal-bg {
-      position:fixed; inset:0; z-index:80; background:rgba(0,0,0,.72);
+      position:fixed; inset:0; z-index:80; background:rgba(0,0,0,.74);
       display:none; place-items:center; padding:20px;
     }
     .modal-bg.open { display:grid; }
@@ -270,7 +300,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
     .turn.them { background:var(--inset); }
     .empty { padding:26px; text-align:center; color:var(--muted); border:1px dashed var(--line); border-radius:12px; }
     .chips { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; }
-    .chip { padding:2px 8px; border-radius:999px; font-size:11.5px; background:rgba(255,255,255,.06); color:#D5DFD9; }
+    .chip { padding:2px 8px; border-radius:999px; font-size:11.3px; background:rgba(255,255,255,.06); color:var(--ink2); }
   </style>
 </head>
 <body>
@@ -304,6 +334,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')">Campaigns <span class="tab-cnt" id="cnt-campaigns">0</span></button>
       <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')">CRM <span class="tab-cnt" id="cnt-crm">0</span></button>
       <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')">Dispatch &amp; Optimizer <span class="tab-cnt" id="cnt-dispatch">0</span></button>
+      <button class="tab-btn" data-tab="config" onclick="switchTab('config')">Config &amp; Prompts</button>
     </nav>
   </header>
 
@@ -342,10 +373,14 @@ const FILTERS = {
   postStatus: 'all',
   crmTier: 'all',
   crmSearch: '',
+  promptPreviewHandle: '@samywalters',
+  voiceEditHandle: 'samywalters',
 };
-const DRAFT_STATE = {}; // convId -> { variantIdx, text }
-const POST_EDIT_OPEN = {}; // postId -> bool
+const DRAFT_STATE = {};
+const EXPANDED_POSTS = {};
+const POST_EDIT_OPEN = {};
 let SHOW_ADD_POST = false;
+let SHOW_NEW_CAMPAIGN = false;
 
 function esc(v) {
   return String(v ?? '')
@@ -405,7 +440,7 @@ async function api(path, options = {}) {
 async function loadState(showToast = false) {
   try {
     STATE = await api('/api/dashboard/state');
-    if (!FILTERS.campaignId && STATE.campaigns.length > 0) {
+    if (STATE.campaigns.length > 0 && !STATE.campaigns.some((c) => c.id === FILTERS.campaignId)) {
       FILTERS.campaignId = STATE.campaigns[0].id;
     }
     renderTopbar();
@@ -429,7 +464,7 @@ function renderTopbar() {
   if (!STATE) return;
   const s = STATE.server;
   document.getElementById('subMeta').textContent =
-    'v' + s.version + ' · ' + s.tools + ' MCP tools · updated ' + fmtRel(s.generatedAt);
+    'v' + s.version + ' · ' + s.tools + ' MCP tools · model: ' + (s.draftModel || 'gemini') + ' · ' + fmtRel(s.generatedAt);
   document.getElementById('postizLink').href = s.postizUrl || 'https://postiz.ai-cdn.xyz';
 
   const linkedCount = STATE.accounts.filter((a) => a.connectedIntegrationId).length;
@@ -441,10 +476,10 @@ function renderTopbar() {
     ? '<span class="pill danger">PAUSED</span>'
     : '<span class="pill ok">Telegram Active</span>');
   pills.push(s.autoDispatchEnabled
-    ? '<span class="pill lime">Phase C Auto-Dispatch ON</span>'
-    : '<span class="pill">Copy-Only Mode</span>');
+    ? '<span class="pill lime">Phase C Auto-Dispatch</span>'
+    : '<span class="pill">Copy-Only</span>');
   if (s.schedulerEnabled) {
-    pills.push('<span class="pill blue">Cron ' + s.inboundIntervalMinutes + 'm / ' + s.outboundIntervalHours + 'h</span>');
+    pills.push('<span class="pill blue">Cron ' + s.inboundIntervalMinutes + 'm/' + s.outboundIntervalHours + 'h</span>');
   }
   document.getElementById('statusPills').innerHTML = pills.join('');
 
@@ -457,13 +492,12 @@ function renderTopbar() {
     pauseBtn.className = 'sm danger';
   }
 
-  // Tab counts
   const openIn = STATE.inbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
   const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
   const queuedDisp = STATE.dispatch.items.filter((d) => d.status === 'queued').length;
   document.getElementById('cnt-inbound').textContent = openIn;
   document.getElementById('cnt-outbound').textContent = openOut;
-  document.getElementById('cnt-campaigns').textContent = STATE.campaignPosts.length;
+  document.getElementById('cnt-campaigns').textContent = STATE.campaigns.length;
   document.getElementById('cnt-crm').textContent = STATE.people.length;
   document.getElementById('cnt-dispatch').textContent = queuedDisp;
 
@@ -481,6 +515,7 @@ function renderCurrentTab() {
   else if (ACTIVE_TAB === 'campaigns') root.innerHTML = renderCampaignsTab();
   else if (ACTIVE_TAB === 'crm') root.innerHTML = renderCrmTab();
   else if (ACTIVE_TAB === 'dispatch') root.innerHTML = renderDispatchOptimizerTab();
+  else if (ACTIVE_TAB === 'config') root.innerHTML = renderConfigTab();
 }
 
 /* ==================== TAB 1: OVERVIEW ==================== */
@@ -494,36 +529,36 @@ function renderOverview() {
         <div class="row between">
           <div class="row">
             <span class="pill \${a.accountType === 'personal' ? 'lime' : 'ok'}">\${esc(a.accountType.toUpperCase())}</span>
-            <strong style="font-size:17px;">\${esc(a.handle)}</strong>
+            <strong style="font-size:16.5px;">\${esc(a.handle)}</strong>
           </div>
           <span class="pill \${a.connectedIntegrationId ? 'ok' : 'warn'}">\${a.connectedIntegrationId ? 'Postiz Linked' : 'Not Linked'}</span>
         </div>
         <p class="muted" style="margin:8px 0 12px;">\${esc(raw ? raw.voiceRole : '')}</p>
-        <div class="grid4" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));">
-          <div class="card" style="padding:10px 12px;background:var(--inset);">
+        <div class="grid4" style="grid-template-columns:repeat(auto-fit,minmax(125px,1fr));">
+          <div class="subcard">
             <div class="kpi-label">Campaign</div>
-            <div style="font-size:16px;font-weight:700;margin-top:3px;">\${a.campaignPosts.scheduled} sched / \${a.campaignPosts.published} pub</div>
-            <div class="muted">\${a.campaignPosts.approved} approved · \${a.campaignPosts.total} total</div>
+            <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.campaignPosts.scheduled} sched / \${a.campaignPosts.published} pub</div>
+            <div class="muted">\${a.campaignPosts.total} posts</div>
           </div>
-          <div class="card" style="padding:10px 12px;background:var(--inset);">
+          <div class="subcard">
             <div class="kpi-label">Outbound</div>
-            <div style="font-size:16px;font-weight:700;margin-top:3px;">\${a.outboundQueue.pending + a.outboundQueue.saved} open</div>
-            <div class="muted">\${a.outboundQueue.publishedManually} sent · \${a.outboundQueue.approvalRatePct}% approve</div>
+            <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.outboundQueue.pending + a.outboundQueue.saved} open</div>
+            <div class="muted">\${a.outboundQueue.publishedManually} sent</div>
           </div>
-          <div class="card" style="padding:10px 12px;background:var(--inset);">
+          <div class="subcard">
             <div class="kpi-label">Inbound</div>
-            <div style="font-size:16px;font-weight:700;margin-top:3px;">\${a.inbound.pending} pending</div>
-            <div class="muted">\${a.inbound.highPriorityPending} high priority</div>
+            <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.inbound.pending} pending</div>
+            <div class="muted">\${a.inbound.highPriorityPending} high prio</div>
           </div>
-          <div class="card" style="padding:10px 12px;background:var(--inset);">
-            <div class="kpi-label">Phoenix Score</div>
-            <div style="font-size:16px;font-weight:700;margin-top:3px;">\${a.metrics.phoenixQualityScore}</div>
+          <div class="subcard">
+            <div class="kpi-label">Phoenix</div>
+            <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.metrics.phoenixQualityScore}</div>
             <div class="muted">\${a.metrics.bookmarks} bm · \${a.metrics.replies} rep</div>
           </div>
         </div>
         <div style="margin-top:12px;">
-          <div class="muted">Watchlist (\${wl.length} handles):</div>
-          <div class="chips">\${wl.slice(0, 14).map((h) => '<span class="chip">@' + esc(h) + '</span>').join('')}\${wl.length > 14 ? '<span class="chip">+' + (wl.length - 14) + ' more</span>' : ''}</div>
+          <div class="muted">Watchlist (\${wl.length} accounts):</div>
+          <div class="chips">\${wl.slice(0, 12).map((h) => '<span class="chip">@' + esc(h) + '</span>').join('')}\${wl.length > 12 ? '<span class="chip">+' + (wl.length - 12) + ' more</span>' : ''}</div>
         </div>
       </div>\`;
   }).join('');
@@ -539,7 +574,7 @@ function renderOverview() {
             <td class="muted">\${c.lastError ? esc(c.lastError) : '—'}</td>
           </tr>\`).join('')}
         </tbody></table></div>\`
-    : '<div class="empty">No sync cursors recorded yet. Click <strong>Scan Inbound</strong> or <strong>Discover Outbound</strong> above to run your first scan.</div>';
+    : '<div class="empty">No sync cursors recorded yet. Click <strong>Scan Inbound</strong> or <strong>Discover Outbound</strong> above.</div>';
 
   const notifsHtml = STATE.notifications.length
     ? \`<div class="table-wrap"><table>
@@ -558,19 +593,19 @@ function renderOverview() {
 
   return \`
     <div class="grid4">
-      <div class="card"><div class="kpi-label">Scheduled / Published</div><div class="kpi-val">\${t.postsScheduled} / \${t.postsPublished}</div><div class="kpi-sub">\${STATE.campaigns.length} campaign(s) · \${STATE.campaignPosts.length} posts</div></div>
-      <div class="card"><div class="kpi-label">Outbound Queue Open</div><div class="kpi-val">\${t.outboundQueuePending}</div><div class="kpi-sub">Target 3–4 quality replies/day</div></div>
-      <div class="card"><div class="kpi-label">Inbound Pending</div><div class="kpi-val">\${t.inboundPending}</div><div class="kpi-sub">\${t.manualRepliesSent} total replies sent</div></div>
-      <div class="card"><div class="kpi-label">CRM &amp; Dispatch</div><div class="kpi-val">\${STATE.people.length} people</div><div class="kpi-sub">\${STATE.dispatch.items.filter((d) => d.status === 'queued').length} queued · \${t.totalBookmarks} bookmarks</div></div>
+      <div class="card"><div class="kpi-label">Active Campaigns</div><div class="kpi-val">\${STATE.campaigns.length}</div><div class="kpi-sub">\${t.postsScheduled} scheduled · \${t.postsPublished} published · \${STATE.campaignPosts.length} posts</div></div>
+      <div class="card"><div class="kpi-label">Outbound Queue</div><div class="kpi-val">\${t.outboundQueuePending}</div><div class="kpi-sub">Target 3–4 sharp replies/day</div></div>
+      <div class="card"><div class="kpi-label">Inbound Inbox</div><div class="kpi-val">\${t.inboundPending}</div><div class="kpi-sub">\${t.manualRepliesSent} total replies sent</div></div>
+      <div class="card"><div class="kpi-label">CRM &amp; Style Bank</div><div class="kpi-val">\${STATE.people.length} people</div><div class="kpi-sub">\${STATE.config.replyPatterns.examples.length} X-native reply patterns</div></div>
     </div>
 
-    <div class="section-title"><span>Connected Accounts</span></div>
+    <div class="section-title"><span>Connected Accounts</span><button class="xs ghost" onclick="switchTab('config')">Edit Voices &amp; Prompts →</button></div>
     <div class="grid2">\${accountsHtml}</div>
 
     <div class="section-title"><span>Scheduler &amp; Monitor Health</span></div>
     \${cursorsHtml}
 
-    <div class="section-title"><span>Recent Telegram Alert Activity</span></div>
+    <div class="section-title"><span>Recent Telegram Activity</span></div>
     \${notifsHtml}
   \`;
 }
@@ -594,6 +629,11 @@ function getDraftForConv(conv) {
     };
   }
   return DRAFT_STATE[conv.id];
+}
+
+function togglePostExpand(convId) {
+  EXPANDED_POSTS[convId] = !EXPANDED_POSTS[convId];
+  renderCurrentTab();
 }
 
 function renderConversationsTab(kind) {
@@ -628,7 +668,7 @@ function renderConversationsTab(kind) {
       <select onchange="FILTERS.\${isInbound ? 'inboundStatus' : 'outboundStatus'}=this.value; renderCurrentTab();">
         <option value="open" \${statusFilter === 'open' ? 'selected' : ''}>Open (New + Saved)</option>
         <option value="new" \${statusFilter === 'new' ? 'selected' : ''}>New Only</option>
-        <option value="saved" \${statusFilter === 'saved' ? 'selected' : ''}>Saved</option>
+        <option value="saved" \${statusFilter === 'saved' ? 'selected' : ''}>Saved for Later</option>
         <option value="published" \${statusFilter === 'published' ? 'selected' : ''}>Published</option>
         <option value="skipped" \${statusFilter === 'skipped' ? 'selected' : ''}>Skipped</option>
         <option value="all" \${statusFilter === 'all' ? 'selected' : ''}>All Statuses</option>
@@ -639,74 +679,81 @@ function renderConversationsTab(kind) {
         <option value="reply" \${actionFilter === 'reply' ? 'selected' : ''}>Reply</option>
         <option value="quote_tweet" \${actionFilter === 'quote_tweet' ? 'selected' : ''}>Quote Tweet</option>
       </select>\` : ''}
-      <input type="text" placeholder="Search author, topic, text..." value="\${esc(search)}"
+      <input type="text" placeholder="Search author, topic, keywords..." value="\${esc(search)}"
         oninput="FILTERS.\${isInbound ? 'inboundSearch' : 'outboundSearch'}=this.value; renderCurrentTab();" style="min-width:220px;flex:1;" />
       <span class="muted">\${filtered.length} shown</span>
     </div>\`;
 
   if (!filtered.length) {
-    return filterBar + \`<div class="empty">No \${isInbound ? 'inbound interactions' : 'outbound opportunities'} match this filter. Try clicking <strong>\${isInbound ? 'Scan Inbound' : 'Discover Outbound'}</strong> in the top bar.</div>\`;
+    return filterBar + \`<div class="empty">No \${isInbound ? 'inbound interactions' : 'outbound opportunities'} match this filter. Click <strong>\${isInbound ? 'Scan Inbound' : 'Discover Outbound'}</strong> above.</div>\`;
   }
+
+  const maxReply = (STATE.config && STATE.config.promptConfig && STATE.config.promptConfig.maxReplyChars) || 165;
 
   const cards = filtered.map((c) => {
     const person = peopleByHandle[c.authorHandle.toLowerCase()];
     const opts = getConversationOptions(c);
     const draft = getDraftForConv(c);
     const chars = draft.text.length;
+    const isLongPost = c.originalPostText.length > 200 || (c.originalPostText.match(/\\n/g) || []).length >= 3;
+    const isExpanded = Boolean(EXPANDED_POSTS[c.id]);
     const actionBadge = c.recommendedAction === 'quote_tweet'
       ? '<span class="pill purple">QUOTE TWEET</span>'
       : '<span class="pill blue">REPLY</span>';
 
+    const styleLabels = { insightful: 'Insightful', opinionated: 'Contrarian', conversational: 'Question' };
     const variantBtns = opts.map((o, idx) => {
-      const grox = typeof o.groxScore === 'number' ? ' · Grox ' + o.groxScore + '/3' : '';
-      return \`<button class="var-btn \${draft.variantIdx === idx ? 'active' : ''}" onclick="selectVariant('\${esc(c.id)}', \${idx})">#\${idx + 1} \${esc(o.style)}\${esc(grox)}</button>\`;
+      const grox = typeof o.groxScore === 'number' ? ' · ' + o.groxScore + '/3' : '';
+      return \`<button class="var-btn \${draft.variantIdx === idx ? 'active' : ''}" onclick="selectVariant('\${esc(c.id)}', \${idx})">\${esc(styleLabels[o.style] || o.style)}\${esc(grox)}</button>\`;
     }).join('');
-
-    const breakdownEntries = Object.entries(c.scoreBreakdown || {});
-    const breakdownText = breakdownEntries.length
-      ? breakdownEntries.map(([k, v]) => k + ': ' + v).join(' · ')
-      : '';
 
     return \`
       <div class="item-card \${c.priority === 'high' ? 'high' : ''}">
         <div class="row between">
           <div class="row">
-            <strong>@\${esc(c.authorHandle)}</strong>
-            <span class="muted">(\${Number(c.authorFollowers || 0).toLocaleString()} followers)</span>
+            <a href="https://x.com/\${esc(c.authorHandle)}" target="_blank" rel="noreferrer"><strong>@\${esc(c.authorHandle)}</strong></a>
+            <span class="muted">\${Number(c.authorFollowers || 0).toLocaleString()} flw</span>
             <span class="muted">→</span>
             <span class="pill \${c.accountHandle === '@samywalters' ? 'lime' : 'ok'}">\${esc(c.accountHandle)}</span>
-            \${person ? '<span class="pill purple">CRM: ' + esc(person.warmthTier.toUpperCase()) + (person.inCooldown ? ' · 48h cooldown' : '') + '</span>' : ''}
+            \${person ? '<span class="pill purple">' + esc(person.warmthTier.toUpperCase()) + (person.inCooldown ? ' · cooldown' : '') + '</span>' : ''}
             \${isInbound && c.inboundCategory ? '<span class="pill ' + (c.priority === 'high' ? 'danger' : 'warn') + '">' + esc(c.inboundCategory.toUpperCase()) + '</span>' : ''}
-            \${isInbound && c.inboundRelevance ? '<span class="pill">' + esc(c.inboundRelevance) + '</span>' : ''}
             \${!isInbound ? actionBadge : ''}
           </div>
           <div class="row">
-            <span class="pill \${c.status === 'published' ? 'ok' : c.status === 'skipped' ? 'danger' : ''}">\${esc(c.status.toUpperCase())}</span>
             <span class="mono" style="color:var(--jade);">Score \${Math.round(c.relevanceScore)}</span>
             <span class="muted">\${esc(fmtRel(c.discoveredAt))}</span>
+            <a class="btn xs ghost" href="\${esc(c.originalPostUrl)}" target="_blank" rel="noreferrer">Open X ↗</a>
           </div>
         </div>
 
-        \${c.parentPostText ? '<div class="parent-box"><strong>Original post:</strong> ' + esc(c.parentPostText.slice(0, 260)) + '</div>' : ''}
-        <div class="post-text">\${esc(c.originalPostText)}</div>
-        \${c.whyRelevant ? '<div class="why-line">Why relevant: ' + esc(c.whyRelevant) + (breakdownText ? ' (' + esc(breakdownText) + ')' : '') + '</div>' : ''}
+        <div class="post-box">
+          \${c.parentPostText ? '<div class="parent-box"><strong>In reply to:</strong> ' + esc(c.parentPostText.slice(0, 160)) + (c.parentPostText.length > 160 ? '…' : '') + '</div>' : ''}
+          <div class="post-text \${isLongPost && !isExpanded ? 'clamped' : ''}">\${esc(c.originalPostText)}</div>
+          \${isLongPost ? '<button class="expand-link" onclick="togglePostExpand(\\'' + esc(c.id) + '\\')">' + (isExpanded ? 'Show less ▲' : 'Show full post (' + c.originalPostText.length + ' chars) ▼') + '</button>' : ''}
+          \${c.whyRelevant ? '<div class="why-line">' + esc(c.whyRelevant) + '</div>' : ''}
+        </div>
 
-        <div class="variant-tabs">\${variantBtns}</div>
-        <textarea id="ta-\${esc(c.id)}" oninput="onDraftEdit('\${esc(c.id)}', this.value)">\${esc(draft.text)}</textarea>
-
-        <div class="row between" style="margin-top:9px;">
-          <div class="row">
-            <button class="sm primary" onclick="copyDraft('\${esc(c.id)}')">Copy Reply</button>
-            <button class="sm jade" onclick="queueDispatch('\${esc(c.id)}', '\${esc(c.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply')}')">Approve &amp; Queue</button>
-            <button class="sm" onclick="updateConv('\${esc(c.id)}', 'published')">Mark Published</button>
-            <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Save</button>
-            <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'remind_later')">Remind +4h</button>
-            <button class="sm danger" onclick="updateConv('\${esc(c.id)}', 'skipped')">Skip</button>
+        <div class="reply-zone">
+          <div class="variant-tabs">
+            <div class="row">\${variantBtns}</div>
+            <div class="row">
+              <span class="char-counter \${chars > maxReply ? 'over' : ''}" id="cc-\${esc(c.id)}">\${chars}/\${maxReply} chars</span>
+              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}')">↻ Regenerate</button>
+            </div>
           </div>
-          <div class="row">
-            <span class="char-counter \${chars > 280 ? 'over' : ''}" id="cc-\${esc(c.id)}">\${chars}/280</span>
-            <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">Thread</button>
-            <a class="btn sm ghost" href="\${esc(c.originalPostUrl)}" target="_blank" rel="noreferrer">Open X ↗</a>
+          <textarea id="ta-\${esc(c.id)}" oninput="onDraftEdit('\${esc(c.id)}', this.value, \${maxReply})">\${esc(draft.text)}</textarea>
+
+          <div class="row between" style="margin-top:9px;">
+            <div class="row">
+              <button class="sm primary" onclick="copyDraft('\${esc(c.id)}')">Copy Reply</button>
+              <button class="sm jade" onclick="queueDispatch('\${esc(c.id)}', '\${esc(c.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply')}')">Approve &amp; Queue</button>
+              <button class="sm" onclick="updateConv('\${esc(c.id)}', 'published')">Mark Published</button>
+            </div>
+            <div class="row">
+              <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Bookmark</button>
+              <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">Thread</button>
+              <button class="sm danger" onclick="updateConv('\${esc(c.id)}', 'skipped')">Skip</button>
+            </div>
           </div>
         </div>
       </div>\`;
@@ -725,13 +772,30 @@ function selectVariant(convId, idx) {
   renderCurrentTab();
 }
 
-function onDraftEdit(convId, val) {
+function onDraftEdit(convId, val, maxChars = 165) {
   if (!DRAFT_STATE[convId]) DRAFT_STATE[convId] = { variantIdx: 0, text: val };
   else DRAFT_STATE[convId].text = val;
   const cc = document.getElementById('cc-' + convId);
   if (cc) {
-    cc.textContent = val.length + '/280';
-    cc.className = 'char-counter' + (val.length > 280 ? ' over' : '');
+    cc.textContent = val.length + '/' + maxChars + ' chars';
+    cc.className = 'char-counter' + (val.length > maxChars ? ' over' : '');
+  }
+}
+
+async function regenerateReplies(convId) {
+  const btn = document.getElementById('regen-' + convId);
+  if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
+  try {
+    const res = await api('/api/dashboard/conversations/regenerate', {
+      method: 'POST',
+      body: JSON.stringify({ conversationId: convId }),
+    });
+    DRAFT_STATE[convId] = { variantIdx: 0, text: res.suggestion.suggestedText };
+    toast('Regenerated 3 X-native Web3/AI builder replies');
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
+    if (btn) { btn.disabled = false; btn.textContent = '↻ Regenerate'; }
   }
 }
 
@@ -741,9 +805,9 @@ async function copyDraft(convId) {
   if (!text) return toast('Reply text is empty', 'err');
   try {
     await navigator.clipboard.writeText(text);
-    toast('Copied to clipboard — open X to paste');
+    toast('Copied to clipboard — paste on X');
   } catch {
-    toast('Clipboard blocked — select text in box to copy', 'err');
+    toast('Select text in box to copy', 'err');
   }
 }
 
@@ -757,9 +821,7 @@ async function updateConv(convId, status) {
     });
     toast('Marked ' + status);
     await loadState();
-  } catch (err) {
-    toast(err.message, 'err');
-  }
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function queueDispatch(convId, actionType) {
@@ -773,9 +835,7 @@ async function queueDispatch(convId, actionType) {
     });
     toast('Queued for ' + fmtDate(res.dispatchItem.scheduledSendAt) + ' (' + actionType + ')');
     await loadState();
-  } catch (err) {
-    toast(err.message, 'err');
-  }
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function openThread(convId, handle) {
@@ -790,7 +850,7 @@ async function openThread(convId, handle) {
     const p = data.person;
     let html = '';
     if (p) {
-      html += \`<div class="card" style="margin-bottom:12px;background:var(--inset);">
+      html += \`<div class="subcard" style="margin-bottom:12px;">
         <div class="row between">
           <strong>@\${esc(p.handle)}</strong>
           <span class="pill purple">\${esc(p.warmthTier.toUpperCase())}</span>
@@ -821,10 +881,11 @@ function closeModal() {
   document.getElementById('threadModal').classList.remove('open');
 }
 
-/* ==================== TAB 4: CAMPAIGNS ==================== */
+/* ==================== TAB 4: MULTI-PROJECT CAMPAIGNS ==================== */
 function renderCampaignsTab() {
   const campaigns = STATE.campaigns;
   const selectedId = FILTERS.campaignId || (campaigns[0] && campaigns[0].id) || '';
+  const activeCamp = campaigns.find((c) => c.id === selectedId) || null;
   const posts = STATE.campaignPosts.filter((p) => {
     if (selectedId && p.campaignId !== selectedId) return false;
     if (FILTERS.postStatus !== 'all' && p.status !== FILTERS.postStatus) return false;
@@ -837,33 +898,88 @@ function renderCampaignsTab() {
 
   const controls = \`
     <div class="filters">
-      <select onchange="FILTERS.campaignId=this.value; renderCurrentTab();">
-        \${campaigns.length ? campaigns.map((c) => '<option value="' + esc(c.id) + '" ' + (c.id === selectedId ? 'selected' : '') + '>' + esc(c.name) + ' (' + esc(c.startDate) + ')</option>').join('') : '<option value="">No campaigns yet</option>'}
+      <select onchange="FILTERS.campaignId=this.value; renderCurrentTab();" style="min-width:240px;">
+        \${campaigns.length ? campaigns.map((c) => '<option value="' + esc(c.id) + '" ' + (c.id === selectedId ? 'selected' : '') + '>' + esc(c.projectName ? '[' + c.projectName + '] ' : '') + esc(c.name) + '</option>').join('') : '<option value="">No campaigns yet</option>'}
       </select>
       <select onchange="FILTERS.postStatus=this.value; renderCurrentTab();">
         \${['all', 'idea', 'draft', 'needs_review', 'approved', 'scheduled', 'published', 'failed'].map((st) => '<option value="' + st + '" ' + (FILTERS.postStatus === st ? 'selected' : '') + '>' + (st === 'all' ? 'All Statuses' : st.replace('_', ' ')) + '</option>').join('')}
       </select>
-      <button class="sm primary" onclick="SHOW_ADD_POST=!SHOW_ADD_POST; renderCurrentTab();">\${SHOW_ADD_POST ? 'Close Composer' : '+ Add Post'}</button>
-      <button class="sm" onclick="createNewCampaign()">+ Create 30-Day Campaign</button>
+      <button class="sm primary" onclick="SHOW_NEW_CAMPAIGN=!SHOW_NEW_CAMPAIGN; SHOW_ADD_POST=false; renderCurrentTab();">\${SHOW_NEW_CAMPAIGN ? 'Close' : '+ New Campaign'}</button>
+      \${activeCamp ? '<button class="sm jade" onclick="SHOW_ADD_POST=!SHOW_ADD_POST; SHOW_NEW_CAMPAIGN=false; renderCurrentTab();">' + (SHOW_ADD_POST ? 'Close Composer' : '+ Add Post') + '</button>' : ''}
       \${approvedCount > 0 ? \`
-        <button class="sm jade" onclick="pushApprovedToPostiz('draft')">Push \${approvedCount} Approved as Drafts</button>
-        <button class="sm primary" onclick="pushApprovedToPostiz('schedule')">Schedule \${approvedCount} Approved in Postiz</button>
+        <button class="sm" onclick="pushApprovedToPostiz('draft')">Push \${approvedCount} Drafts</button>
+        <button class="sm primary" onclick="pushApprovedToPostiz('schedule')">Schedule \${approvedCount} in Postiz</button>
       \` : ''}
+      \${activeCamp ? '<button class="sm danger" style="margin-left:auto;" onclick="deleteActiveCampaign(\\'' + esc(activeCamp.id) + '\\', \\'' + esc(activeCamp.name) + '\\')">Delete Campaign</button>' : ''}
     </div>\`;
 
+  const today = new Date().toISOString().slice(0, 10);
+  const newCampaignDrawer = SHOW_NEW_CAMPAIGN ? \`
+    <div class="card" style="margin-bottom:14px;border-color:rgba(216,255,64,.4);">
+      <strong style="display:block;margin-bottom:10px;">Create New Campaign (Run Multiple Projects in Parallel)</strong>
+      <div class="grid3">
+        <label class="field"><span>Campaign Template</span>
+          <select id="ncMode" style="width:100%;">
+            <option value="project_launch_7day">Project Launch Sprint (7-Day Blueprint)</option>
+            <option value="custom_blank">Blank Custom Campaign (Add posts yourself)</option>
+            <option value="setova_30day">Setova 30-Day Blueprint (30 posts)</option>
+          </select>
+        </label>
+        <label class="field"><span>Project Name</span>
+          <input type="text" id="ncProject" placeholder="e.g. BaseTree" style="width:100%;" />
+        </label>
+        <label class="field"><span>Project URL (optional)</span>
+          <input type="url" id="ncUrl" placeholder="https://basetree.app" style="width:100%;" />
+        </label>
+      </div>
+      <div class="grid3">
+        <label class="field"><span>Campaign Name</span>
+          <input type="text" id="ncName" placeholder="e.g. BaseTree Launch Week" style="width:100%;" />
+        </label>
+        <label class="field"><span>Primary Account</span>
+          <select id="ncHandle" style="width:100%;">
+            \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}
+          </select>
+        </label>
+        <label class="field"><span>Start Date</span>
+          <input type="date" id="ncStart" value="\${today}" style="width:100%;" />
+        </label>
+      </div>
+      <label class="field"><span>Description / Positioning Notes (optional)</span>
+        <input type="text" id="ncDesc" placeholder="What BaseTree does, target audience, key launch message..." style="width:100%;" />
+      </label>
+      <div class="row">
+        <button class="sm primary" onclick="submitNewCampaign()">Create Campaign</button>
+        <button class="sm ghost" onclick="SHOW_NEW_CAMPAIGN=false; renderCurrentTab();">Cancel</button>
+      </div>
+    </div>\` : '';
+
+  const campMeta = activeCamp ? \`
+    <div class="card" style="margin-bottom:14px;padding:12px 16px;">
+      <div class="row between">
+        <div class="row">
+          <strong style="font-size:15px;">\${esc(activeCamp.name)}</strong>
+          \${activeCamp.projectName ? '<span class="pill lime">' + esc(activeCamp.projectName) + '</span>' : ''}
+          \${activeCamp.projectUrl ? '<a class="mono" href="' + esc(activeCamp.projectUrl) + '" target="_blank" rel="noreferrer">' + esc(activeCamp.projectUrl) + ' ↗</a>' : ''}
+        </div>
+        <span class="muted">\${esc(activeCamp.startDate)} → \${esc(activeCamp.endDate)} · \${posts.length} post(s) shown</span>
+      </div>
+      \${activeCamp.description ? '<div class="muted" style="margin-top:4px;">' + esc(activeCamp.description) + '</div>' : ''}
+    </div>\` : '';
+
   const composer = SHOW_ADD_POST ? \`
-    <div class="card" style="margin-bottom:14px;border-color:rgba(216,255,64,.35);">
-      <strong style="display:block;margin-bottom:10px;">Add New Post to Campaign</strong>
+    <div class="card" style="margin-bottom:14px;border-color:rgba(63,191,138,.4);">
+      <strong style="display:block;margin-bottom:10px;">Add New Post to "\${esc(activeCamp ? activeCamp.name : '')}"</strong>
       <div class="row" style="margin-bottom:8px;">
         <select id="npHandle">
           \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + ' (' + esc(a.accountType) + ')</option>').join('')}
         </select>
         <select id="npPillar">
           <option value="product_demo">product_demo</option>
+          <option value="founder_update">founder_update</option>
           <option value="defi_education">defi_education</option>
           <option value="opinion_contrarian">opinion_contrarian</option>
           <option value="market_commentary">market_commentary</option>
-          <option value="founder_update">founder_update</option>
           <option value="christmas">christmas</option>
         </select>
         <select id="npStatus">
@@ -886,7 +1002,7 @@ function renderCampaignsTab() {
     </div>\` : '';
 
   if (!campaigns.length) {
-    return controls + composer + '<div class="empty">No 30-day campaign yet. Click <strong>+ Create 30-Day Campaign</strong> to seed a full 30-post Setova calendar (19 @samywalters + 11 @setova_xyz, Dec 25 pinned).</div>';
+    return controls + newCampaignDrawer + '<div class="empty">No campaigns yet. Click <strong>+ New Campaign</strong> to create one for <strong>BaseTree (basetree.app)</strong>, <strong>Setova</strong>, or any custom project.</div>';
   }
 
   const listHtml = posts.length
@@ -922,7 +1038,7 @@ function renderCampaignsTab() {
                 <button class="sm ghost" onclick="POST_EDIT_OPEN['\${esc(p.id)}']=false; renderCurrentTab();">Cancel</button>
               </div>
             \` : \`
-              <div class="post-text">\${esc(p.content)}</div>
+              <div class="post-box" style="margin-top:8px;"><div class="post-text">\${esc(p.content)}</div></div>
               \${p.lastError ? '<div class="muted" style="color:var(--red);">Error: ' + esc(p.lastError) + '</div>' : ''}
               <div class="row between" style="margin-top:10px;">
                 <div class="row">
@@ -937,20 +1053,37 @@ function renderCampaignsTab() {
             \`}
           </div>\`;
       }).join('')
-    : '<div class="empty">No posts in this status filter.</div>';
+    : '<div class="empty">No posts in this campaign yet. Click <strong>+ Add Post</strong> above or ask ChatGPT MCP to draft posts into <code>' + esc(selectedId) + '</code>.</div>';
 
-  return controls + composer + listHtml;
+  return controls + newCampaignDrawer + campMeta + composer + listHtml;
 }
 
-async function createNewCampaign() {
-  const startDate = new Date().toISOString().slice(0, 10);
+async function submitNewCampaign() {
+  const mode = document.getElementById('ncMode').value;
+  const projectName = document.getElementById('ncProject').value.trim();
+  const projectUrl = document.getElementById('ncUrl').value.trim();
+  const name = document.getElementById('ncName').value.trim();
+  const handle = document.getElementById('ncHandle').value;
+  const startDate = document.getElementById('ncStart').value;
+  const description = document.getElementById('ncDesc').value.trim();
   try {
     const res = await api('/api/dashboard/campaigns/create', {
       method: 'POST',
-      body: JSON.stringify({ startDate }),
+      body: JSON.stringify({ mode, projectName, projectUrl, name, handle, startDate, description }),
     });
     FILTERS.campaignId = res.campaign.id;
-    toast('Created campaign with ' + res.postsCount + ' posts');
+    SHOW_NEW_CAMPAIGN = false;
+    toast('Created campaign "' + res.campaign.name + '" (' + res.postsCount + ' posts)');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function deleteActiveCampaign(campaignId, name) {
+  if (!confirm('Delete campaign "' + name + '" and all its local draft rows? (Scheduled posts already inside Postiz are untouched.)')) return;
+  try {
+    await api('/api/dashboard/campaigns/delete', { method: 'POST', body: JSON.stringify({ campaignId }) });
+    FILTERS.campaignId = '';
+    toast('Deleted campaign');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -960,8 +1093,8 @@ async function auditNewPost() {
   try {
     const res = await api('/api/dashboard/audit-draft', { method: 'POST', body: JSON.stringify({ text }) });
     const a = res.audit;
-    const out = document.getElementById('npAuditOut');
-    out.textContent = 'Audit ' + a.status + ' (' + a.charCount + ' chars) · Blockers: ' + (a.blockers.join('; ') || 'none') + ' · Warnings: ' + (a.warnings.join('; ') || 'none');
+    document.getElementById('npAuditOut').textContent =
+      'Audit ' + a.status + ' (' + a.charCount + ' chars) · Blockers: ' + (a.blockers.join('; ') || 'none') + ' · Warnings: ' + (a.warnings.join('; ') || 'none');
   } catch (err) { toast(err.message, 'err'); }
 }
 
@@ -1061,8 +1194,8 @@ function renderCrmTab() {
         \${['vip', 'advocate', 'mutual', 'warm', 'engaged', 'stranger'].map((t) => '<option value="' + t + '" ' + (FILTERS.crmTier === t ? 'selected' : '') + '>' + t.toUpperCase() + '</option>').join('')}
       </select>
       <input type="text" placeholder="Search handle, topic, notes..." value="\${esc(FILTERS.crmSearch)}"
-        oninput="FILTERS.crmSearch=this.value; renderCurrentTab();" style="min-width:220px;flex:1;" />
-      <input type="text" id="newCrmHandle" placeholder="@handle to add" style="width:160px;" />
+        oninput="FILTERS.crmSearch=this.value; renderCurrentTab();" style="min-width:200px;flex:1;" />
+      <input type="text" id="newCrmHandle" placeholder="@handle to add" style="width:155px;" />
       <select id="newCrmTier">
         <option value="warm">warm</option>
         <option value="vip">vip</option>
@@ -1073,7 +1206,7 @@ function renderCrmTab() {
     </div>\`;
 
   if (!list.length) {
-    return bar + '<div class="empty">No CRM contacts yet. Contacts are added automatically whenever you scan inbound replies or mark outbound replies published, or you can add VIP handles above.</div>';
+    return bar + '<div class="empty">No CRM contacts yet. Contacts are added automatically on scans, or add VIP handles above.</div>';
   }
 
   const rows = list.map((p) => {
@@ -1092,7 +1225,7 @@ function renderCrmTab() {
         <td class="mono">\${p.ourRepliesCount} / \${p.theirRepliesCount} <span class="muted">(\${Math.round(p.replyBackRate * 100)}%)</span></td>
         <td>
           \${p.inCooldown
-            ? '<span class="pill warn">Cooldown ' + esc(fmtRel(p.cooldownUntil)) + '</span> <button class="sm ghost" onclick="clearCooldown(\\'' + esc(p.handle) + '\\')">Clear</button>'
+            ? '<span class="pill warn">Cooldown ' + esc(fmtRel(p.cooldownUntil)) + '</span> <button class="xs ghost" onclick="clearCooldown(\\'' + esc(p.handle) + '\\')">Clear</button>'
             : '<span class="pill ok">Ready</span>'}
         </td>
         <td>
@@ -1100,9 +1233,9 @@ function renderCrmTab() {
         </td>
         <td>
           <div class="row">
-            <input type="text" id="note-\${esc(p.handle)}" value="\${esc(p.notes)}" placeholder="Add note..." style="width:180px;padding:4px 8px;font-size:12px;" />
-            <button class="sm ghost" onclick="saveCrmNote('\${esc(p.handle)}')">Save</button>
-            <button class="sm ghost" onclick="openThread('', '\${esc(p.handle)}')">Thread</button>
+            <input type="text" id="note-\${esc(p.handle)}" value="\${esc(p.notes)}" placeholder="Private note..." style="width:170px;padding:4px 8px;font-size:12px;" />
+            <button class="xs ghost" onclick="saveCrmNote('\${esc(p.handle)}')">Save Note</button>
+            <button class="xs ghost" onclick="openThread('', '\${esc(p.handle)}')">Thread</button>
           </div>
         </td>
       </tr>\`;
@@ -1111,7 +1244,7 @@ function renderCrmTab() {
   return bar + \`
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Account</th><th>Warmth Tier</th><th>Us / Them (Rate)</th><th>48h Cooldown</th><th>Watchlist</th><th>Notes &amp; History</th></tr></thead>
+        <thead><tr><th>Account</th><th>Warmth Tier</th><th>Us / Them (Rate)</th><th>48h Cooldown</th><th>Reply Watchlist</th><th>Private Note &amp; History</th></tr></thead>
         <tbody>\${rows}</tbody>
       </table>
     </div>\`;
@@ -1173,7 +1306,7 @@ function renderDispatchOptimizerTab() {
     const hrPct = Math.min(100, Math.round((u.lastHour / s.maxRepliesPerHour) * 100));
     const dayPct = Math.min(100, Math.round((u.lastDay / s.maxRepliesPerDay) * 100));
     return \`
-      <div class="card" style="background:var(--inset);padding:12px 14px;">
+      <div class="subcard">
         <strong>\${esc(handle)}</strong>
         <div style="margin-top:8px;" class="row between"><span class="muted">Last 1h</span><span class="mono">\${u.lastHour} / \${s.maxRepliesPerHour}</span></div>
         <div class="meter \${hrPct >= 100 ? 'danger' : 'jade'}"><div style="width:\${hrPct}%"></div></div>
@@ -1195,15 +1328,15 @@ function renderDispatchOptimizerTab() {
             </td>
             <td class="muted">\${esc(fmtDate(item.scheduledSendAt))}</td>
             <td><span class="pill \${item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'danger' : item.status === 'queued' ? 'lime' : 'warn'}">\${esc(item.status)}</span></td>
-            <td>\${item.status === 'queued' ? '<button class="sm danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>' : ''}</td>
+            <td>\${item.status === 'queued' ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>' : ''}</td>
           </tr>\`).join('')}
         </tbody></table></div>\`
-    : '<div class="empty" style="margin-top:12px;">Dispatch queue is empty. Click <strong>Approve &amp; Queue</strong> on any Inbound or Outbound card to queue an approved reply with human jitter.</div>';
+    : '<div class="empty" style="margin-top:12px;">Dispatch queue is empty. Click <strong>Approve &amp; Queue</strong> on any Inbound or Outbound card to queue an approved reply.</div>';
 
   const hooksHtml = opt.topHooks.length
     ? opt.topHooks.map((h) => \`
         <div style="margin-bottom:9px;">
-          <div class="row between"><strong class="mono">\${esc(h.key)}</strong><span class="mono">avg \${h.avgPhoenixScore} (\${h.totalBookmarks} bm · \${h.totalReplies} rep · \${h.samples}x)</span></div>
+          <div class="row between"><strong class="mono">\${esc(h.key)}</strong><span class="mono">avg \${h.avgPhoenixScore} (\${h.totalBookmarks} bm · \${h.totalReplies} rep)</span></div>
           <div class="meter jade"><div style="width:\${Math.min(100, Math.round((h.avgPhoenixScore / Math.max(opt.topHooks[0].avgPhoenixScore, 1)) * 100))}%"></div></div>
         </div>\`).join('')
     : '<div class="muted">No hook outcomes logged yet.</div>';
@@ -1220,8 +1353,8 @@ function renderDispatchOptimizerTab() {
     <div class="card">
       <div class="row between">
         <div>
-          <strong style="font-size:16px;">Phase C · Approved Dispatch Queue &amp; Guardrails</strong>
-          <div class="muted">Awake hours: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 (UTC+\${(s.timezoneOffsetMinutes/60).toFixed(1)}) · Jitter: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Background auto-dispatch: <strong>\${d.enabled ? 'ENABLED' : 'COPY-ONLY (manual trigger available)'}</strong></div>
+          <strong style="font-size:15.5px;">Phase C · Approved Dispatch Queue &amp; Guardrails</strong>
+          <div class="muted">Awake: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Jitter: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Auto-dispatch: <strong>\${d.enabled ? 'ENABLED' : 'COPY-ONLY'}</strong></div>
         </div>
         <div class="row">
           <button class="sm jade" onclick="processDispatchNow()">Process Due Now</button>
@@ -1235,34 +1368,28 @@ function renderDispatchOptimizerTab() {
     <div class="card" style="margin-top:16px;">
       <div class="row between">
         <div>
-          <strong style="font-size:16px;">Phase D · Phoenix Closed-Loop Optimizer</strong>
-          <div class="muted">Samples tracked: <strong>\${opt.totalSamples}</strong> · Outbound reply-back rate: <strong>\${opt.overallReplyBackRatePct}%</strong></div>
+          <strong style="font-size:15.5px;">Phase D · Phoenix Closed-Loop Optimizer</strong>
+          <div class="muted">Samples: <strong>\${opt.totalSamples}</strong> · Outbound reply-back rate: <strong>\${opt.overallReplyBackRatePct}%</strong></div>
         </div>
         <div class="row">
-          \${STATE.accounts.map((a) => '<button class="sm jade" onclick="applyWatchlistOpt(\\'' + esc(a.rawHandle) + '\\')">Auto-Tune ' + esc(a.handle) + ' Watchlist</button>').join('')}
+          \${STATE.accounts.map((a) => '<button class="sm jade" onclick="applyWatchlistOpt(\\'' + esc(a.rawHandle) + '\\')">Auto-Tune ' + esc(a.handle) + '</button>').join('')}
         </div>
       </div>
 
       <div class="grid2" style="margin-top:14px;">
-        <div class="card" style="background:var(--inset);">
-          <div class="kpi-label" style="margin-bottom:10px;">Top Winning Hooks</div>
-          \${hooksHtml}
-        </div>
-        <div class="card" style="background:var(--inset);">
-          <div class="kpi-label" style="margin-bottom:10px;">Top Winning Pillars</div>
-          \${pillarsHtml}
-        </div>
+        <div class="subcard"><div class="kpi-label" style="margin-bottom:10px;">Top Hooks</div>\${hooksHtml}</div>
+        <div class="subcard"><div class="kpi-label" style="margin-bottom:10px;">Top Pillars</div>\${pillarsHtml}</div>
       </div>
 
       <div class="grid2" style="margin-top:12px;">
-        <div class="card" style="background:var(--inset);">
+        <div class="subcard">
           <div class="kpi-label">Watchlist Tuning Candidates</div>
           <div style="margin-top:8px;"><strong>Promote:</strong> \${opt.watchlist.promoteCandidates.length ? opt.watchlist.promoteCandidates.map((p) => esc(p.handle) + ' (' + p.replyBackRate + '%)').join(', ') : '<span class="muted">none yet</span>'}</div>
           <div style="margin-top:6px;"><strong>Retire:</strong> \${opt.watchlist.retireCandidates.length ? opt.watchlist.retireCandidates.map((r) => esc(r.handle)).join(', ') : '<span class="muted">none</span>'}</div>
           <div style="margin-top:10px;" class="muted">\${opt.recommendations.map((r) => '→ ' + esc(r)).join('<br/>')}</div>
         </div>
 
-        <div class="card" style="background:var(--inset);">
+        <div class="subcard">
           <div class="kpi-label" style="margin-bottom:8px;">Log 48h Performance Outcome</div>
           <div class="row" style="margin-bottom:6px;">
             <select id="fbHandle">\${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}</select>
@@ -1274,10 +1401,10 @@ function renderDispatchOptimizerTab() {
             <input type="text" id="fbSourceId" placeholder="Post / Conv ID" style="flex:1;min-width:130px;" />
           </div>
           <div class="row" style="margin-bottom:8px;">
-            <input type="number" id="fbBm" placeholder="Bookmarks" style="width:95px;" />
-            <input type="number" id="fbRep" placeholder="Replies" style="width:85px;" />
-            <input type="number" id="fbQt" placeholder="Quotes" style="width:85px;" />
-            <input type="number" id="fbImp" placeholder="Impressions" style="width:110px;" />
+            <input type="number" id="fbBm" placeholder="Bookmarks" style="width:92px;" />
+            <input type="number" id="fbRep" placeholder="Replies" style="width:82px;" />
+            <input type="number" id="fbQt" placeholder="Quotes" style="width:82px;" />
+            <input type="number" id="fbImp" placeholder="Impressions" style="width:105px;" />
             <label class="row muted" style="font-size:12px;"><input type="checkbox" id="fbRepliedBack" /> Replied back</label>
           </div>
           <button class="sm primary" onclick="submitOutcome()">Record Outcome</button>
@@ -1332,6 +1459,257 @@ async function submitOutcome() {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+/* ==================== TAB 7: CONFIG & PROMPTS ==================== */
+function renderConfigTab() {
+  const cfg = STATE.config;
+  const pc = cfg.promptConfig;
+  const rw = cfg.rankingWeights;
+  const rp = cfg.replyPatterns;
+  const a = rp.analysis;
+  const s = STATE.server;
+
+  const previewHandle = FILTERS.promptPreviewHandle;
+  const previewText = (cfg.livePromptPreviews && cfg.livePromptPreviews[previewHandle]) || Object.values(cfg.livePromptPreviews || {})[0] || '';
+
+  const editAcct = STATE.accounts.find((x) => x.rawHandle.toLowerCase() === FILTERS.voiceEditHandle.toLowerCase()) || STATE.accounts[0];
+  const vp = editAcct ? editAcct.voiceProfile : null;
+
+  const exRows = rp.examples.map((e) => \`
+    <tr>
+      <td><span class="pill \${e.source === 'manual' ? 'lime' : e.source === 'harvested' ? 'blue' : ''}">\${esc(e.source)}</span></td>
+      <td><span class="pill">\${esc(e.patternTag)}</span></td>
+      <td>
+        <div>"\${esc(e.replyText)}"</div>
+        <div class="muted">@\${esc(e.authorHandle)}\${e.targetContext ? ' · ' + esc(e.targetContext) : ''}</div>
+      </td>
+      <td class="mono">\${e.likes} ♥</td>
+      <td><button class="xs danger" onclick="deleteReplyExample('\${esc(e.id)}')">Remove</button></td>
+    </tr>\`).join('');
+
+  return \`
+    <div class="card">
+      <div class="row between" style="margin-bottom:10px;">
+        <div>
+          <strong style="font-size:15.5px;">Live Reply Generation Prompt (Exact Prompt Sent to LLM)</strong>
+          <div class="muted">Active drafter: <code>\${esc(s.draftModel)}</code> · Classifier: <code>\${esc(s.classifyModel)}</code> · Gemini: \${s.geminiConfigured ? 'ON' : 'OFF'} · OpenRouter: \${s.openRouterConfigured ? 'ON' : 'OFF'}</div>
+        </div>
+        <div class="row">
+          \${STATE.accounts.map((acct) => '<button class="sm ' + (previewHandle === acct.handle ? 'primary' : 'ghost') + '" onclick="FILTERS.promptPreviewHandle=\\'' + esc(acct.handle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('')}
+          <button class="sm" onclick="copyLivePrompt()">Copy Prompt</button>
+        </div>
+      </div>
+      <pre class="prompt-view" id="livePromptPre">\${esc(previewText)}</pre>
+    </div>
+
+    <div class="grid2" style="margin-top:14px;">
+      <div class="card">
+        <strong style="display:block;font-size:15px;margin-bottom:10px;">Prompt Rules, Discovery Topics &amp; Ranking Weights</strong>
+        <label class="field">
+          <span>Reply Extra Rules (injected into every reply prompt)</span>
+          <textarea id="cfgReplyRules">\${esc(pc.replyExtraRules)}</textarea>
+        </label>
+        <label class="field">
+          <span>Post Extra Rules</span>
+          <textarea id="cfgPostRules" style="min-height:54px;">\${esc(pc.postExtraRules)}</textarea>
+        </label>
+        <div class="row" style="margin-bottom:10px;">
+          <label class="field" style="margin:0;width:150px;"><span>Max Reply Chars</span>
+            <input type="number" id="cfgMaxChars" value="\${pc.maxReplyChars}" min="80" max="240" style="width:100%;" />
+          </label>
+          <label class="row muted" style="margin-top:14px;font-size:12.5px;">
+            <input type="checkbox" id="cfgProdPersonal" \${pc.includeProductFactsOnPersonal ? 'checked' : ''} />
+            Include Setova product facts on @samywalters replies (keep OFF for pure Web3/AI builder voice)
+          </label>
+        </div>
+        <label class="field">
+          <span>Outbound Discovery Topics (comma-separated)</span>
+          <input type="text" id="cfgTopics" value="\${esc(cfg.outboundTopics.join(', '))}" style="width:100%;" />
+        </label>
+        <div class="kpi-label" style="margin:10px 0 6px;">Outbound Candidate Ranking Weights</div>
+        <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(100px,1fr));margin-bottom:12px;">
+          <label class="field" style="margin:0;"><span>Topic</span><input type="number" step="0.05" id="rwTopic" value="\${rw.topicRelevance}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Conv</span><input type="number" step="0.05" id="rwConv" value="\${rw.conversationPotential}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Fresh</span><input type="number" step="0.05" id="rwFresh" value="\${rw.freshness}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Audience</span><input type="number" step="0.05" id="rwAud" value="\${rw.audienceRelevance}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Engage</span><input type="number" step="0.05" id="rwEng" value="\${rw.engagementPotential}" style="width:100%;" /></label>
+        </div>
+        <button class="sm primary" onclick="savePromptConfig()">Save Prompt &amp; Discovery Config</button>
+      </div>
+
+      <div class="card">
+        <div class="row between" style="margin-bottom:10px;">
+          <strong style="font-size:15px;">Account Voice Profiles</strong>
+          <div class="row">
+            \${STATE.accounts.map((acct) => '<button class="xs ' + (FILTERS.voiceEditHandle === acct.rawHandle ? 'primary' : 'ghost') + '" onclick="FILTERS.voiceEditHandle=\\'' + esc(acct.rawHandle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('')}
+          </div>
+        </div>
+        \${vp ? \`
+          <label class="field"><span>Role / Persona</span>
+            <textarea id="vpRole" style="min-height:54px;">\${esc(vp.role)}</textarea>
+          </label>
+          <label class="field"><span>Tone (one rule per line)</span>
+            <textarea id="vpTone" style="min-height:74px;">\${esc((vp.tone || []).join('\\n'))}</textarea>
+          </label>
+          <label class="field"><span>Preferred Topics (one per line)</span>
+            <textarea id="vpTopics" style="min-height:74px;">\${esc((vp.preferredTopics || []).join('\\n'))}</textarea>
+          </label>
+          <label class="field"><span>Vocabulary Rules (one per line)</span>
+            <textarea id="vpVocab" style="min-height:74px;">\${esc((vp.vocabularyRules || []).join('\\n'))}</textarea>
+          </label>
+          <label class="field"><span>Product Knowledge (leave EMPTY for @samywalters so replies stay non-promotional!)</span>
+            <textarea id="vpProd" style="min-height:66px;">\${esc((vp.productKnowledge || []).join('\\n'))}</textarea>
+          </label>
+          <button class="sm primary" onclick="saveVoiceProfile('\${esc(editAcct.rawHandle)}')">Save \${esc(editAcct.handle)} Voice</button>
+        \` : ''}
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px;">
+      <div class="row between" style="margin-bottom:10px;">
+        <div>
+          <strong style="font-size:15.5px;">X-Native Human Reply Pattern Lab (De-AI Engine)</strong>
+          <div class="muted">Real human X replies are analyzed below and injected as few-shot rhythm examples into every reply prompt.</div>
+        </div>
+      </div>
+
+      <div class="grid4" style="margin-bottom:14px;">
+        <div class="subcard"><div class="kpi-label">Median Length</div><div style="font-size:18px;font-weight:700;margin-top:3px;">\${a.medianWords} words · \${a.medianChars} chars</div><div class="muted">Measured across \${a.sampleCount} replies</div></div>
+        <div class="subcard"><div class="kpi-label">Single-Sentence</div><div style="font-size:18px;font-weight:700;margin-top:3px;">\${a.oneSentencePct}%</div><div class="muted">Short punchy 1-liners beat essays</div></div>
+        <div class="subcard"><div class="kpi-label">Lowercase / No Period</div><div style="font-size:18px;font-weight:700;margin-top:3px;">\${a.lowercaseStartPct}% / \${a.noTrailingPeriodPct}%</div><div class="muted">Natural X phone-typed cadence</div></div>
+        <div class="subcard"><div class="kpi-label">Questions / Contractions</div><div style="font-size:18px;font-weight:700;margin-top:3px;">\${a.questionPct}% / \${a.contractionPct}%</div><div class="muted">Peer-to-peer engineer rhythm</div></div>
+      </div>
+
+      <div class="subcard" style="margin-bottom:12px;">
+        <div class="kpi-label" style="margin-bottom:6px;">Harvest Live High-Engagement Replies From X (via Apify)</div>
+        <div class="row">
+          <input type="text" id="harvestQuery" value="\${esc(cfg.defaultHarvestQuery)}" style="flex:1;min-width:260px;" />
+          <input type="number" id="harvestMinLikes" value="15" min="5" style="width:90px;" title="Minimum likes" />
+          <button class="sm jade" id="btnHarvest" onclick="runHarvestReplies()">Harvest Live Replies</button>
+        </div>
+      </div>
+
+      <div class="subcard" style="margin-bottom:12px;">
+        <div class="kpi-label" style="margin-bottom:6px;">Add Any Great Human Reply You Spotted on X</div>
+        <div class="row">
+          <input type="text" id="addExHandle" placeholder="@author" style="width:130px;" />
+          <input type="text" id="addExReply" placeholder="Paste the crisp human reply text..." style="flex:1;min-width:240px;" />
+          <select id="addExTag">
+            <option value="sharp_mechanism">sharp_mechanism</option>
+            <option value="casual_contrarian">casual_contrarian</option>
+            <option value="curious_engineer_q">curious_engineer_q</option>
+            <option value="dry_reality_check">dry_reality_check</option>
+            <option value="builder_war_story">builder_war_story</option>
+          </select>
+          <button class="sm primary" onclick="addReplyExample()">+ Save Example</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Source</th><th>Pattern</th><th>Reply Example</th><th>Likes</th><th></th></tr></thead>
+          <tbody>\${exRows}</tbody>
+        </table>
+      </div>
+    </div>
+  \`;
+}
+
+async function copyLivePrompt() {
+  const el = document.getElementById('livePromptPre');
+  try {
+    await navigator.clipboard.writeText(el.textContent || '');
+    toast('Copied live prompt');
+  } catch { toast('Could not copy', 'err'); }
+}
+
+async function savePromptConfig() {
+  try {
+    await api('/api/dashboard/config/update-prompts', {
+      method: 'POST',
+      body: JSON.stringify({
+        replyExtraRules: document.getElementById('cfgReplyRules').value,
+        postExtraRules: document.getElementById('cfgPostRules').value,
+        maxReplyChars: Number(document.getElementById('cfgMaxChars').value) || 165,
+        includeProductFactsOnPersonal: document.getElementById('cfgProdPersonal').checked,
+        outboundTopics: document.getElementById('cfgTopics').value,
+        rankingWeights: {
+          topicRelevance: Number(document.getElementById('rwTopic').value) || 0.3,
+          conversationPotential: Number(document.getElementById('rwConv').value) || 0.25,
+          freshness: Number(document.getElementById('rwFresh').value) || 0.2,
+          audienceRelevance: Number(document.getElementById('rwAud').value) || 0.15,
+          engagementPotential: Number(document.getElementById('rwEng').value) || 0.1,
+        },
+      }),
+    });
+    toast('Saved prompt rules, topics, and ranking weights');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function saveVoiceProfile(handle) {
+  try {
+    await api('/api/dashboard/config/update-voice', {
+      method: 'POST',
+      body: JSON.stringify({
+        handle,
+        role: document.getElementById('vpRole').value,
+        tone: document.getElementById('vpTone').value,
+        preferredTopics: document.getElementById('vpTopics').value,
+        vocabularyRules: document.getElementById('vpVocab').value,
+        productKnowledge: document.getElementById('vpProd').value,
+      }),
+    });
+    toast('Saved voice profile for @' + handle);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function runHarvestReplies() {
+  const btn = document.getElementById('btnHarvest');
+  btn.disabled = true;
+  btn.textContent = 'Harvesting...';
+  try {
+    const r = await api('/api/dashboard/config/harvest-replies', {
+      method: 'POST',
+      body: JSON.stringify({
+        query: document.getElementById('harvestQuery').value,
+        minLikes: Number(document.getElementById('harvestMinLikes').value) || 15,
+      }),
+    });
+    toast('Harvested ' + r.savedCount + ' real X replies (scanned ' + r.scanned + ')');
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
+    btn.disabled = false;
+    btn.textContent = 'Harvest Live Replies';
+  }
+}
+
+async function addReplyExample() {
+  const replyText = document.getElementById('addExReply').value.trim();
+  if (!replyText) return toast('Paste a reply first', 'err');
+  try {
+    await api('/api/dashboard/config/add-reply-example', {
+      method: 'POST',
+      body: JSON.stringify({
+        authorHandle: document.getElementById('addExHandle').value.trim() || 'curated_builder',
+        replyText,
+        patternTag: document.getElementById('addExTag').value,
+      }),
+    });
+    toast('Added to X-native pattern bank');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function deleteReplyExample(id) {
+  try {
+    await api('/api/dashboard/config/delete-reply-example', { method: 'POST', body: JSON.stringify({ id }) });
+    toast('Removed pattern example');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 /* ==================== GLOBAL TOPBAR ACTIONS ==================== */
 async function withBtn(id, label, fn) {
   const btn = document.getElementById(id);
@@ -1345,7 +1723,7 @@ function runScanInbound() {
   return withBtn('btnScanInbound', 'Scanning...', async () => {
     try {
       const r = await api('/api/dashboard/actions/scan-inbound', { method: 'POST', body: '{}' });
-      toast('Inbound scan done: ' + r.actionable + ' actionable, ' + r.filteredOut + ' filtered, ' + r.alertsSent + ' Telegram alerts');
+      toast('Inbound scan: ' + r.actionable + ' actionable, ' + r.filteredOut + ' filtered, ' + r.alertsSent + ' alerts');
       await loadState();
     } catch (err) { toast(err.message, 'err'); }
   });
@@ -1379,7 +1757,7 @@ async function togglePause() {
   const next = !STATE.server.notificationsPaused;
   try {
     await api('/api/dashboard/actions/pause', { method: 'POST', body: JSON.stringify({ paused: next }) });
-    toast(next ? 'PAUSED Telegram alerts & Phase C dispatch' : 'RESUMED Telegram alerts & dispatch');
+    toast(next ? 'PAUSED Telegram alerts & dispatch' : 'RESUMED Telegram alerts & dispatch');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }

@@ -6,6 +6,7 @@ import { MCP_SERVER_VERSION, type XGrowthMcpDeps } from '../mcp/server.js';
 import { buildAnalyticsReport } from './analytics.js';
 import {
   addCampaignPost,
+  createCustomCampaign,
   createThirtyDayCampaign,
   scheduleApprovedPostsInPostiz,
   syncPostizIntegrations,
@@ -26,12 +27,19 @@ import {
   loadDispatchSafetyFromEnv,
   processDueDispatches,
 } from './dispatcher.js';
-import { discoverOutboundOpportunities } from './engagement.js';
+import {
+  buildReplyGenerationPrompt,
+  DEFAULT_OUTBOUND_TOPICS,
+  discoverOutboundOpportunities,
+  extractPostArgument,
+  generateThreeReplyOptions,
+} from './engagement.js';
 import {
   applyWatchlistOptimization,
   buildClosedLoopOptimizationReport,
   recordFeedbackOutcome,
 } from './optimizer.js';
+import { analyzeReplyStyleCorpus, DEFAULT_HARVEST_REPLY_QUERY, harvestGoodXReplies } from './reply-patterns.js';
 import { runInboundSchedulerTick } from './scheduler.js';
 
 export const DASHBOARD_COOKIE_NAME = 'xgrowth_dash_session';
@@ -203,6 +211,26 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
   const notifications = store.listRecentNotifications(25);
 
   const postizPublicUrl = (process.env.POSTIZ_PUBLIC_URL || 'https://postiz.ai-cdn.xyz').trim();
+  const promptConfig = store.getCustomPromptConfig();
+  const rankingWeights = store.getRankingWeights();
+  const outboundTopics = store.getOutboundTopics() ?? [...DEFAULT_OUTBOUND_TOPICS];
+  const replyExamples = store.listReplyStyleExamples(40);
+  const replyCorpusAnalysis = analyzeReplyStyleCorpus(replyExamples);
+
+  const sampleTweet = {
+    authorHandle: 'web3_ai_builder',
+    text: 'We moved our AI agent from 18 MCP tools down to 4 typed endpoints and task success jumped from 61% to 92%. Less tool surface beats bigger prompts.',
+  };
+  const sampleArg = extractPostArgument(sampleTweet.text);
+  const livePromptPreviews: Record<string, string> = {};
+  for (const acct of accounts) {
+    livePromptPreviews[`@${acct.handle}`] = buildReplyGenerationPrompt({
+      tweet: sampleTweet,
+      account: acct,
+      arg: sampleArg,
+      store,
+    });
+  }
 
   return {
     ok: true,
@@ -218,6 +246,10 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       schedulerEnabled: process.env.X_GROWTH_AUTO_SCHEDULER === '1',
       inboundIntervalMinutes: Number(process.env.INBOUND_SCAN_INTERVAL_MINUTES ?? 30) || 30,
       outboundIntervalHours: Number(process.env.OUTBOUND_DISCOVER_INTERVAL_HOURS ?? 6) || 6,
+      openRouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+      geminiConfigured: Boolean(deps.getGeminiApiKey?.()?.trim()),
+      draftModel: process.env.OPENROUTER_DRAFT_MODEL?.trim() || (process.env.OPENROUTER_API_KEY?.trim() ? 'anthropic/claude-3.5-sonnet' : 'gemini-2.5-flash'),
+      classifyModel: process.env.OPENROUTER_CLASSIFY_MODEL?.trim() || 'gemini-2.5-flash',
     },
     report,
     accounts: accounts.map((a) => ({
@@ -230,6 +262,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       watchlist: a.watchlist,
       voiceRole: a.voiceProfile.role,
       preferredTopics: a.voiceProfile.preferredTopics,
+      voiceProfile: a.voiceProfile,
       lastAnalyzedAt: a.voiceProfile.lastAnalyzedAt ?? null,
     })),
     cursors,
@@ -247,6 +280,17 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     },
     optimizer,
     feedback,
+    config: {
+      promptConfig,
+      rankingWeights,
+      outboundTopics,
+      defaultHarvestQuery: DEFAULT_HARVEST_REPLY_QUERY,
+      replyPatterns: {
+        analysis: replyCorpusAnalysis,
+        examples: replyExamples,
+      },
+      livePromptPreviews,
+    },
   };
 }
 
@@ -485,14 +529,220 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/conversations/regenerate') {
+      const conversationId = String(body.conversationId ?? '').trim();
+      if (!conversationId) {
+        sendJson(res, 400, { ok: false, error: 'conversationId is required.' });
+        return true;
+      }
+      const conv = store.getConversation(conversationId);
+      if (!conv) {
+        sendJson(res, 404, { ok: false, error: 'Conversation not found.' });
+        return true;
+      }
+      const account = store.getAccountById(conv.socialAccountId);
+      if (!account) {
+        sendJson(res, 404, { ok: false, error: 'Social account not found.' });
+        return true;
+      }
+      const person = store.getPerson(conv.authorHandle);
+      const turns = store.listConversationTurns({ conversationId: conv.id, limit: 10 });
+      const options = await generateThreeReplyOptions({
+        tweet: {
+          id: conv.sourcePostId,
+          url: conv.originalPostUrl,
+          text: conv.originalPostText,
+          authorHandle: conv.authorHandle,
+          authorName: conv.authorHandle,
+          authorFollowers: conv.authorFollowers,
+          likes: 0,
+          reposts: 0,
+          replies: 0,
+          quotes: 0,
+          bookmarks: 0,
+          views: 0,
+          createdAt: conv.discoveredAt,
+          createdAtMs: Date.parse(conv.discoveredAt) || Date.now(),
+          isReply: conv.conversationType === 'inbound_reply',
+          isRetweet: false,
+          isQuote: false,
+          quotedText: null,
+          quotedAuthor: null,
+        },
+        account,
+        topic: conv.topic ?? 'Web3 & AI',
+        parentPostText: conv.parentPostText,
+        inboundCategory: conv.inboundCategory,
+        threadHistory: turns,
+        person,
+        store,
+        geminiApiKey: deps.getGeminiApiKey?.() ?? '',
+        geminiJson: deps.geminiJson,
+      });
+      const sug = store.upsertReplySuggestion({
+        conversationId: conv.id,
+        socialAccountId: account.id,
+        suggestedText: options[0]?.text ?? '',
+        alternativeSuggestions: options,
+        status: 'pending',
+      });
+      sendJson(res, 200, { ok: true, suggestion: sug });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/campaigns/create') {
+      const mode = String(body.mode ?? 'setova_30day').trim();
       const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
       const startDate =
         typeof body.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.startDate.trim())
           ? body.startDate.trim()
           : undefined;
-      const result = createThirtyDayCampaign(store, { name, startDate });
+      const projectName = typeof body.projectName === 'string' && body.projectName.trim() ? body.projectName.trim() : null;
+      const projectUrl = typeof body.projectUrl === 'string' && body.projectUrl.trim() ? body.projectUrl.trim() : null;
+      const description = typeof body.description === 'string' && body.description.trim() ? body.description.trim() : null;
+      const handle = typeof body.handle === 'string' && body.handle.trim() ? body.handle.trim() : 'samywalters';
+      const durationDays = Number(body.durationDays) || undefined;
+
+      const result =
+        mode === 'setova_30day'
+          ? createThirtyDayCampaign(store, { name, startDate })
+          : createCustomCampaign(store, {
+              name: name || `${projectName || 'Custom'} Campaign`,
+              projectName,
+              projectUrl,
+              description,
+              startDate,
+              durationDays,
+              handle,
+              seedLaunchBlueprint: mode === 'project_launch_7day',
+            });
       sendJson(res, 200, { ok: true, campaign: result.campaign, postsCount: result.posts.length });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/campaigns/delete') {
+      const campaignId = String(body.campaignId ?? '').trim();
+      if (!campaignId) {
+        sendJson(res, 400, { ok: false, error: 'campaignId is required.' });
+        return true;
+      }
+      const deleted = store.deleteCampaign(campaignId);
+      sendJson(res, 200, { ok: true, deleted });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/config/update-prompts') {
+      const promptPatch: Record<string, unknown> = {};
+      if (typeof body.replyExtraRules === 'string') promptPatch.replyExtraRules = body.replyExtraRules;
+      if (typeof body.postExtraRules === 'string') promptPatch.postExtraRules = body.postExtraRules;
+      if (typeof body.includeProductFactsOnPersonal === 'boolean') {
+        promptPatch.includeProductFactsOnPersonal = body.includeProductFactsOnPersonal;
+      }
+      if (typeof body.maxReplyChars === 'number' && Number.isFinite(body.maxReplyChars)) {
+        promptPatch.maxReplyChars = Math.min(240, Math.max(80, Math.round(body.maxReplyChars)));
+      }
+      const promptConfig = store.setCustomPromptConfig(promptPatch);
+
+      let outboundTopics = store.getOutboundTopics() ?? [...DEFAULT_OUTBOUND_TOPICS];
+      if (Array.isArray(body.outboundTopics)) {
+        outboundTopics = store.setOutboundTopics(body.outboundTopics.map((t) => String(t)));
+      } else if (typeof body.outboundTopics === 'string') {
+        outboundTopics = store.setOutboundTopics(body.outboundTopics.split(/[,\n]+/));
+      }
+
+      let rankingWeights = store.getRankingWeights();
+      if (body.rankingWeights && typeof body.rankingWeights === 'object') {
+        const rw = body.rankingWeights as Record<string, unknown>;
+        rankingWeights = store.setRankingWeights({
+          ...(typeof rw.topicRelevance === 'number' ? { topicRelevance: rw.topicRelevance } : {}),
+          ...(typeof rw.conversationPotential === 'number' ? { conversationPotential: rw.conversationPotential } : {}),
+          ...(typeof rw.freshness === 'number' ? { freshness: rw.freshness } : {}),
+          ...(typeof rw.audienceRelevance === 'number' ? { audienceRelevance: rw.audienceRelevance } : {}),
+          ...(typeof rw.engagementPotential === 'number' ? { engagementPotential: rw.engagementPotential } : {}),
+        });
+      }
+
+      sendJson(res, 200, { ok: true, promptConfig, outboundTopics, rankingWeights });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/config/update-voice') {
+      const handle = cleanXHandle(String(body.handle ?? ''));
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'handle is required.' });
+        return true;
+      }
+      const acct = store.getAccountByHandle(handle);
+      if (!acct) {
+        sendJson(res, 404, { ok: false, error: `Account not found: @${handle}` });
+        return true;
+      }
+      const toLines = (v: unknown): string[] | undefined => {
+        if (Array.isArray(v)) return v.map((s) => String(s).trim()).filter(Boolean);
+        if (typeof v === 'string') return v.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+        return undefined;
+      };
+      const updated = store.upsertAccount({
+        handle: acct.handle,
+        voiceProfile: {
+          ...(typeof body.role === 'string' ? { role: body.role.trim() } : {}),
+          ...(typeof body.audienceProfile === 'string' ? { audienceProfile: body.audienceProfile.trim() } : {}),
+          ...(toLines(body.tone) !== undefined ? { tone: toLines(body.tone)! } : {}),
+          ...(toLines(body.preferredTopics) !== undefined ? { preferredTopics: toLines(body.preferredTopics)! } : {}),
+          ...(toLines(body.topicsToAvoid) !== undefined ? { topicsToAvoid: toLines(body.topicsToAvoid)! } : {}),
+          ...(toLines(body.vocabularyRules) !== undefined ? { vocabularyRules: toLines(body.vocabularyRules)! } : {}),
+          ...(body.productKnowledge !== undefined ? { productKnowledge: toLines(body.productKnowledge) ?? [] } : {}),
+        },
+      });
+      sendJson(res, 200, { ok: true, account: updated });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/config/harvest-replies') {
+      if (!deps.provider) {
+        sendJson(res, 400, { ok: false, error: 'X data provider is not configured.' });
+        return true;
+      }
+      const query = typeof body.query === 'string' && body.query.trim() ? body.query.trim() : undefined;
+      const minLikes = Number(body.minLikes) || 15;
+      const result = await harvestGoodXReplies({
+        store,
+        provider: deps.provider,
+        query,
+        minLikes,
+        maxItems: 30,
+      });
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/config/add-reply-example') {
+      const replyText = String(body.replyText ?? '').trim();
+      if (replyText.length < 10) {
+        sendJson(res, 400, { ok: false, error: 'replyText must be at least 10 characters.' });
+        return true;
+      }
+      const rec = store.upsertReplyStyleExample({
+        authorHandle: String(body.authorHandle ?? 'curated_builder'),
+        targetContext: String(body.targetContext ?? ''),
+        replyText,
+        likes: Number(body.likes) || 0,
+        replies: Number(body.replies) || 0,
+        patternTag: String(body.patternTag ?? 'x_native'),
+        source: 'manual',
+      });
+      sendJson(res, 200, { ok: true, example: rec });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/config/delete-reply-example') {
+      const id = String(body.id ?? '').trim();
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required.' });
+        return true;
+      }
+      const deleted = store.deleteReplyStyleExample(id);
+      sendJson(res, 200, { ok: true, deleted });
       return true;
     }
 

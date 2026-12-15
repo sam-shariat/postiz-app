@@ -34,19 +34,19 @@ import {
   shouldContinueThread,
 } from './crm.js';
 import type { XDataProvider } from './provider.js';
+import { analyzeReplyStyleCorpus } from './reply-patterns.js';
 
 export const DEFAULT_OUTBOUND_TOPICS = [
-  'DeFi portfolio',
-  'onchain yield',
-  'tokenized stocks',
-  'self custody wallet',
+  'AI agents',
+  'MCP servers',
+  'Base builders',
+  'Solana builders',
+  'DeFi UX',
+  'smart wallets',
+  'crypto consumer apps',
+  'LLM tooling',
+  'onchain infra',
   'stablecoins',
-  'lending borrowing',
-  'portfolio automation',
-  'crypto UX',
-  'limit orders',
-  'Hyperliquid perps',
-  'AI wallet MCP',
 ] as const;
 
 const TOPIC_KEYWORDS: Array<{ topic: string; patterns: RegExp[] }> = [
@@ -231,6 +231,8 @@ const GENERIC_REPLY_STOPWORDS = new Set([
 const GENERIC_PASTE_ANYWHERE_PATTERNS: Array<{ reason: string; pattern: RegExp }> = [
   { reason: 'generic agreement opener', pattern: /^(great point|100% agree|couldn'?t agree more|this is so true|so true|spot on|well said|love this take|facts|this right here|great thread|totally agree)\b/i },
   { reason: 'paste-anywhere dashboard/bottleneck cliché', pattern: /\b(with more dashboards when the real bottleneck is trust|breaks first for your users today|clear signing previews and bounded permissions solve most|hiding chain plumbing while keeping every signing step|still feels unnecessarily manual)\b/i },
+  { reason: 'AI essay cadence / stiff opener', pattern: /\b(solid point on|your callout on|what most teams underestimate|what most people miss|when real balances are involved|dead on arrival for serious capital)\b/i },
+  { reason: 'stiff semicolon essay structure', pattern: /;\s+[a-z]/i },
   { reason: 'generic filler closer', pattern: /\b(thoughts\??|agree\??|what do you think\??|let'?s discuss|curious what others think)\s*$/i },
   { reason: 'generic praise without argument', pattern: /^(interesting perspective|solid breakdown|important reminder|great insight|love seeing this|super bullish on this)[.!?\s]*$/i },
 ];
@@ -362,7 +364,7 @@ export function validateReplySpecificity(
   const cleaned = sanitizeDraftText(replyText);
   const reasons: string[] = [];
 
-  if (!cleaned || cleaned.length < 20) {
+  if (!cleaned || cleaned.length < 14) {
     reasons.push('reply is too short to add substance');
   }
   if (cleaned.length > 220) {
@@ -433,7 +435,7 @@ function buildArgumentGroundedFallbackOptions(
   const isPersonal = account.accountType === 'personal';
   const primaryEntity = arg.entities[0] ?? arg.contentTerms[0] ?? 'this flow';
   const secondaryEntity = arg.entities[1] ?? arg.contentTerms[1] ?? null;
-  const pairLabel = secondaryEntity ? `${primaryEntity} and ${secondaryEntity}` : primaryEntity;
+  const pairLabel = secondaryEntity ? `${primaryEntity} + ${secondaryEntity}` : primaryEntity;
 
   let rawOptions: Array<{ style: SuggestionStyle; text: string }>;
 
@@ -443,29 +445,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `the tradeoff between ${a} and ${b} usually shows up once users repeat the flow daily, not on the first test tx.`,
+            text: `the real gap between ${a} and ${b} shows up once latency spikes in prod, not on the happy path`,
           },
           {
             style: 'opinionated',
-            text: `picking ${a} over ${b} makes sense until latency or signing friction forces users back to manual checks.`,
+            text: `honestly ${a} beats ${b} right up until you have to debug silent retries at 2am`,
           },
           {
             style: 'conversational',
-            text: `where did ${a} actually beat ${b} for you in live traffic, cost or reliability?`,
+            text: `did ${a} actually beat ${b} on reliability for you or mostly on speed?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `Comparing ${a} and ${b} comes down to execution predictability and what the user has to verify before signing.`,
+            text: `Between ${a} and ${b}, reliability under live load usually matters way more than the benchmark diff.`,
           },
           {
             style: 'opinionated',
-            text: `Between ${a} and ${b}, most teams underestimate how much drop-off comes from extra approval steps rather than raw fees.`,
+            text: `Most teams pick ${a} over ${b} for speed, then spend weeks patching edge-case failures.`,
           },
           {
             style: 'conversational',
-            text: `In your setup, what made ${a} vs ${b} the deciding factor?`,
+            text: `What was the deciding factor for you between ${a} and ${b} in production?`,
           },
         ];
   } else if (arg.stance === 'question') {
@@ -473,29 +475,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `on ${pairLabel}: scoping exact spend limits and letting the user wallet stay final signer removes most of the blast radius.`,
+            text: `for ${pairLabel}, keeping the tool surface tiny and failing fast on bad state saved us way more pain than smarter prompts`,
           },
           {
             style: 'opinionated',
-            text: `honestly any ${primaryEntity} setup that needs unrestricted signing authority is dead on arrival for serious capital.`,
+            text: `for ${primaryEntity}, a boring deterministic check beats an extra agent loop almost every time`,
           },
           {
             style: 'conversational',
-            text: `for ${primaryEntity}, are you trying to automate recurring actions or keep human confirmation per trade?`,
+            text: `for ${primaryEntity}, are you optimizing for latency right now or lower failure rates?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `For ${pairLabel}, separating transaction preparation from final wallet signing keeps execution auditable without handing over custody.`,
+            text: `With ${pairLabel}, tight deterministic checks before execution catch most of the messy edge cases.`,
           },
           {
             style: 'opinionated',
-            text: `With ${primaryEntity}, bounded session permissions beat broad approvals every time when real balances are involved.`,
+            text: `For ${primaryEntity}, predictable guardrails beat clever fallbacks once real users hit the flow.`,
           },
           {
             style: 'conversational',
-            text: `When evaluating ${primaryEntity}, are strict per-action bounds or speed of execution the bigger requirement for you?`,
+            text: `With ${primaryEntity}, is latency or error recovery the bigger constraint for your setup?`,
           },
         ];
   } else if (arg.stance === 'critique') {
@@ -503,29 +505,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `your callout on ${pairLabel} hits the exact failure mode we saw: users tolerate complexity once, never twice.`,
+            text: `ran into the same ${pairLabel} headache, users forgive rough ui once but never silent failures`,
           },
           {
             style: 'opinionated',
-            text: `disagree slightly on blaming ${primaryEntity} alone; half the friction comes from apps hiding what fails until after signing.`,
+            text: `half the ${primaryEntity} pain is teams shipping the demo flow and skipping the messy retry path`,
           },
           {
             style: 'conversational',
-            text: `on ${primaryEntity}, did the breakdown happen at setup or when trying to unwind/exit?`,
+            text: `did ${primaryEntity} break during setup or only after real traffic hit it?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `That friction around ${pairLabel} is why preflight checks before signing matter so much in production.`,
+            text: `That ${pairLabel} failure mode is why clear error recovery matters way more than a slick demo.`,
           },
           {
             style: 'opinionated',
-            text: `Fixing ${primaryEntity} takes clearer pre-trade boundaries up front, not more warnings after something fails.`,
+            text: `Fixing ${primaryEntity} usually takes simpler state handling upfront rather than extra warnings later.`,
           },
           {
             style: 'conversational',
-            text: `What was the exact point where ${primaryEntity} broke down in your workflow?`,
+            text: `Where did ${primaryEntity} actually break down first in your workflow?`,
           },
         ];
   } else {
@@ -533,29 +535,29 @@ function buildArgumentGroundedFallbackOptions(
       ? [
           {
             style: 'insightful',
-            text: `solid point on ${pairLabel}. the edge case that usually bites later is state drift once volume scales past early testers.`,
+            text: `the sneaky edge case with ${pairLabel} is state drift once volume moves past test wallets`,
           },
           {
             style: 'opinionated',
-            text: `${primaryEntity} only sticks if the second session feels half as painful as the first; most teams optimize day one and ignore repeat use.`,
+            text: `${primaryEntity} only sticks if session two feels effortless, almost everyone over-optimizes the launch demo`,
           },
           {
             style: 'conversational',
-            text: `how are you measuring whether ${primaryEntity} actually improves retention vs one-off tries?`,
+            text: `how is ${primaryEntity} holding up when rpc latency or rate limits spike?`,
           },
         ]
       : [
           {
             style: 'insightful',
-            text: `Focusing on ${pairLabel} directly addresses where most individual users hesitate before committing real funds.`,
+            text: `Getting ${pairLabel} right removes one of the biggest friction points in real day-to-day usage.`,
           },
           {
             style: 'opinionated',
-            text: `${primaryEntity} works best when the safety boundaries are deterministic rather than buried in docs.`,
+            text: `${primaryEntity} works best when the core constraints are obvious in the flow instead of buried in docs.`,
           },
           {
             style: 'conversational',
-            text: `Which constraint around ${primaryEntity} mattered most once real users started testing it?`,
+            text: `What was the hardest edge case to nail with ${primaryEntity} in prod?`,
           },
         ];
   }
@@ -572,6 +574,102 @@ function buildArgumentGroundedFallbackOptions(
   });
 }
 
+export function buildReplyGenerationPrompt(params: {
+  tweet: Pick<XTweet, 'authorHandle' | 'text'>;
+  account: SocialAccountRecord;
+  arg: PostArgument;
+  parentPostText?: string | null;
+  inboundCategory?: InboundCategory | null;
+  threadHistory?: ConversationTurnRecord[];
+  person?: PersonRecord | null;
+  linkedContext?: LinkedPageContext | null;
+  store?: GrowthStore;
+  retryFeedback?: string;
+}): string {
+  const vp = params.account.voiceProfile;
+  const isPersonal = params.account.accountType === 'personal';
+  const isSupport = params.inboundCategory === 'support_request';
+  const customCfg = params.store?.getCustomPromptConfig();
+  const maxReplyChars = Math.min(240, Math.max(80, customCfg?.maxReplyChars ?? 165));
+  const combinedText = `${params.tweet.text} ${params.parentPostText ?? ''}`.toLowerCase();
+  const postExplicitlyMentionsSetova = combinedText.includes('setova');
+
+  const includeProductFacts =
+    vp.productKnowledge.length > 0 &&
+    (!isPersonal || postExplicitlyMentionsSetova || Boolean(customCfg?.includeProductFactsOnPersonal));
+
+  const styleExamples = params.store?.listReplyStyleExamples(30) ?? [];
+  const corpus = analyzeReplyStyleCorpus(styleExamples);
+
+  const priorTurns = params.threadHistory ?? [];
+  const threadBlock =
+    priorTurns.length > 0
+      ? `\nMULTI-TURN CONVERSATION HISTORY (continue naturally — do NOT repeat what we already said):\n${priorTurns
+          .slice(-6)
+          .map((t) => `  Turn ${t.turnNumber} (${t.speaker === 'us' ? 'us' : `@${t.authorHandle}`}): "${t.text}"`)
+          .join('\n')}\n`
+      : '';
+  const crmBlock = params.person
+    ? `\nRELATIONSHIP CRM CONTEXT:\n- Warmth: ${params.person.warmthTier}${params.person.isMutual ? ' (mutual follow)' : ''}\n- Prior topics: ${params.person.topics.join(', ') || 'none'}${params.person.notes ? `\n- Notes: ${params.person.notes}` : ''}\n`
+    : '';
+  const linkedBlock = params.linkedContext
+    ? `\nLINKED ARTICLE / REPO CONTEXT (${params.linkedContext.finalUrl}):\n${params.linkedContext.summaryText}\n`
+    : '';
+
+  const productBlock = includeProductFacts
+    ? `- Verified product facts (ONLY reference if relevant; NEVER invent capabilities or metrics):\n${vp.productKnowledge.map((f) => `  - ${f}`).join('\n')}`
+    : `- NO PRODUCT PITCHING: Do NOT mention Setova or pitch any product. Respond purely as an authentic Web3 & AI builder engaging with the idea.`;
+
+  const extraRulesBlock = customCfg?.replyExtraRules?.trim()
+    ? `\nCUSTOM BUILDER RULES:\n${customCfg.replyExtraRules.trim()}\n`
+    : '';
+
+  return `
+You are drafting 3 distinct, natural X replies for @${params.account.handle} (${params.account.accountType} account).
+
+ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
+- Role: ${vp.role}
+- Tone: ${vp.tone.join('; ')}
+- Vocabulary rules: ${vp.vocabularyRules.join('; ')}
+- Topics to avoid: ${vp.topicsToAvoid.join('; ')}
+${productBlock}
+
+${corpus.promptGuidelines}
+${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
+${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
+TARGET POST BY @${params.tweet.authorHandle}:
+"${params.tweet.text}"
+
+EXTRACTED ARGUMENT TO RESPOND TO (do NOT reply only to the broad topic):
+- Core claim: ${params.arg.coreClaim}
+- Specific entities/claims/terms: ${params.arg.entities.length > 0 ? params.arg.entities.join(', ') : params.arg.contentTerms.slice(0, 6).join(', ')}
+- Specific question asked: ${params.arg.question ?? 'none'}
+- Stance: ${params.arg.stance}
+${isSupport ? '\nCRITICAL SUPPORT GUARDRAIL: This is a support request. Be helpful and concrete using ONLY verified product facts. Never fabricate features or promise unconfirmed timelines.\n' : ''}
+
+STRICT X-NATIVE HUMAN QUALITY TEST (MANDATORY — must score >= 2/3):
+- Respond directly to ONE specific detail, claim, number, or question in the target post.
+- Keep each reply short and punchy (ideally 8-22 words, strictly <= ${maxReplyChars} characters, 1 sentence).
+- Sound like a real Web3/AI builder on X, NOT an AI assistant or LinkedIn commentator.
+- Zero em dashes, zero semicolons, zero hashtags, zero links, zero generic praise ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats.
+${params.retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${params.retryFeedback}\n` : ''}
+
+Generate 3 distinct X-native suggestions:
+1. "insightful": one sharp technical/builder observation or real edge case tied to their exact claim.
+2. "opinionated": one crisp, casual counterpoint or independent Web3/AI builder stance.
+3. "conversational": one short, genuine engineer-to-engineer question that only makes sense for THIS post.
+
+Return STRICT JSON:
+{
+  "options": [
+    { "style": "insightful", "text": "..." },
+    { "style": "opinionated", "text": "..." },
+    { "style": "conversational", "text": "..." }
+  ]
+}
+`.trim();
+}
+
 export async function generateThreeReplyOptions(params: {
   tweet: XTweet;
   account: SocialAccountRecord;
@@ -581,6 +679,7 @@ export async function generateThreeReplyOptions(params: {
   threadHistory?: ConversationTurnRecord[];
   person?: PersonRecord | null;
   linkedContext?: LinkedPageContext | null;
+  store?: GrowthStore;
   geminiApiKey?: string;
   openRouterApiKey?: string;
   draftModel?: string;
@@ -618,65 +717,19 @@ export async function generateThreeReplyOptions(params: {
     return fallbackOptions.sort((a, b) => (b.groxScore ?? 0) - (a.groxScore ?? 0));
   }
 
-  const vp = params.account.voiceProfile;
-  const isSupport = params.inboundCategory === 'support_request';
-  const threadBlock =
-    priorTurns.length > 0
-      ? `\nMULTI-TURN CONVERSATION HISTORY (continue naturally — do NOT repeat what we already said):\n${priorTurns
-          .slice(-6)
-          .map((t) => `  Turn ${t.turnNumber} (${t.speaker === 'us' ? 'us' : `@${t.authorHandle}`}): "${t.text}"`)
-          .join('\n')}\n`
-      : '';
-  const crmBlock = params.person
-    ? `\nRELATIONSHIP CRM CONTEXT:\n- Warmth: ${params.person.warmthTier}${params.person.isMutual ? ' (mutual follow)' : ''}\n- Prior topics: ${params.person.topics.join(', ') || 'none'}${params.person.notes ? `\n- Notes: ${params.person.notes}` : ''}\n`
-    : '';
-  const linkedBlock = params.linkedContext
-    ? `\nLINKED ARTICLE / REPO CONTEXT (${params.linkedContext.finalUrl}):\n${params.linkedContext.summaryText}\n`
-    : '';
-
   const buildPrompt = (retryFeedback?: string) =>
-    `
-You are drafting 3 distinct X reply suggestions for @${params.account.handle} (${params.account.accountType} account).
-
-ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
-- Role: ${vp.role}
-- Tone: ${vp.tone.join('; ')}
-- Vocabulary rules: ${vp.vocabularyRules.join('; ')}
-- Topics to avoid: ${vp.topicsToAvoid.join('; ')}
-- Verified product facts (NEVER invent capabilities, metrics, or promises beyond these):
-${vp.productKnowledge.map((f) => `  - ${f}`).join('\n')}
-${crmBlock}${threadBlock}${linkedBlock}
-${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
-TARGET POST BY @${params.tweet.authorHandle}:
-"${params.tweet.text}"
-
-EXTRACTED ARGUMENT TO RESPOND TO (do NOT reply only to the broad topic):
-- Core claim: ${arg.coreClaim}
-- Specific entities/claims/terms: ${arg.entities.length > 0 ? arg.entities.join(', ') : arg.contentTerms.slice(0, 6).join(', ')}
-- Specific question asked: ${arg.question ?? 'none'}
-- Stance: ${arg.stance}
-${isSupport ? '\nCRITICAL SUPPORT GUARDRAIL: This is a support request. Be helpful and concrete using ONLY verified product facts. Never fabricate features or promise unconfirmed timelines.\n' : ''}
-
-STRICT PASTE-ELSEWHERE & GROX QUALITY TEST (MANDATORY — must score >= 2/3):
-- Every reply MUST engage directly with the author's exact argument, claim, entity, number, or question above.
-- REJECT any reply that could be copy-pasted under almost any other post on the same topic.
-- Strictly <= 200 characters each, zero em dashes, zero hashtags, zero links, zero generic praise ("great point", "100% agree", "spot on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated numbers, zero fake personal experiences.
-${retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${retryFeedback}\n` : ''}
-
-Generate 3 distinct suggestions:
-1. "insightful": adds a sharp, concrete angle tied directly to their specific claim/entity.
-2. "opinionated": offers a thoughtful counterpoint or independent stance on their exact argument.
-3. "conversational": asks one targeted follow-up question that only makes sense for THIS post.
-
-Return STRICT JSON:
-{
-  "options": [
-    { "style": "insightful", "text": "..." },
-    { "style": "opinionated", "text": "..." },
-    { "style": "conversational", "text": "..." }
-  ]
-}
-`.trim();
+    buildReplyGenerationPrompt({
+      tweet: params.tweet,
+      account: params.account,
+      arg,
+      parentPostText: params.parentPostText,
+      inboundCategory: params.inboundCategory,
+      threadHistory: priorTurns,
+      person: params.person,
+      linkedContext: params.linkedContext,
+      store: params.store,
+      retryFeedback,
+    });
 
   const styles: SuggestionStyle[] = ['insightful', 'opinionated', 'conversational'];
   const accepted = new Map<SuggestionStyle, ReplyOption>();
@@ -788,8 +841,14 @@ export async function discoverOutboundOpportunities(params: {
   const sinceDate = new Date(now.getTime() - hoursBack * 3_600_000);
   const cursorKey = `outbound:${account.handle.toLowerCase()}`;
 
+  const configuredTopics = params.store.getOutboundTopics();
   const activeTopics =
-    params.topics && params.topics.length > 0 ? params.topics : [...DEFAULT_OUTBOUND_TOPICS].slice(0, 8);
+    params.topics && params.topics.length > 0
+      ? params.topics
+      : (configuredTopics && configuredTopics.length > 0
+          ? configuredTopics
+          : [...DEFAULT_OUTBOUND_TOPICS]
+        ).slice(0, 8);
 
   const queries: string[] = [buildDynamicDebatesQuery(activeTopics, sinceDate, 12)];
   if (account.watchlist.length > 0) {
@@ -883,6 +942,7 @@ export async function discoverOutboundOpportunities(params: {
       topic: cand.topic,
       person: cand.person,
       linkedContext,
+      store: params.store,
       geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
       geminiJson: params.geminiJson,
     });
@@ -1351,6 +1411,7 @@ export async function scanInboundInteractions(params: {
           inboundCategory: classification.category,
           threadHistory: priorTurns,
           person,
+          store: params.store,
           geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
           geminiJson: params.geminiJson,
         });

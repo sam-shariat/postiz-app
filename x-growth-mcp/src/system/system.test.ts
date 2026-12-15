@@ -8,7 +8,9 @@ import { callRoutedLlmJson } from '../draft.js';
 import { createXGrowthHttpServer } from '../mcp/http.js';
 import { createXGrowthMcpServer } from '../mcp/server.js';
 import { buildAnalyticsReport } from './analytics.js';
+import { harvestGoodXReplies } from './reply-patterns.js';
 import {
+  createCustomCampaign,
   createThirtyDayCampaign,
   scheduleApprovedPostsInPostiz,
   syncPostizIntegrations,
@@ -39,6 +41,7 @@ import {
   recordFeedbackOutcome,
 } from './optimizer.js';
 import {
+  buildReplyGenerationPrompt,
   classifyInboundInteraction,
   discoverOutboundOpportunities,
   extractPostArgument,
@@ -1582,8 +1585,129 @@ describe('Interactive Command Center Dashboard & API', () => {
       const fbData = (await fbRes.json()) as { ok: boolean; record: { phoenixScore: number } };
       assert.equal(fbData.ok, true);
       assert.ok(fbData.record.phoenixScore > 100);
+
+      // 9. Create a second custom project campaign (BaseTree / basetree.app) & update Config & Prompts
+      const btRes = await fetch(`${base}/api/dashboard/campaigns/create`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          mode: 'project_launch_7day',
+          name: 'BaseTree Launch Week',
+          projectName: 'BaseTree',
+          projectUrl: 'https://basetree.app',
+          handle: 'samywalters',
+          startDate: '2026-12-20',
+        }),
+      });
+      const btData = (await btRes.json()) as { ok: boolean; campaign: { id: string; projectName: string; projectUrl: string }; postsCount: number };
+      assert.equal(btData.ok, true);
+      assert.equal(btData.campaign.projectName, 'BaseTree');
+      assert.equal(btData.campaign.projectUrl, 'https://basetree.app');
+      assert.equal(btData.postsCount, 7);
+      assert.equal(store.listCampaigns().length, 2);
+
+      const cfgRes = await fetch(`${base}/api/dashboard/config/update-prompts`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          replyExtraRules: 'Keep replies under 15 words, pure Web3/AI engineer vibe.',
+          maxReplyChars: 140,
+          includeProductFactsOnPersonal: false,
+          outboundTopics: ['AI agents', 'Base builders', 'MCP servers'],
+        }),
+      });
+      const cfgData = (await cfgRes.json()) as { ok: boolean; promptConfig: { maxReplyChars: number }; outboundTopics: string[] };
+      assert.equal(cfgData.ok, true);
+      assert.equal(cfgData.promptConfig.maxReplyChars, 140);
+      assert.deepEqual(cfgData.outboundTopics, ['AI agents', 'Base builders', 'MCP servers']);
+
+      const addExRes = await fetch(`${base}/api/dashboard/config/add-reply-example`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          authorHandle: '@sharp_dev',
+          replyText: 'wait does this handle chain reorgs or only finalized blocks?',
+          patternTag: 'curious_engineer_q',
+        }),
+      });
+      assert.equal(((await addExRes.json()) as { ok: boolean }).ok, true);
+
+      const regenRes = await fetch(`${base}/api/dashboard/conversations/regenerate`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ conversationId: conv.id }),
+      });
+      assert.equal(((await regenRes.json()) as { ok: boolean }).ok, true);
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      store.close();
+    }
+  });
+});
+
+describe('Web3/AI Builder Voice, X-Native Reply Pattern Harvester, and Multi-Project Campaigns', () => {
+  it('keeps personal @samywalters prompts Setova-free, rejects AI essay cadence, and harvests real X reply patterns', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const personal = store.getAccountByHandle('samywalters')!;
+      const brand = store.getAccountByHandle('setova_xyz')!;
+      const tweet = makeTweet({
+        id: '7770001',
+        authorHandle: 'ai_infra_dev',
+        text: 'We shrank our MCP server from 20 tools to 4 typed endpoints and eval pass rate jumped to 91%.',
+      });
+      const arg = extractPostArgument(tweet.text);
+
+      // Personal prompt must NOT inject Setova product pitch when tweet doesn't mention Setova
+      const personalPrompt = buildReplyGenerationPrompt({ tweet, account: personal, arg, store });
+      assert.ok(personalPrompt.includes('NO PRODUCT PITCHING'));
+      assert.ok(!personalPrompt.includes('ZeroDev Kernel'));
+      assert.ok(personalPrompt.includes('REAL X-NATIVE REPLY EXAMPLES'));
+
+      // Brand prompt keeps verified Setova product knowledge
+      const brandPrompt = buildReplyGenerationPrompt({ tweet, account: brand, arg, store });
+      assert.ok(brandPrompt.includes('Verified product facts'));
+
+      // Stiff AI-essay reply rejected; crisp X-native reply earns Grox 3/3
+      const aiStiff = validateReplySpecificity(
+        'Solid point on MCP tools; what most teams underestimate is reliability in production.',
+        tweet.text,
+      );
+      assert.equal(aiStiff.ok, false);
+
+      const xNative = gradeReplyGroxStyle({
+        replyText: 'shrinking our mcp tool surface cut 90% of bad tool calls way faster than tweaking prompts',
+        postText: tweet.text,
+      });
+      assert.equal(xNative.score, 3);
+
+      // Harvest real X replies via mocked provider (filters gm/hype noise, saves crisp human replies)
+      const mockProvider: XDataProvider = {
+        name: 'mock',
+        searchTweets: async () => [
+          makeTweet({ id: 'h1', authorHandle: 'real_eng', text: '@someone wait how are you handling rpc rate limits on base when 100 agents hit it?', likes: 44, isReply: true }),
+          makeTweet({ id: 'h2', authorHandle: 'spammer', text: '@someone gm lfg!', likes: 50, isReply: true }),
+          makeTweet({ id: 'h3', authorHandle: 'ai_bot', text: '@someone Great point! 100% agree with this take.', likes: 30, isReply: true }),
+        ],
+        fetchInboundInteractions: async () => [],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async () => [],
+      };
+      const harvested = await harvestGoodXReplies({ store, provider: mockProvider, minLikes: 15 });
+      assert.equal(harvested.savedCount, 1);
+      assert.ok(harvested.saved[0]!.replyText.startsWith('wait how are you handling rpc rate limits'));
+      assert.ok(harvested.analysis.sampleCount >= 11);
+
+      // Multi-project custom blank campaign works cleanly
+      const blank = createCustomCampaign(store, {
+        name: 'BaseTree Beta',
+        projectName: 'BaseTree',
+        projectUrl: 'https://basetree.app',
+        seedLaunchBlueprint: false,
+      });
+      assert.equal(blank.posts.length, 0);
+      assert.equal(blank.campaign.projectName, 'BaseTree');
+    } finally {
       store.close();
     }
   });

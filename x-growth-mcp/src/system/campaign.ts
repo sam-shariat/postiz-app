@@ -307,6 +307,9 @@ export function createThirtyDayCampaign(
 
   const campaign = store.createCampaign({
     name: options?.name ?? `Setova 30-Day Growth Campaign (${startDate})`,
+    projectName: 'Setova',
+    projectUrl: 'https://app.setova.xyz',
+    description: '30-day multi-account Setova campaign (19 personal + 11 brand, Dec 25 pinned).',
     startDate,
     endDate,
     status: 'draft',
@@ -345,6 +348,125 @@ export function createThirtyDayCampaign(
       hookCode: hook?.code ?? null,
       flexibleTiming: slot.flexibleTiming,
       scheduledAt,
+      status: 'idea',
+      auditStatus: null,
+    });
+    createdPosts.push(post);
+  }
+
+  return { campaign, posts: createdPosts };
+}
+
+/**
+ * Creates a custom campaign for ANY project or side project (e.g., BaseTree / basetree.app),
+ * either completely blank (ready to add posts via UI/MCP) or seeded with a clean 7-day
+ * builder launch sprint on the chosen account.
+ */
+export function createCustomCampaign(
+  store: GrowthStore,
+  options: {
+    name: string;
+    projectName?: string | null;
+    projectUrl?: string | null;
+    description?: string | null;
+    startDate?: string;
+    durationDays?: number;
+    handle?: string;
+    seedLaunchBlueprint?: boolean;
+    defaultPublishHourUtc?: number;
+  },
+): { campaign: CampaignRecord; posts: CampaignPostRecord[] } {
+  const startDate = options.startDate ?? new Date().toISOString().slice(0, 10);
+  const duration = Math.min(90, Math.max(1, options.durationDays ?? (options.seedLaunchBlueprint ? 7 : 30)));
+  const endDate = addDaysIso(startDate, duration - 1);
+  const projectLabel = options.projectName?.trim() || options.name.trim();
+  const projectUrl = options.projectUrl?.trim() || null;
+
+  const campaign = store.createCampaign({
+    name: options.name.trim(),
+    projectName: projectLabel,
+    projectUrl,
+    description: options.description?.trim() || null,
+    startDate,
+    endDate,
+    status: 'draft',
+  });
+
+  if (!options.seedLaunchBlueprint) {
+    return { campaign, posts: [] };
+  }
+
+  const targetHandle = options.handle?.trim() || 'samywalters';
+  const account =
+    store.getAccountByHandle(targetHandle) ??
+    store.upsertAccount({ handle: targetHandle, accountType: 'personal' });
+  const publishHour = String(options.defaultPublishHourUtc ?? 14).padStart(2, '0');
+
+  const launchSlots: Array<{
+    pillar: ContentPillar;
+    title: string;
+    draftOutline: string;
+    hookSlot: HookSlot;
+  }> = [
+    {
+      pillar: 'founder_update',
+      title: `Why I built ${projectLabel} (problem + teaser)`,
+      draftOutline: `[DRAFT] Share the concrete annoyance that made you build ${projectLabel} and show a 15-sec teaser clip. Put ${projectUrl ?? 'link'} in the self-reply.`,
+      hookSlot: 'big_contrarian',
+    },
+    {
+      pillar: 'product_demo',
+      title: `${projectLabel} launch day demo`,
+      draftOutline: `[DRAFT] Clean 20-sec screen recording of ${projectLabel} working end-to-end. Zero hype, one clear sentence on what it does.`,
+      hookSlot: 'big_buyer',
+    },
+    {
+      pillar: 'defi_education',
+      title: `Under the hood of ${projectLabel} (architecture / stack)`,
+      draftOutline: `[DRAFT] Short builder breakdown of the stack, edge cases, and one surprising technical tradeoff behind ${projectLabel}.`,
+      hookSlot: 'repackage',
+    },
+    {
+      pillar: 'opinion_contrarian',
+      title: `Contrarian take in ${projectLabel}'s space`,
+      draftOutline: `[DRAFT] One sharp opinion about why existing tools in ${projectLabel}'s category feel clunky or bloated.`,
+      hookSlot: 'big_contrarian',
+    },
+    {
+      pillar: 'product_demo',
+      title: `Real user workflow in ${projectLabel}`,
+      draftOutline: `[DRAFT] Walk through one specific real use case in ${projectLabel} with a crisp screenshot.`,
+      hookSlot: 'big_buyer',
+    },
+    {
+      pillar: 'founder_update',
+      title: `48-hour feedback & fixes shipped on ${projectLabel}`,
+      draftOutline: `[DRAFT] Honest build-in-public update: what broke after launch, what users asked for, and what you already shipped.`,
+      hookSlot: 'big_buyer',
+    },
+    {
+      pillar: 'defi_education',
+      title: `What's next on the ${projectLabel} roadmap`,
+      draftOutline: `[DRAFT] Ask builders which 1 feature they actually want next in ${projectLabel} (keep it a 3-word-answer question).`,
+      hookSlot: 'big_debate',
+    },
+  ];
+
+  const createdPosts: CampaignPostRecord[] = [];
+  for (let i = 0; i < launchSlots.length; i++) {
+    const slot = launchSlots[i]!;
+    const dayDate = addDaysIso(startDate, i);
+    const hook = pickHooksForSlot(slot.hookSlot, `${campaign.id}:day${i + 1}`, 1)[0];
+    const post = store.insertCampaignPost({
+      campaignId: campaign.id,
+      socialAccountId: account.id,
+      dayNumber: i + 1,
+      title: slot.title,
+      content: slot.draftOutline,
+      contentPillar: slot.pillar,
+      hookCode: hook?.code ?? null,
+      flexibleTiming: false,
+      scheduledAt: `${dayDate}T${publishHour}:00:00.000Z`,
       status: 'idea',
       auditStatus: null,
     });

@@ -7,6 +7,7 @@ import type { callGeminiJson } from '../draft.js';
 import { buildAnalyticsReport } from '../system/analytics.js';
 import {
   addCampaignPost,
+  createCustomCampaign,
   createThirtyDayCampaign,
   scheduleApprovedPostsInPostiz,
   syncPostizIntegrations,
@@ -206,16 +207,24 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
   server.registerTool(
     'x_campaign_create',
     {
-      title: 'Create 30-Day Social Content Campaign',
+      title: 'Create Social Content Campaign (Multi-Project)',
       description:
-        'Generates and persists a 30-day multi-account campaign (9 DeFi education, 8 product demos, 6 opinions/contrarian, 5 flexible market commentary, 1 founder update, 1 Dec 25 Christmas post; 63% @samywalters / 37% @setova_xyz) with rotated viral hooks.',
+        'Creates a new campaign for Setova or ANY side project (e.g., BaseTree / basetree.app). Supports mode="custom_blank" (empty campaign ready for custom posts), mode="project_launch_7day" (7-day launch blueprint for any project), or mode="setova_30day" (default 30-day Setova calendar). You can run unlimited campaigns in parallel.',
       inputSchema: {
+        mode: z
+          .enum(['setova_30day', 'project_launch_7day', 'custom_blank'])
+          .optional()
+          .describe('Default: setova_30day (use project_launch_7day or custom_blank for other projects like BaseTree)'),
         name: z.string().optional(),
+        project_name: z.string().optional().describe('Project name, e.g. "BaseTree" or "Setova"'),
+        project_url: z.string().optional().describe('Project URL, e.g. "https://basetree.app"'),
+        description: z.string().optional().describe('Short campaign goal / positioning notes'),
         start_date: z
           .string()
           .regex(/^\d{4}-\d{2}-\d{2}$/)
           .optional()
           .describe('Campaign start date YYYY-MM-DD (default today UTC)'),
+        duration_days: z.number().int().min(1).max(90).optional(),
         personal_handle: z.string().optional().describe('Default: samywalters'),
         brand_handle: z.string().optional().describe('Default: setova_xyz'),
         default_publish_hour_utc: z.number().int().min(0).max(23).optional().describe('Default 14 (14:00 UTC / 17:30 IRST)'),
@@ -223,13 +232,29 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
     },
     async (args) => {
       try {
-        const { campaign, posts } = createThirtyDayCampaign(deps.store, {
-          name: args.name,
-          startDate: args.start_date,
-          personalHandle: args.personal_handle,
-          brandHandle: args.brand_handle,
-          defaultPublishHourUtc: args.default_publish_hour_utc,
-        });
+        const mode = args.mode ?? (args.project_name && args.project_name.toLowerCase() !== 'setova' ? 'project_launch_7day' : 'setova_30day');
+        const { campaign, posts } =
+          mode === 'setova_30day'
+            ? createThirtyDayCampaign(deps.store, {
+                name: args.name,
+                startDate: args.start_date,
+                personalHandle: args.personal_handle,
+                brandHandle: args.brand_handle,
+                defaultPublishHourUtc: args.default_publish_hour_utc,
+              })
+            : createCustomCampaign(deps.store, {
+                name:
+                  args.name?.trim() ||
+                  `${args.project_name?.trim() || 'Custom'} Campaign (${args.start_date ?? new Date().toISOString().slice(0, 10)})`,
+                projectName: args.project_name,
+                projectUrl: args.project_url,
+                description: args.description,
+                startDate: args.start_date,
+                durationDays: args.duration_days,
+                handle: args.personal_handle ?? 'samywalters',
+                seedLaunchBlueprint: mode === 'project_launch_7day',
+                defaultPublishHourUtc: args.default_publish_hour_utc,
+              });
 
         const personalCount = posts.filter((p) => p.accountType === 'personal').length;
         const brandCount = posts.filter((p) => p.accountType === 'brand').length;
@@ -237,15 +262,24 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
 
         const md = [
           `## Created Campaign: ${campaign.name} (\`${campaign.id}\`)`,
-          `- **Window:** ${campaign.startDate} → ${campaign.endDate} (**${posts.length} posts**)`,
-          `- **Account split:** Personal ${personalCount} (${Math.round((personalCount / posts.length) * 100)}%) · Brand ${brandCount} (${Math.round((brandCount / posts.length) * 100)}%)`,
+          ...(campaign.projectName ? [`- **Project:** ${campaign.projectName}${campaign.projectUrl ? ` (${campaign.projectUrl})` : ''}`] : []),
+          `- **Mode:** ${mode} · **Window:** ${campaign.startDate} → ${campaign.endDate} (**${posts.length} posts**)`,
+          ...(posts.length > 0
+            ? [
+                `- **Account split:** Personal ${personalCount} (${Math.round((personalCount / posts.length) * 100)}%) · Brand ${brandCount} (${Math.round((brandCount / posts.length) * 100)}%)`,
+              ]
+            : ['- Blank campaign created — add posts anytime via `x_campaign_add_post` or the Dashboard Campaigns tab.']),
           ...(xmas ? [`- **Christmas post:** Day ${xmas.dayNumber} (${xmas.scheduledAt?.slice(0, 10) ?? 'flexible'}) on ${xmas.accountHandle}`] : []),
-          '',
-          '### First 10 Days Preview',
-          ...posts.slice(0, 10).map(
-            (p) =>
-              `- **Day ${p.dayNumber}** [${p.accountHandle} · ${p.contentPillar}${p.hookCode ? ` · ${p.hookCode}` : ''}${p.flexibleTiming ? ' · FLEXIBLE' : ''}]: ${p.title} (\`${p.id}\`)`,
-          ),
+          ...(posts.length > 0
+            ? [
+                '',
+                '### Posts Preview',
+                ...posts.slice(0, 10).map(
+                  (p) =>
+                    `- **Day ${p.dayNumber}** [${p.accountHandle} · ${p.contentPillar}${p.hookCode ? ` · ${p.hookCode}` : ''}${p.flexibleTiming ? ' · FLEXIBLE' : ''}]: ${p.title} (\`${p.id}\`)`,
+                ),
+              ]
+            : []),
         ].join('\n');
 
         return ok(md, { campaign, postCount: posts.length, personalCount, brandCount, posts });

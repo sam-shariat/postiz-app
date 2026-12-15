@@ -162,12 +162,43 @@ export interface SocialAccountRecord {
 export interface CampaignRecord {
   id: string;
   name: string;
+  projectName: string | null;
+  projectUrl: string | null;
+  description: string | null;
   startDate: string;
   endDate: string;
   status: CampaignStatus;
   createdAt: string;
   updatedAt: string;
 }
+
+export interface ReplyStyleExampleRecord {
+  id: string;
+  authorHandle: string;
+  targetContext: string;
+  replyText: string;
+  likes: number;
+  replies: number;
+  patternTag: string;
+  source: 'seed' | 'harvested' | 'manual';
+  createdAt: string;
+}
+
+export interface CustomPromptConfig {
+  replyExtraRules: string;
+  postExtraRules: string;
+  includeProductFactsOnPersonal: boolean;
+  maxReplyChars: number;
+}
+
+export const DEFAULT_CUSTOM_PROMPT_CONFIG: CustomPromptConfig = {
+  replyExtraRules:
+    'Write like a real Web3 & AI engineer texting a smart peer on X. Keep it 1 short sentence (usually 8-22 words), lowercase casual for personal account, zero semicolons, zero essay setups, zero Setova/product pitching unless explicitly asked.',
+  postExtraRules:
+    'Lead with a sharp concrete observation, metric, or builder lesson in under 12 words. Zero AI clichés, zero hashtags, zero links in tweet 1.',
+  includeProductFactsOnPersonal: false,
+  maxReplyChars: 165,
+};
 
 export interface CampaignPostRecord {
   id: string;
@@ -305,42 +336,132 @@ const VERIFIED_SETOVA_PRODUCT_FACTS = [
 ];
 
 export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
-  role: 'Founder voice (@samywalters) — primary growth channel for opinions, building in public, technical insights, and relationships.',
+  role: 'Web3 & AI builder (@samywalters) — shipping consumer crypto apps, AI agent workflows, and developer tools in public. Talks like a sharp engineer on X, never like a brand rep.',
   tone: [
-    'natural and conversational',
-    'opinionated when backed by real logic',
-    'technical yet understandable by a 12-year-old',
-    'casual lowercase starts are natural',
-    'zero corporate marketing language',
+    'short, punchy, and casual like a real builder on X',
+    'direct and specific (1 crisp thought, never a 2-sentence essay)',
+    'opinionated when backed by real shipping experience',
+    'lowercase starts and natural contractions',
+    'zero corporate marketing or unsolicited product pitching',
   ],
   preferredTopics: [
-    'DeFi infrastructure and wallet UX',
-    'self-custody and non-custodial security boundaries',
-    'AI agents + MCP tool permissions for finance',
-    'tokenized stocks and 24/7 vs 23/5 markets',
-    'portfolio automation and risk sizing',
-    'founder lessons and building Setova in public',
+    'AI agents, MCP tooling, and LLM reliability in production',
+    'Web3 UX, smart wallets, Base, and Solana builder infra',
+    'DeFi mechanics, onchain markets, and consumer crypto apps',
+    'shipping side projects, indie dev workflows, and product design',
+    'open-source tools, API design, and real engineering tradeoffs',
   ],
   topicsToAvoid: [
+    'unsolicited pitching of Setova or any own product in replies',
     'generic hype or wagmi/lfg bro-slang',
     'speculative price calls or financial advice',
     'fabricated revenue or user metrics',
     'politics or unrelated drama',
-    'hard-selling Setova in every reply',
   ],
-  typicalLengthChars: { min: 110, max: 255 },
+  typicalLengthChars: { min: 45, max: 185 },
   vocabularyRules: [
-    'No em dashes or en dashes',
-    'Never use "It\'s not X, it\'s Y" or "Stop X. Start Y."',
-    'No AI clichés: unlock, seamless, game-changer, elevate, leverage, deep dive',
+    'Keep replies short (usually 7-22 words, 1 tight thought)',
+    'No em dashes, en dashes, or semicolons',
+    'Never use "It\'s not X, it\'s Y", "Stop X. Start Y.", "The real bottleneck is", "What most teams miss"',
+    'No AI clichés: unlock, seamless, game-changer, elevate, leverage, deep dive, solid point, great callout',
     'No dead closers: Thoughts?, Agree?, What do you think?',
-    'Zero hashtags, zero links in tweet 1',
+    'Zero hashtags, zero links in replies or tweet 1',
   ],
-  productKnowledge: VERIFIED_SETOVA_PRODUCT_FACTS,
-  audienceProfile: 'Crypto builders, DeFi users, AI/dev-tool founders, and self-custody investors on Base and Solana.',
-  engagementGoals: ['meaningful replies', 'mutual relationships', 'bookmarks', 'founder credibility'],
+  productKnowledge: [],
+  audienceProfile: 'Web3 & AI engineers, indie builders, crypto UX designers, and technical founders on Base, Solana, and AI dev-tool Twitter.',
+  engagementGoals: ['real peer-to-peer conversations', 'mutual builder relationships', 'bookmarks', 'authentic technical voice'],
   historicalWinners: [],
 };
+
+const SEED_X_NATIVE_REPLY_EXAMPLES: ReadonlyArray<{
+  authorHandle: string;
+  targetContext: string;
+  replyText: string;
+  likes: number;
+  replies: number;
+  patternTag: string;
+}> = [
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Shipping AI agents that execute onchain actions',
+    replyText: 'the hard part is never the tool call, it is recovering cleanly when the rpc drops mid-flow',
+    likes: 64,
+    replies: 9,
+    patternTag: 'sharp_mechanism',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Debating whether MCP replaces REST APIs for agents',
+    replyText: 'mcp is great for discovery, still ends up wrapping a boring typed rest endpoint underneath',
+    likes: 92,
+    replies: 14,
+    patternTag: 'casual_contrarian',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'New Base consumer app launch demo video',
+    replyText: 'wait how are you handling gas sponsorship on the first tx before they have eth?',
+    likes: 41,
+    replies: 7,
+    patternTag: 'curious_engineer_q',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'LLM evaluation benchmark thread',
+    replyText: 'evals look clean until real users paste broken json and hit a 429 on step 3',
+    likes: 78,
+    replies: 11,
+    patternTag: 'dry_reality_check',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Comparing Solana vs Base onboarding latency',
+    replyText: 'sub-second confirms feel awesome until you have to debug why a blockhash expired silently',
+    likes: 53,
+    replies: 8,
+    patternTag: 'builder_war_story',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Founder debating building custom infra vs using managed SDK',
+    replyText: 'managed sdk until it breaks at 2am on a sunday, then you end up writing a thin wrapper anyway',
+    likes: 112,
+    replies: 16,
+    patternTag: 'relatable_builder_take',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Thread about autonomous coding agents',
+    replyText: 'honestly the 10x unlock for us was shrinking the tool surface, not upgrading the model',
+    likes: 85,
+    replies: 12,
+    patternTag: 'concrete_counterpoint',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Post on DeFi yield aggregator UX',
+    replyText: 'does it auto-exit if the underlying borrow utilization spikes or just alert the user?',
+    likes: 34,
+    replies: 6,
+    patternTag: 'specific_edge_case_q',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Post on crypto consumer retention',
+    replyText: 'most apps optimize the launch tweet and forget what day 4 looks like when nobody is watching',
+    likes: 71,
+    replies: 10,
+    patternTag: 'punchy_one_liner',
+  },
+  {
+    authorHandle: 'x_builder_pattern',
+    targetContext: 'Discussion about prompt caching & model routing',
+    replyText: 'routing cheap models for classification + a big model only for final generation cut our bill ~70%',
+    likes: 96,
+    replies: 15,
+    patternTag: 'tactical_number',
+  },
+];
 
 export const DEFAULT_BRAND_VOICE: PersistentVoiceProfile = {
   role: 'Brand account (@setova_xyz) — product credibility, educational breakdowns, crisp demos, and announcements.',
@@ -643,6 +764,18 @@ export class GrowthStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_feedback_account_score ON performance_feedback(social_account_id, phoenix_score DESC);
+
+      CREATE TABLE IF NOT EXISTS reply_style_examples (
+        id TEXT PRIMARY KEY,
+        author_handle TEXT NOT NULL,
+        target_context TEXT NOT NULL DEFAULT '',
+        reply_text TEXT NOT NULL UNIQUE,
+        likes INTEGER NOT NULL DEFAULT 0,
+        replies INTEGER NOT NULL DEFAULT 0,
+        pattern_tag TEXT NOT NULL DEFAULT 'x_native',
+        source TEXT NOT NULL DEFAULT 'seed' CHECK(source IN ('seed', 'harvested', 'manual')),
+        created_at TEXT NOT NULL
+      );
     `);
 
     // Safe additive column migrations for existing SQLite volumes
@@ -655,12 +788,34 @@ export class GrowthStore {
     if (!convCols.some((c) => c.name === 'recommended_action')) {
       this.db.exec('ALTER TABLE conversations ADD COLUMN recommended_action TEXT');
     }
+
+    const campCols = this.db
+      .prepare('PRAGMA table_info(campaigns)')
+      .all() as Array<{ name?: string }>;
+    if (!campCols.some((c) => c.name === 'project_name')) {
+      this.db.exec('ALTER TABLE campaigns ADD COLUMN project_name TEXT');
+    }
+    if (!campCols.some((c) => c.name === 'project_url')) {
+      this.db.exec('ALTER TABLE campaigns ADD COLUMN project_url TEXT');
+    }
+    if (!campCols.some((c) => c.name === 'description')) {
+      this.db.exec('ALTER TABLE campaigns ADD COLUMN description TEXT');
+    }
+
+    // Seed X-native human reply examples if empty
+    const exCount = this.db.prepare('SELECT COUNT(*) AS c FROM reply_style_examples').get() as { c?: number };
+    if ((Number(exCount?.c) || 0) === 0) {
+      for (const seed of SEED_X_NATIVE_REPLY_EXAMPLES) {
+        this.upsertReplyStyleExample({ ...seed, source: 'seed' });
+      }
+    }
   }
 
   private ensureDefaultAccounts(): void {
     const existing = this.listAccounts();
-    const byHandle = new Set(existing.map((a) => a.handle.toLowerCase()));
-    if (!byHandle.has('samywalters')) {
+    const byHandle = new Map(existing.map((a) => [a.handle.toLowerCase(), a]));
+    const existingPersonal = byHandle.get('samywalters');
+    if (!existingPersonal) {
       this.upsertAccount({
         handle: 'samywalters',
         accountType: 'personal',
@@ -668,6 +823,21 @@ export class GrowthStore {
         voiceProfile: DEFAULT_PERSONAL_VOICE,
         watchlist: [...DEFAULT_REPLY_LIST_HANDLES],
       });
+    } else if (
+      existingPersonal.voiceProfile.role.startsWith('Founder voice (@samywalters)') &&
+      this.getSetting('personal_voice_v2_migrated') !== '1'
+    ) {
+      // Upgrade untouched v1 Setova-heavy personal default to Web3/AI builder voice while preserving integrations & watchlist
+      this.upsertAccount({
+        handle: 'samywalters',
+        voiceProfile: {
+          ...DEFAULT_PERSONAL_VOICE,
+          analyzedFingerprint: existingPersonal.voiceProfile.analyzedFingerprint,
+          lastAnalyzedAt: existingPersonal.voiceProfile.lastAnalyzedAt,
+          historicalWinners: existingPersonal.voiceProfile.historicalWinners,
+        },
+      });
+      this.setSetting('personal_voice_v2_migrated', '1');
     }
     if (!byHandle.has('setova_xyz')) {
       this.upsertAccount({
@@ -716,6 +886,110 @@ export class GrowthStore {
     const merged: RankingWeights = { ...this.getRankingWeights(), ...weights };
     this.setSetting('ranking_weights', JSON.stringify(merged));
     return merged;
+  }
+
+  getCustomPromptConfig(): CustomPromptConfig {
+    const raw = this.getSetting('custom_prompt_config');
+    return { ...DEFAULT_CUSTOM_PROMPT_CONFIG, ...safeJsonParse<Partial<CustomPromptConfig>>(raw, {}) };
+  }
+
+  setCustomPromptConfig(patch: Partial<CustomPromptConfig>): CustomPromptConfig {
+    const merged: CustomPromptConfig = { ...this.getCustomPromptConfig(), ...patch };
+    this.setSetting('custom_prompt_config', JSON.stringify(merged));
+    return merged;
+  }
+
+  getOutboundTopics(): string[] | null {
+    const raw = this.getSetting('outbound_topics');
+    if (!raw) return null;
+    const parsed = safeJsonParse<string[]>(raw, []);
+    return parsed.length > 0 ? parsed : null;
+  }
+
+  setOutboundTopics(topics: string[]): string[] {
+    const clean = Array.from(new Set(topics.map((t) => t.trim()).filter(Boolean))).slice(0, 25);
+    this.setSetting('outbound_topics', JSON.stringify(clean));
+    return clean;
+  }
+
+  // ---- Reply Style Examples (X-native human pattern bank) ----
+
+  upsertReplyStyleExample(input: {
+    authorHandle: string;
+    targetContext?: string;
+    replyText: string;
+    likes?: number;
+    replies?: number;
+    patternTag?: string;
+    source?: 'seed' | 'harvested' | 'manual';
+  }): ReplyStyleExampleRecord {
+    const cleanReply = input.replyText.trim();
+    const handle = cleanXHandle(input.authorHandle || 'x_user').toLowerCase() || 'x_user';
+    const ts = nowIso();
+    const id = newId('rpat');
+    this.db
+      .prepare(
+        `INSERT INTO reply_style_examples
+         (id, author_handle, target_context, reply_text, likes, replies, pattern_tag, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(reply_text) DO UPDATE SET
+           likes = MAX(reply_style_examples.likes, excluded.likes),
+           replies = MAX(reply_style_examples.replies, excluded.replies),
+           pattern_tag = excluded.pattern_tag`,
+      )
+      .run(
+        id,
+        handle,
+        (input.targetContext ?? '').trim().slice(0, 220),
+        cleanReply,
+        Math.max(0, Number(input.likes) || 0),
+        Math.max(0, Number(input.replies) || 0),
+        (input.patternTag ?? 'x_native').trim() || 'x_native',
+        input.source ?? 'manual',
+        ts,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM reply_style_examples WHERE reply_text = ?')
+      .get(cleanReply) as Record<string, unknown>;
+    return {
+      id: String(row.id),
+      authorHandle: String(row.author_handle),
+      targetContext: String(row.target_context ?? ''),
+      replyText: String(row.reply_text),
+      likes: Number(row.likes) || 0,
+      replies: Number(row.replies) || 0,
+      patternTag: String(row.pattern_tag ?? 'x_native'),
+      source: (row.source as ReplyStyleExampleRecord['source']) ?? 'manual',
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listReplyStyleExamples(limit = 40): ReplyStyleExampleRecord[] {
+    const capped = Math.min(100, Math.max(1, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM reply_style_examples
+         ORDER BY CASE source WHEN 'manual' THEN 0 WHEN 'harvested' THEN 1 ELSE 2 END ASC,
+                  likes DESC, created_at DESC
+         LIMIT ?`,
+      )
+      .all(capped) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      authorHandle: String(row.author_handle),
+      targetContext: String(row.target_context ?? ''),
+      replyText: String(row.reply_text),
+      likes: Number(row.likes) || 0,
+      replies: Number(row.replies) || 0,
+      patternTag: String(row.pattern_tag ?? 'x_native'),
+      source: (row.source as ReplyStyleExampleRecord['source']) ?? 'seed',
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  deleteReplyStyleExample(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM reply_style_examples WHERE id = ?').run(id);
+    return (Number(res.changes) || 0) > 0;
   }
 
   // ---- Social Accounts ----
@@ -835,6 +1109,9 @@ export class GrowthStore {
 
   createCampaign(input: {
     name: string;
+    projectName?: string | null;
+    projectUrl?: string | null;
+    description?: string | null;
     startDate: string;
     endDate: string;
     status?: CampaignStatus;
@@ -843,10 +1120,21 @@ export class GrowthStore {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO campaigns (id, name, start_date, end_date, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO campaigns (id, name, project_name, project_url, description, start_date, end_date, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.name, input.startDate, input.endDate, input.status ?? 'draft', ts, ts);
+      .run(
+        id,
+        input.name,
+        input.projectName ?? null,
+        input.projectUrl ?? null,
+        input.description ?? null,
+        input.startDate,
+        input.endDate,
+        input.status ?? 'draft',
+        ts,
+        ts,
+      );
     return this.getCampaign(id)!;
   }
 
@@ -858,6 +1146,9 @@ export class GrowthStore {
     return {
       id: String(row.id),
       name: String(row.name),
+      projectName: row.project_name ? String(row.project_name) : null,
+      projectUrl: row.project_url ? String(row.project_url) : null,
+      description: row.description ? String(row.description) : null,
       startDate: String(row.start_date),
       endDate: String(row.end_date),
       status: row.status as CampaignStatus,
@@ -873,12 +1164,20 @@ export class GrowthStore {
     return rows.map((row) => ({
       id: String(row.id),
       name: String(row.name),
+      projectName: row.project_name ? String(row.project_name) : null,
+      projectUrl: row.project_url ? String(row.project_url) : null,
+      description: row.description ? String(row.description) : null,
       startDate: String(row.start_date),
       endDate: String(row.end_date),
       status: row.status as CampaignStatus,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }));
+  }
+
+  deleteCampaign(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM campaigns WHERE id = ?').run(id);
+    return (Number(res.changes) || 0) > 0;
   }
 
   private mapCampaignPostRow(row: Record<string, unknown>): CampaignPostRecord {

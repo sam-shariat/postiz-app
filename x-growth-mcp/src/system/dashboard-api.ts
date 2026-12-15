@@ -24,6 +24,7 @@ import type {
   WarmthTier,
 } from './db.js';
 import {
+  buildSemanticVoiceCloningRagBlock,
   buildVoiceCloningRagBlock,
   computeAccountVoiceDna,
   findRelevantHistoricalPosts,
@@ -32,6 +33,8 @@ import {
   resolveVoiceStyleSettings,
   type BackfillMode,
 } from './corpus.js';
+import { syncWorkspaceVectorsFromSqlite } from './vectors.js';
+import { resolveVertexConfig } from './vertex.js';
 import {
   buildAutonomyReadinessReport,
   SKIP_REASON_LABELS,
@@ -62,6 +65,7 @@ import {
 import {
   applyWatchlistOptimization,
   buildClosedLoopOptimizationReport,
+  collectPublishedMetricsTick,
   recordFeedbackOutcome,
 } from './optimizer.js';
 import {
@@ -335,8 +339,30 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       outboundIntervalHours: Number(process.env.OUTBOUND_DISCOVER_INTERVAL_HOURS ?? 6) || 6,
       openRouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
       geminiConfigured: Boolean(deps.getGeminiApiKey?.()?.trim()),
-      draftModel: process.env.OPENROUTER_DRAFT_MODEL?.trim() || (process.env.OPENROUTER_API_KEY?.trim() ? 'anthropic/claude-3.5-sonnet' : 'gemini-2.5-flash'),
-      classifyModel: process.env.OPENROUTER_CLASSIFY_MODEL?.trim() || 'gemini-2.5-flash',
+      vertexEnabled: resolveVertexConfig().enabled,
+      vertexProjectId: resolveVertexConfig().projectId || null,
+      vertexEmbeddingModel: resolveVertexConfig().embeddingModel,
+      vectorDbConfigured: Boolean(deps.vectorStore),
+      draftModel:
+        resolveVertexConfig().enabled && process.env.VERTEX_PRIMARY === '1'
+          ? `vertex/${resolveVertexConfig().draftModel}`
+          : process.env.OPENROUTER_DRAFT_MODEL?.trim() ||
+            (resolveVertexConfig().enabled
+              ? `vertex/${resolveVertexConfig().draftModel}`
+              : process.env.OPENROUTER_API_KEY?.trim()
+                ? 'anthropic/claude-3.5-sonnet'
+                : 'gemini-2.5-flash'),
+      classifyModel:
+        resolveVertexConfig().enabled && process.env.VERTEX_PRIMARY === '1'
+          ? `vertex/${resolveVertexConfig().fastModel}`
+          : process.env.OPENROUTER_CLASSIFY_MODEL?.trim() || 'gemini-2.5-flash',
+    },
+    vectorDb: {
+      configured: Boolean(deps.vectorStore),
+      connected: false,
+      totalVectors: 0,
+      byKind: {},
+      lastError: null as string | null,
     },
     report,
     accounts: accounts.map((a) => ({
@@ -483,7 +509,11 @@ export async function handleDashboardApiRequest(params: {
 
   try {
     if (pathname === '/api/dashboard/state' && method === 'GET') {
-      sendJson(res, 200, buildDashboardStatePayload(deps));
+      const payload = buildDashboardStatePayload(deps);
+      if (deps.vectorStore) {
+        payload.vectorDb = await deps.vectorStore.getStatus();
+      }
+      sendJson(res, 200, payload);
       return true;
     }
 
@@ -1111,6 +1141,33 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/optimizer/collect-metrics') {
+      if (!deps.provider) {
+        sendJson(res, 400, { ok: false, error: 'X data provider is not configured.' });
+        return true;
+      }
+      const metricsRes = await collectPublishedMetricsTick({
+        store,
+        provider: deps.provider,
+        now: deps.now?.() ?? new Date(),
+      });
+      sendJson(res, 200, { ok: true, ...metricsRes });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/vectors/sync') {
+      if (!deps.vectorStore) {
+        sendJson(res, 400, { ok: false, error: 'PgVector database is not configured.' });
+        return true;
+      }
+      const syncRes = await syncWorkspaceVectorsFromSqlite({
+        store,
+        vectorStore: deps.vectorStore,
+      });
+      sendJson(res, 200, { ok: true, ...syncRes });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/github/save-settings') {
       if (typeof body.githubToken === 'string') {
         store.setSetting('github_token', body.githubToken.trim());
@@ -1479,6 +1536,7 @@ export async function handleDashboardApiRequest(params: {
       const resIngest = await ingestAccountCorpus({
         store,
         provider: deps.provider,
+        vectorStore: deps.vectorStore,
         handle,
         corpusRole,
         backfillMode,
@@ -1493,8 +1551,14 @@ export async function handleDashboardApiRequest(params: {
       const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
       const queryText = String(body.queryText ?? 'smart wallets agents base portfolio automation').trim();
       const mode = body.mode === 'post' ? 'post' : 'reply';
-      const ragBlock = buildVoiceCloningRagBlock(store, handle, queryText, mode);
-      sendJson(res, 200, { ok: true, handle: `@${handle}`, mode, ragBlock });
+      const sem = await buildSemanticVoiceCloningRagBlock({
+        store,
+        vectorStore: deps.vectorStore,
+        accountHandle: handle,
+        queryText,
+        mode,
+      });
+      sendJson(res, 200, { ok: true, handle: `@${handle}`, ...sem });
       return true;
     }
 

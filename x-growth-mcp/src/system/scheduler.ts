@@ -3,9 +3,12 @@ import type { GrowthStore } from './db.js';
 import { isAutoDispatchEnabled, processDueDispatches, type DirectReplySender } from './dispatcher.js';
 import { discoverOutboundOpportunities, scanInboundInteractions } from './engagement.js';
 import { pollAllGitHubRepos } from './github.js';
+import { collectPublishedMetricsTick } from './optimizer.js';
 import type { PostizClient } from './postiz.js';
 import type { XDataProvider } from './provider.js';
 import type { GrowthTelegramBot } from './telegram-bot.js';
+import { syncWorkspaceVectorsFromSqlite, type PgVectorStore } from './vectors.js';
+import { resolveVertexConfig } from './vertex.js';
 
 export interface GrowthSchedulerDeps {
   store: GrowthStore;
@@ -13,6 +16,7 @@ export interface GrowthSchedulerDeps {
   getPostizClient?: () => PostizClient | null;
   getTelegramBot: () => GrowthTelegramBot | null;
   getGeminiApiKey: () => string;
+  vectorStore?: PgVectorStore | null;
   directReplySender?: DirectReplySender | null;
   geminiJson?: typeof callGeminiJson;
   now?: () => Date;
@@ -21,6 +25,7 @@ export interface GrowthSchedulerDeps {
 export interface GrowthSchedulerConfig {
   inboundIntervalMinutes: number;
   outboundIntervalHours: number;
+  metricsIntervalHours?: number;
   dispatchIntervalSeconds?: number;
   outboundAccountHandle?: string;
   outboundMaxOpenQueue?: number;
@@ -240,6 +245,45 @@ export function startGrowthScheduler(
     t.unref();
     timers.push(t);
     console.error(`[x-growth-dispatcher] approved dispatch queue polling every ${Math.max(15, dispatchSec)}s`);
+  }
+
+  const metricsHours = config.metricsIntervalHours ?? (Number(process.env.METRICS_COLLECT_INTERVAL_HOURS ?? 6) || 6);
+  if (metricsHours > 0) {
+    let metricsRunning = false;
+    const runMetricsAndVectors = async () => {
+      if (metricsRunning) return;
+      metricsRunning = true;
+      try {
+        const mr = await collectPublishedMetricsTick({
+          store: deps.store,
+          provider: deps.provider,
+          now: deps.now?.() ?? new Date(),
+        });
+        let vecSynced = 0;
+        if (deps.vectorStore && resolveVertexConfig().enabled) {
+          const vr = await syncWorkspaceVectorsFromSqlite({
+            store: deps.store,
+            vectorStore: deps.vectorStore,
+          });
+          vecSynced = vr.syncedPosts + vr.syncedSkips;
+        }
+        if (mr.postsRefreshed > 0 || mr.feedbackRecorded > 0 || vecSynced > 0) {
+          console.error(
+            `[x-growth-metrics] refreshed=${mr.postsRefreshed} feedback=${mr.feedbackRecorded} vectorsSynced=${vecSynced}`,
+          );
+        }
+      } catch (err) {
+        console.error('[x-growth-metrics] tick error:', err instanceof Error ? err.message : String(err));
+      } finally {
+        metricsRunning = false;
+      }
+    };
+    const mt = setInterval(() => {
+      void runMetricsAndVectors();
+    }, Math.max(1, metricsHours) * 3_600_000);
+    mt.unref();
+    timers.push(mt);
+    console.error(`[x-growth-metrics] 48h Phoenix collector + vector sync scheduled every ${Math.max(1, metricsHours)}h`);
   }
 
   return {

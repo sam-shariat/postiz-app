@@ -6,6 +6,8 @@ tmp
 /out-tsc
 .env
 .env.local
+.secrets
+.secrets/
 x-growth-mcp/.env
 x-growth-mcp/.state
 x-growth-mcp/.trigger

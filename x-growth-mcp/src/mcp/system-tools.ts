@@ -37,6 +37,7 @@ import {
 import {
   applyWatchlistOptimization,
   buildClosedLoopOptimizationReport,
+  collectPublishedMetricsTick,
   formatOptimizationTelegramHtml,
   recordFeedbackOutcome,
 } from '../system/optimizer.js';
@@ -45,6 +46,7 @@ import {
   syncPlaybookWatchlistToAccounts,
 } from '../system/playbooks.js';
 import {
+  buildSemanticVoiceCloningRagBlock,
   buildVoiceCloningRagBlock,
   buildVoiceProfileSummary,
   findRelevantHistoricalPosts,
@@ -52,6 +54,8 @@ import {
   normalizeInspirationMix,
   resolveVoiceStyleSettings,
 } from '../system/corpus.js';
+import { syncWorkspaceVectorsFromSqlite, type PgVectorStore } from '../system/vectors.js';
+import { embedTextsWithVertex, resolveVertexConfig } from '../system/vertex.js';
 import {
   buildAutonomyReadinessReport,
   VALID_SKIP_REASON_CODES,
@@ -68,6 +72,7 @@ import { analyzeAccountFromTweets } from './profile.js';
 
 export interface SocialSystemToolDeps {
   store: GrowthStore;
+  vectorStore?: PgVectorStore | null;
   provider: XDataProvider;
   getPostizClient: () => PostizClient | null;
   getTelegramBot: () => GrowthTelegramBot | null;
@@ -1650,6 +1655,9 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           .enum([
             'ingest_corpus',
             'search_corpus',
+            'semantic_search',
+            'sync_vectors',
+            'collect_metrics',
             'check_overlap',
             'get_voice_profile',
             'update_voice_blend',
@@ -1722,6 +1730,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           const r = await ingestAccountCorpus({
             store: deps.store,
             provider: deps.provider,
+            vectorStore: deps.vectorStore,
             handle,
             corpusRole: args.corpus_role ?? 'own',
             backfillMode: args.backfill_mode ?? 'deep',
@@ -1730,7 +1739,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           });
           const md = [
             `## Historical Corpus Synced: ${r.handle} (${r.corpusRole} · mode=${r.backfillMode} · ${r.slicesRun} slice(s))`,
-            `- **Fetched:** ${r.fetchedCount} · **New:** ${r.insertedCount} · **Refreshed:** ${r.updatedCount} · **Filtered:** ${r.skippedFilteredCount}`,
+            `- **Fetched:** ${r.fetchedCount} · **New:** ${r.insertedCount} · **Refreshed:** ${r.updatedCount} · **Vectors indexed:** ${r.vectorsIndexedCount}`,
             `- **Stored Breakdown:** ${r.originalsCount} originals · ${r.repliesCount} replies · ${r.quotesCount} quotes`,
             ...(r.oldestPostedAt && r.newestPostedAt
               ? [`- **Span:** ${r.oldestPostedAt.slice(0, 10)} → ${r.newestPostedAt.slice(0, 10)}`]
@@ -1743,16 +1752,63 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           return ok(md, r as unknown as Record<string, unknown>);
         }
 
+        if (action === 'sync_vectors') {
+          if (!deps.vectorStore) return fail('PgVector database is not configured (set X_GROWTH_VECTOR_DATABASE_URL).');
+          const syncRes = await syncWorkspaceVectorsFromSqlite({
+            store: deps.store,
+            vectorStore: deps.vectorStore,
+          });
+          return ok(
+            `Synced **${syncRes.syncedPosts}** posts + **${syncRes.syncedSkips}** skip patterns into \`pgvector\` (768d Vertex AI). Skipped ${syncRes.skippedAlreadyIndexed} already indexed. Total vectors: **${syncRes.totalVectors}**.`,
+            syncRes as unknown as Record<string, unknown>,
+          );
+        }
+
+        if (action === 'semantic_search') {
+          if (!args.query) return fail('query is required for semantic_search.');
+          if (!deps.vectorStore || !resolveVertexConfig().enabled) {
+            const lex = findRelevantHistoricalPosts(deps.store, handle, args.query, { postType: args.post_type ?? 'any', limit: 6 });
+            return ok('PgVector/Vertex not configured — fell back to lexical hybrid matches.', lex as unknown as Record<string, unknown>);
+          }
+          const [qVec] = await embedTextsWithVertex([args.query], { taskType: 'RETRIEVAL_QUERY', dimensionality: 768 });
+          const hits = await deps.vectorStore.searchSimilar({
+            queryEmbedding: qVec!,
+            sourceKind: 'account_post',
+            accountHandle: args.handle,
+            postType: args.post_type ?? 'any',
+            limit: 8,
+          });
+          const md = [
+            `## Semantic PgVector Search (${hits.length} hits · 768d Vertex AI)`,
+            ...hits.map((h) => `- **[${Math.round(h.cosineSimilarity * 100)}% sim · Phoenix ${h.phoenixScore} · @${h.accountHandle}]** ${h.textPreview.slice(0, 170)}`),
+          ].join('\n');
+          return ok(md, { hits });
+        }
+
+        if (action === 'collect_metrics') {
+          const metricsRes = await collectPublishedMetricsTick({
+            store: deps.store,
+            provider: deps.provider,
+            now: deps.now(),
+          });
+          return ok(
+            `Collected live 48h X metrics across **${metricsRes.ownAccountsScanned}** own accounts: refreshed **${metricsRes.postsRefreshed}** post(s), recorded **${metricsRes.feedbackRecorded}** Phoenix feedback rows.`,
+            metricsRes as unknown as Record<string, unknown>,
+          );
+        }
+
         if (action === 'get_voice_profile') {
           const acct = deps.store.getAccountByHandle(handle);
           if (!acct) return fail(`Account not found: @${handle.replace(/^@/, '')}`);
           const summary = buildVoiceProfileSummary(deps.store, acct);
-          const ragPreview = buildVoiceCloningRagBlock(
-            deps.store,
-            acct.handle,
-            args.query ?? acct.voiceProfile.preferredTopics.slice(0, 3).join(' '),
-            'reply',
-          );
+          const ragRes = await buildSemanticVoiceCloningRagBlock({
+            store: deps.store,
+            vectorStore: deps.vectorStore,
+            accountHandle: acct.handle,
+            queryText: args.query ?? acct.voiceProfile.preferredTopics.slice(0, 3).join(' '),
+            mode: 'reply',
+          });
+          const ragPreview = ragRes.ragBlock;
           const md = [
             `## Voice Studio Profile: ${summary.handle} (${summary.accountType})`,
             `- **Role:** ${acct.voiceProfile.role}`,

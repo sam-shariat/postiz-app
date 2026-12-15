@@ -103,6 +103,15 @@ services:
       X_GROWTH_AUTO_SCHEDULER: '${X_GROWTH_AUTO_SCHEDULER:-1}'
       INBOUND_SCAN_INTERVAL_MINUTES: '${INBOUND_SCAN_INTERVAL_MINUTES:-30}'
       OUTBOUND_DISCOVER_INTERVAL_HOURS: '${OUTBOUND_DISCOVER_INTERVAL_HOURS:-6}'
+      METRICS_COLLECT_INTERVAL_HOURS: '${METRICS_COLLECT_INTERVAL_HOURS:-6}'
+      X_GROWTH_VECTOR_DATABASE_URL: '${X_GROWTH_VECTOR_DATABASE_URL:-postgresql://xgrowth:xgrowth-password@xgrowth-pgvector:5432/xgrowth_vectors}'
+      VERTEX_PROJECT_ID: '${VERTEX_PROJECT_ID:-gen-lang-client-0779167118}'
+      VERTEX_LOCATION: '${VERTEX_LOCATION:-us-central1}'
+      VERTEX_EMBEDDING_MODEL: '${VERTEX_EMBEDDING_MODEL:-text-embedding-005}'
+      VERTEX_DRAFT_MODEL: '${VERTEX_DRAFT_MODEL:-gemini-2.5-pro}'
+      VERTEX_FAST_MODEL: '${VERTEX_FAST_MODEL:-gemini-2.5-flash}'
+      VERTEX_PRIMARY: '${VERTEX_PRIMARY:-1}'
+      GOOGLE_APPLICATION_CREDENTIALS: '${GOOGLE_APPLICATION_CREDENTIALS:-/secrets/gcp-vertex-sa.json}'
       X_AUTO_DISPATCH_APPROVED: '${X_AUTO_DISPATCH_APPROVED:-0}'
       X_ACTIVE_HOURS_START: '${X_ACTIVE_HOURS_START:-10}'
       X_ACTIVE_HOURS_END: '${X_ACTIVE_HOURS_END:-23}'
@@ -113,10 +122,14 @@ services:
       X_USER_ACCESS_TOKEN_SETOVA_XYZ: '${X_USER_ACCESS_TOKEN_SETOVA_XYZ:-}'
     volumes:
       - postiz-local-xgrowth-data:/data
+      - ./.secrets:/secrets:ro
     ports:
       - '${X_GROWTH_MCP_HOST_PORT:-3099}:3099'
     networks:
       - postiz-local-net
+    depends_on:
+      xgrowth-pgvector:
+        condition: service_healthy
 
   # Optional: Named Cloudflare Tunnel (routes public HTTPS domains to
   # http://postiz:5000 and http://x-growth-mcp:3099 inside Docker).
@@ -219,6 +232,24 @@ services:
     networks:
       - postiz-local-net
 
+  xgrowth-pgvector:
+    image: pgvector/pgvector:pg17
+    container_name: postiz-local-xgrowth-pgvector
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: xgrowth
+      POSTGRES_PASSWORD: xgrowth-password
+      POSTGRES_DB: xgrowth_vectors
+    volumes:
+      - postiz-local-xgrowth-pgvector:/var/lib/postgresql/data
+    networks:
+      - postiz-local-net
+    healthcheck:
+      test: pg_isready -U xgrowth -d xgrowth_vectors
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
 volumes:
   postiz-local-pg:
   postiz-local-redis:
@@ -227,6 +258,7 @@ volumes:
   postiz-local-temporal-es:
   postiz-local-temporal-pg:
   postiz-local-xgrowth-data:
+  postiz-local-xgrowth-pgvector:
 
 networks:
   postiz-local-net:

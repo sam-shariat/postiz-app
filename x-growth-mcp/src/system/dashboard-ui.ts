@@ -513,6 +513,10 @@ function renderTopbar() {
   if (s.schedulerEnabled) {
     pills.push('<span class="pill blue">Cron ' + s.inboundIntervalMinutes + 'm/' + s.outboundIntervalHours + 'h</span>');
   }
+  const vdb = STATE.vectorDb || {};
+  if (s.vertexEnabled) {
+    pills.push('<span class="pill purple">Vertex · ' + (vdb.connected ? ('pgvector ' + (vdb.totalVectors || 0)) : '768d Ready') + '</span>');
+  }
   document.getElementById('statusPills').innerHTML = pills.join('');
 
   const pauseBtn = document.getElementById('btnPauseToggle');
@@ -1688,7 +1692,11 @@ function renderVoicesTab() {
   }).filter(Boolean).join('');
 
   const ragOutHtml = VOICE_RAG_PREVIEW
-    ? '<pre class="prompt-view" style="margin-top:10px;max-height:290px;">' + esc(VOICE_RAG_PREVIEW.ragBlock || '(No corpus or custom voice blend yet)') + '</pre>'
+    ? '<div class="row" style="margin-top:10px;">'
+      + '<span class="pill ' + (VOICE_RAG_PREVIEW.mode === 'semantic_pgvector' ? 'purple' : '') + '">'
+      + (VOICE_RAG_PREVIEW.mode === 'semantic_pgvector' ? ('Semantic PgVector 768d · ' + (VOICE_RAG_PREVIEW.semanticHits || 0) + ' hits') : 'Lexical Hybrid RAG')
+      + '</span></div>'
+      + '<pre class="prompt-view" style="margin-top:6px;max-height:290px;">' + esc(VOICE_RAG_PREVIEW.ragBlock || '(No corpus or custom voice blend yet)') + '</pre>'
     : '';
 
   return '<div class="grid2" style="margin-bottom:14px;">' + switcherCards + '</div>'
@@ -2305,6 +2313,16 @@ function renderLearningTab() {
       </div>
     </div>
 
+    <div class="card" style="margin-top:12px;padding:12px 16px;">
+      <div class="row between">
+        <div>
+          <strong>Semantic Vector Brain (GCP Vertex AI <code>768d</code> + Postgres <code>pgvector</code>)</strong>
+          <div class="muted">Vertex AI: \${STATE.server && STATE.server.vertexEnabled ? ('ON (' + esc(STATE.server.vertexEmbeddingModel || 'text-embedding-005') + ')') : 'Not configured'} · PgVector: \${STATE.vectorDb && STATE.vectorDb.connected ? ('Connected · ' + (STATE.vectorDb.totalVectors || 0) + ' vectors (' + ((STATE.vectorDb.byKind && STATE.vectorDb.byKind.account_post) || 0) + ' posts · ' + ((STATE.vectorDb.byKind && STATE.vectorDb.byKind.preference_skip) || 0) + ' skips)') : (STATE.vectorDb && STATE.vectorDb.configured ? 'Configured' : 'Standby')}</div>
+        </div>
+        <button class="sm purple" onclick="syncVectorsNow()">Sync 768d Vectors (Vertex + pgvector)</button>
+      </div>
+    </div>
+
     <div class="section-title">
       <span>Account Post &amp; Reply Corpus (Voice Cloning + Anti-Repetition RAG)</span>
       <div class="row">
@@ -2431,6 +2449,15 @@ async function checkCorpusOverlap() {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+async function syncVectorsNow() {
+  toast('Embedding corpus & skips with Vertex AI into pgvector...');
+  try {
+    const r = await api('/api/dashboard/vectors/sync', { method: 'POST', body: '{}' });
+    toast('PgVector synced: ' + r.syncedPosts + ' posts, ' + r.syncedSkips + ' skips (' + r.totalVectors + ' total vectors)');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 /* ==================== TAB 6: DISPATCH & OPTIMIZER ==================== */
 function renderDispatchOptimizerTab() {
   const d = STATE.dispatch;
@@ -2507,6 +2534,7 @@ function renderDispatchOptimizerTab() {
           <div class="muted">Samples: <strong>\${opt.totalSamples}</strong> · Outbound reply-back rate: <strong>\${opt.overallReplyBackRatePct}%</strong></div>
         </div>
         <div class="row">
+          <button class="sm primary" onclick="collectMetricsNow()">Collect 48h Metrics Now</button>
           \${STATE.accounts.map((a) => '<button class="sm jade" onclick="applyWatchlistOpt(\\'' + esc(a.rawHandle) + '\\')">Auto-Tune ' + esc(a.handle) + '</button>').join('')}
         </div>
       </div>
@@ -2570,6 +2598,15 @@ async function applyWatchlistOpt(handle) {
   try {
     const res = await api('/api/dashboard/optimizer/apply-watchlist', { method: 'POST', body: JSON.stringify({ handle, dryRun: false }) });
     toast(res.account + ': promoted ' + res.promoted.length + ', retired ' + res.retired.length);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function collectMetricsNow() {
+  toast('Collecting live X bookmarks/replies/quotes (48h collector)...');
+  try {
+    const r = await api('/api/dashboard/optimizer/collect-metrics', { method: 'POST', body: '{}' });
+    toast('Refreshed ' + r.postsRefreshed + ' post(s) · recorded ' + r.feedbackRecorded + ' Phoenix outcome(s)');
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }

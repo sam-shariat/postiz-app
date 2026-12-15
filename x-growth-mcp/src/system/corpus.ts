@@ -11,6 +11,8 @@ import type {
   VoiceStyleSettings,
 } from './db.js';
 import type { XDataProvider } from './provider.js';
+import { hashVectorText, type PgVectorStore } from './vectors.js';
+import { embedTextsWithVertex, resolveVertexConfig, type VertexConfig } from './vertex.js';
 
 export type BackfillMode = 'deep' | 'latest' | 'older';
 
@@ -65,6 +67,7 @@ export interface IngestCorpusResult {
   originalsCount: number;
   repliesCount: number;
   quotesCount: number;
+  vectorsIndexedCount: number;
   oldestPostedAt: string | null;
   newestPostedAt: string | null;
   voiceDna: AccountVoiceDna;
@@ -344,6 +347,8 @@ export async function ingestAccountCorpus(params: {
   maxPosts?: number;
   includeReplies?: boolean;
   backfillMode?: BackfillMode;
+  vectorStore?: PgVectorStore | null;
+  vertexConfig?: VertexConfig;
 }): Promise<IngestCorpusResult> {
   const clean = cleanXHandle(params.handle);
   if (!clean) throw new Error(`Invalid X handle: "${params.handle}"`);
@@ -521,6 +526,37 @@ export async function ingestAccountCorpus(params: {
     });
   }
 
+  let vectorsIndexedCount = 0;
+  const vertexCfg = params.vertexConfig ?? resolveVertexConfig();
+  if (params.vectorStore && vertexCfg.enabled && allPosts.length > 0) {
+    try {
+      const existingHashes = await params.vectorStore.getExistingHashes('account_post');
+      const unindexed = allPosts.filter((p) => existingHashes.get(p.id) !== hashVectorText(p.cleanText));
+      if (unindexed.length > 0) {
+        const vecs = await embedTextsWithVertex(
+          unindexed.map((p) => p.cleanText),
+          { config: vertexCfg, taskType: 'RETRIEVAL_DOCUMENT', dimensionality: 768 },
+        );
+        vectorsIndexedCount = await params.vectorStore.upsertVectors(
+          unindexed.map((p, idx) => ({
+            id: `vec_post_${p.id}`,
+            sourceKind: 'account_post' as const,
+            sourceId: p.id,
+            accountHandle: p.accountHandle,
+            postType: p.postType,
+            postedAt: p.postedAt,
+            phoenixScore: p.phoenixScore,
+            textPreview: p.cleanText,
+            textHash: hashVectorText(p.cleanText),
+            embedding: vecs[idx]!,
+          })),
+        );
+      }
+    } catch {
+      // Vector indexing is best-effort so X ingestion never fails on transient Vertex/Postgres hiccups
+    }
+  }
+
   return {
     handle: `@${clean}`,
     corpusRole,
@@ -533,6 +569,7 @@ export async function ingestAccountCorpus(params: {
     originalsCount: voiceDna.originalsCount,
     repliesCount: voiceDna.repliesCount,
     quotesCount: voiceDna.quotesCount,
+    vectorsIndexedCount,
     oldestPostedAt: finalBounds.oldestPostedAt,
     newestPostedAt: finalBounds.latestPostedAt,
     voiceDna,
@@ -768,6 +805,130 @@ export function buildVoiceCloningRagBlock(
   }
 
   return lines.join('\n');
+}
+
+export async function buildSemanticVoiceCloningRagBlock(params: {
+  store: GrowthStore;
+  vectorStore?: PgVectorStore | null;
+  accountHandle: string;
+  queryText: string;
+  mode: 'reply' | 'post';
+  vertexConfig?: VertexConfig;
+  embedFn?: typeof embedTextsWithVertex;
+}): Promise<{
+  ragBlock: string;
+  mode: 'semantic_pgvector' | 'lexical_fallback';
+  semanticHits: number;
+  semanticOverlapPct: number | null;
+}> {
+  const clean = cleanXHandle(params.accountHandle);
+  const vCfg = params.vertexConfig ?? resolveVertexConfig();
+  if (!params.vectorStore || !vCfg.enabled) {
+    return {
+      ragBlock: buildVoiceCloningRagBlock(params.store, clean, params.queryText, params.mode),
+      mode: 'lexical_fallback',
+      semanticHits: 0,
+      semanticOverlapPct: null,
+    };
+  }
+
+  const embedFn = params.embedFn ?? embedTextsWithVertex;
+  try {
+    const [qVec] = await embedFn([params.queryText], {
+      config: vCfg,
+      taskType: 'RETRIEVAL_QUERY',
+      dimensionality: 768,
+    });
+    if (!qVec) {
+      return {
+        ragBlock: buildVoiceCloningRagBlock(params.store, clean, params.queryText, params.mode),
+        mode: 'lexical_fallback',
+        semanticHits: 0,
+        semanticOverlapPct: null,
+      };
+    }
+
+    const acct = params.store.getAccountByHandle(clean);
+    const mix = normalizeInspirationMix(clean, acct?.voiceProfile.inspirationMix);
+    const baseBlock = buildVoiceCloningRagBlock(params.store, clean, params.queryText, params.mode);
+
+    // Semantic anti-repetition check across owner's last 45 days in pgvector
+    const cutoffIso = new Date(Date.now() - 45 * 86_400_000).toISOString();
+    const ownerSemanticHits = await params.vectorStore.searchSimilar({
+      queryEmbedding: qVec,
+      sourceKind: 'account_post',
+      accountHandle: clean,
+      minPostedAtIso: cutoffIso,
+      limit: 3,
+    });
+    const topDup = ownerSemanticHits[0];
+    const semanticOverlapPct =
+      topDup && topDup.cosineSimilarity >= 0.78 ? Math.round(topDup.cosineSimilarity * 100) : null;
+
+    // Pull weighted HNSW cosine neighbors across mix contributors
+    const slotMap = allocateSlotsByWeight(
+      mix.map((m) => ({ handle: m.handle, weightPct: m.weightPct })),
+      Math.min(6, mix.length * 2 + 2),
+    );
+    const semanticLines: string[] = [];
+    for (const m of mix) {
+      const k = slotMap.get(m.handle.toLowerCase()) ?? 1;
+      const hits = await params.vectorStore.searchSimilar({
+        queryEmbedding: qVec,
+        sourceKind: 'account_post',
+        accountHandle: m.handle,
+        postType: params.mode === 'reply' ? 'reply' : 'original',
+        limit: k,
+      });
+      const fallbackHits =
+        hits.length > 0
+          ? hits
+          : await params.vectorStore.searchSimilar({
+              queryEmbedding: qVec,
+              sourceKind: 'account_post',
+              accountHandle: m.handle,
+              postType: 'any',
+              limit: k,
+            });
+      for (const h of fallbackHits) {
+        semanticLines.push(
+          `  - [@${m.handle} · ${m.weightPct}% | cos=${Math.round(h.cosineSimilarity * 100)}% | Phoenix ${h.phoenixScore}] "${h.textPreview.replace(/\s+/g, ' ').slice(0, 175)}"`,
+        );
+      }
+    }
+
+    if (semanticLines.length === 0) {
+      return {
+        ragBlock: baseBlock,
+        mode: 'lexical_fallback',
+        semanticHits: 0,
+        semanticOverlapPct,
+      };
+    }
+
+    const extra: string[] = [];
+    if (semanticOverlapPct !== null && topDup) {
+      extra.push(
+        `SEMANTIC ANTI-REPETITION GUARD (${semanticOverlapPct}% Vertex 768d vector similarity with recent post ${topDup.postedAt?.slice(0, 10) ?? ''}): "${topDup.textPreview.slice(0, 140)}"`,
+      );
+    }
+    extra.push('SEMANTIC PGVECTOR VOICE MATCHES (Vertex AI 768d cosine + Phoenix weighted):');
+    extra.push(...semanticLines);
+
+    return {
+      ragBlock: baseBlock ? `${baseBlock}\n\n${extra.join('\n')}` : extra.join('\n'),
+      mode: 'semantic_pgvector',
+      semanticHits: semanticLines.length,
+      semanticOverlapPct,
+    };
+  } catch {
+    return {
+      ragBlock: buildVoiceCloningRagBlock(params.store, clean, params.queryText, params.mode),
+      mode: 'lexical_fallback',
+      semanticHits: 0,
+      semanticOverlapPct: null,
+    };
+  }
 }
 
 export function buildVoiceProfileSummary(

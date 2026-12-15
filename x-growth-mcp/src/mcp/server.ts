@@ -37,6 +37,7 @@ import { GrowthStore } from '../system/db.js';
 import { PostizClient } from '../system/postiz.js';
 import { ApifyXDataProvider, type XDataProvider } from '../system/provider.js';
 import { GrowthTelegramBot } from '../system/telegram-bot.js';
+import { PgVectorStore, resolveVectorDatabaseUrl } from '../system/vectors.js';
 
 export const MCP_SERVER_NAME = 'x-growth-mcp';
 export const MCP_SERVER_VERSION = '2.0.0';
@@ -49,6 +50,7 @@ export interface XGrowthMcpDeps {
   geminiJson?: typeof callGeminiJson;
   profileCache?: AccountProfileCache;
   store?: GrowthStore;
+  vectorStore?: PgVectorStore | null;
   provider?: XDataProvider;
   getPostizClient?: () => PostizClient | null;
   getTelegramBot?: () => GrowthTelegramBot | null;
@@ -179,6 +181,8 @@ export function createDefaultDeps(): XGrowthMcpDeps {
     '';
   const telegramBot =
     botToken && chatId ? new GrowthTelegramBot({ botToken, authorizedChatId: chatId, store }) : null;
+  const vecUrl = resolveVectorDatabaseUrl();
+  const vectorStore = vecUrl ? new PgVectorStore(vecUrl) : null;
 
   return {
     getApifyToken,
@@ -188,6 +192,7 @@ export function createDefaultDeps(): XGrowthMcpDeps {
     geminiJson: callGeminiJson,
     profileCache: new AccountProfileCache(),
     store,
+    vectorStore,
     provider: new ApifyXDataProvider(getApifyToken),
     getPostizClient: () => PostizClient.fromEnv(),
     getTelegramBot: () => telegramBot,
@@ -216,6 +221,7 @@ export function createXGrowthMcpServer(customDeps?: Partial<XGrowthMcpDeps>): Mc
     geminiJson: customDeps?.geminiJson ?? defaults.geminiJson!,
     profileCache: customDeps?.profileCache ?? defaults.profileCache!,
     store,
+    vectorStore: customDeps?.vectorStore !== undefined ? customDeps.vectorStore : (defaults.vectorStore ?? null),
     provider,
     getPostizClient: customDeps?.getPostizClient ?? defaults.getPostizClient!,
     getTelegramBot: customDeps?.getTelegramBot ?? defaults.getTelegramBot!,
@@ -1033,6 +1039,7 @@ Return STRICT JSON: { "variations": [ { "label": "Number / Example", "text": "..
 
   registerSocialSystemTools(server, {
     store: deps.store,
+    vectorStore: deps.vectorStore,
     provider: deps.provider,
     getPostizClient: deps.getPostizClient,
     getTelegramBot: deps.getTelegramBot,

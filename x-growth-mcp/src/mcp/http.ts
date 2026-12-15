@@ -17,6 +17,7 @@ import {
   verifyGitHubWebhookSignature,
 } from '../system/github.js';
 import { startGrowthScheduler } from '../system/scheduler.js';
+import { resolveVertexConfig } from '../system/vertex.js';
 import {
   createDefaultDeps,
   createXGrowthMcpServer,
@@ -134,6 +135,7 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
     }
 
     if (urlPath === '/health' && method === 'GET') {
+      const vCfg = resolveVertexConfig();
       sendJson(res, 200, {
         ok: true,
         server: MCP_SERVER_NAME,
@@ -141,6 +143,9 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
         transport: 'streamable-http-stateless',
         authRequired: !allowUnauth,
         tools: 31,
+        vertexEnabled: vCfg.enabled,
+        vertexDraftModel: vCfg.enabled ? vCfg.draftModel : null,
+        vectorDbConfigured: Boolean(sharedDeps.vectorStore),
       });
       return;
     }
@@ -369,6 +374,7 @@ if (isDirectRun) {
         {
           store: deps.store,
           provider: deps.provider,
+          vectorStore: deps.vectorStore,
           getPostizClient: deps.getPostizClient,
           getTelegramBot: deps.getTelegramBot ?? (() => null),
           getGeminiApiKey: deps.getGeminiApiKey ?? (() => ''),

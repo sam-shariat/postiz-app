@@ -1,10 +1,11 @@
-import { cleanXHandle } from '../apify.js';
+import { cleanXHandle, stripUrlsForLengthCheck, type XTweet } from '../apify.js';
 import { escapeHtml } from '../telegram.js';
 import type {
   FeedbackSourceType,
   GrowthStore,
   PerformanceFeedbackRecord,
 } from './db.js';
+import type { XDataProvider } from './provider.js';
 
 export interface RankedDimension {
   key: string;
@@ -365,4 +366,142 @@ export function formatOptimizationTelegramHtml(report: ClosedLoopOptimizationRep
   }
   lines.push('', '<b>Next Week Actions:</b>', ...report.recommendations.map((r) => `→ ${escapeHtml(r)}`));
   return lines.join('\n');
+}
+
+/**
+ * Automated 48h Apify metrics collector (completing Phase D closed-loop feedback):
+ * refreshes bookmarks/replies/quotes/views for sent dispatches and recent own posts (<= 72h old),
+ * updates `account_posts` + `performance_feedback`, and triggers CRM warmth updates.
+ */
+export async function collectPublishedMetricsTick(params: {
+  store: GrowthStore;
+  provider: XDataProvider;
+  now?: Date;
+}): Promise<{
+  checkedIds: number;
+  ownAccountsScanned: number;
+  postsRefreshed: number;
+  feedbackRecorded: number;
+}> {
+  const now = params.now ?? new Date();
+  const nowMs = now.getTime();
+  const cutoff72hMs = nowMs - 72 * 3_600_000;
+
+  const sentDispatches = params.store.listDispatchQueue({ status: 'sent', limit: 40 });
+  const dispatchByPostId = new Map(
+    sentDispatches
+      .filter((d) => d.sentPostId && /^\d{10,25}$/.test(d.sentPostId))
+      .map((d) => [d.sentPostId!, d]),
+  );
+
+  const ownAccounts = params.store.listAccounts();
+  const ownCorpusIds: string[] = [];
+  for (const acct of ownAccounts) {
+    const recent = params.store.listAccountPosts({ accountHandle: acct.handle, limit: 20 });
+    for (const p of recent) {
+      const ms = Date.parse(p.postedAt);
+      if (Number.isFinite(ms) && ms >= cutoff72hMs && /^\d{10,25}$/.test(p.xPostId)) {
+        ownCorpusIds.push(p.xPostId);
+      }
+    }
+  }
+
+  const allIds = Array.from(new Set([...dispatchByPostId.keys(), ...ownCorpusIds])).slice(0, 50);
+  const byTweetId = new Map<string, XTweet>();
+
+  if (allIds.length > 0) {
+    try {
+      const byIds = await params.provider.fetchTweetsByIds(allIds, 45);
+      for (const t of byIds) byTweetId.set(t.id, t);
+    } catch {
+      // Fall through to recent-posts refresh per own account cleanly
+    }
+  }
+
+  let ownAccountsScanned = 0;
+  for (const acct of ownAccounts) {
+    try {
+      const recent = await params.provider.fetchUserRecentPosts(acct.handle, 20, 4);
+      ownAccountsScanned += 1;
+      for (const t of recent) {
+        if (!t.isRetweet) byTweetId.set(t.id, t);
+      }
+    } catch {
+      // Keep scanning other own accounts safely
+    }
+  }
+
+  let postsRefreshed = 0;
+  let feedbackRecorded = 0;
+  const ownByLower = new Map(ownAccounts.map((a) => [a.handle.toLowerCase(), a]));
+
+  for (const t of byTweetId.values()) {
+    const cleanAuthor = cleanXHandle(t.authorHandle);
+    const ownAcct = ownByLower.get(cleanAuthor.toLowerCase());
+    const dispatch = dispatchByPostId.get(t.id);
+    const targetAcct = ownAcct ?? (dispatch ? params.store.getAccountById(dispatch.socialAccountId) : null);
+    if (!targetAcct) continue;
+
+    const cleanText = stripUrlsForLengthCheck(t.text);
+    if (cleanText.length >= 4) {
+      params.store.upsertAccountPost({
+        accountHandle: targetAcct.handle,
+        socialAccountId: targetAcct.id,
+        corpusRole: 'own',
+        xPostId: t.id,
+        postType: t.isReply ? 'reply' : t.isQuote ? 'quote' : 'original',
+        inReplyToHandle: t.inReplyToHandle ?? null,
+        url: t.url || `https://x.com/${targetAcct.handle}/status/${t.id}`,
+        text: t.text,
+        cleanText,
+        likes: t.likes,
+        replies: t.replies,
+        reposts: t.reposts,
+        quotes: t.quotes,
+        bookmarks: t.bookmarks,
+        views: t.views,
+        postedAt: t.createdAtMs > 0 ? new Date(t.createdAtMs).toISOString() : t.createdAt || now.toISOString(),
+      });
+      postsRefreshed += 1;
+    }
+
+    if (dispatch) {
+      const conv = params.store.getConversation(dispatch.conversationId);
+      const sourceType: FeedbackSourceType =
+        conv?.conversationType === 'outbound' ? 'outbound_reply' : 'inbound_reply';
+      recordFeedbackOutcome(params.store, {
+        handle: targetAcct.handle,
+        sourceType,
+        sourceId: dispatch.conversationId,
+        postId: t.id,
+        authorRepliedBack: t.replies > 0,
+        bookmarks: t.bookmarks,
+        replies: t.replies,
+        quotes: t.quotes,
+        impressions: t.views,
+        now,
+      });
+      feedbackRecorded += 1;
+    } else if (ownAcct && t.createdAtMs >= cutoff72hMs) {
+      recordFeedbackOutcome(params.store, {
+        handle: ownAcct.handle,
+        sourceType: t.isReply ? 'outbound_reply' : 'campaign_post',
+        sourceId: `auto_${t.id}`,
+        postId: t.id,
+        bookmarks: t.bookmarks,
+        replies: t.replies,
+        quotes: t.quotes,
+        impressions: t.views,
+        now,
+      });
+      feedbackRecorded += 1;
+    }
+  }
+
+  return {
+    checkedIds: allIds.length,
+    ownAccountsScanned,
+    postsRefreshed,
+    feedbackRecorded,
+  };
 }

@@ -1,6 +1,7 @@
 import { GEMINI_MODEL, getDailySlots, getMinRelevanceScore } from './config.js';
 import { rankScoreForTweet, type XTweet } from './apify.js';
 import { formatHooksForPrompt, selectDailyHookPack, selectSundayHookPack } from './hooks.js';
+import { callVertexGeminiJson, resolveVertexConfig } from './system/vertex.js';
 
 export type ReplyActionMode = 'reply' | 'quote';
 export type TargetXAccount = '@SamyWalters' | '@setova_xyz';
@@ -184,6 +185,13 @@ export async function callRoutedLlmJson<T>(params: {
   geminiJson?: typeof callGeminiJson;
   fetchImpl?: typeof fetch;
 }): Promise<T> {
+  // Respect explicit test mocks first
+  if (params.geminiJson && params.geminiJson !== callGeminiJson) {
+    return params.geminiJson<T>(params.geminiApiKey ?? '', params.prompt);
+  }
+
+  const vertexCfg = resolveVertexConfig();
+  const vertexPrimary = process.env.VERTEX_PRIMARY === '1';
   const orKey = (params.openRouterApiKey ?? process.env.OPENROUTER_API_KEY ?? '').trim();
   const draftModel = (
     params.draftModel ??
@@ -191,6 +199,19 @@ export async function callRoutedLlmJson<T>(params: {
     process.env.X_GROWTH_DRAFT_MODEL ??
     ''
   ).trim();
+
+  if (vertexCfg.enabled && process.env.VERTEX_LLM_DISABLED !== '1' && vertexPrimary) {
+    try {
+      return await callVertexGeminiJson<T>({
+        prompt: params.prompt,
+        config: vertexCfg,
+        model: params.role === 'draft' ? vertexCfg.draftModel : vertexCfg.fastModel,
+        fetchImpl: params.fetchImpl,
+      });
+    } catch {
+      // Fall back to OpenRouter / Gemini API key below
+    }
+  }
 
   if (params.role === 'draft' && orKey && draftModel && draftModel.includes('/')) {
     try {
@@ -201,13 +222,26 @@ export async function callRoutedLlmJson<T>(params: {
         fetchImpl: params.fetchImpl,
       });
     } catch {
-      // Fall back to Gemini below so drafting never hard-fails on OpenRouter hiccups
+      // Fall back to Vertex / Gemini below so drafting never hard-fails on OpenRouter hiccups
+    }
+  }
+
+  if (vertexCfg.enabled && process.env.VERTEX_LLM_DISABLED !== '1' && !vertexPrimary) {
+    try {
+      return await callVertexGeminiJson<T>({
+        prompt: params.prompt,
+        config: vertexCfg,
+        model: params.role === 'draft' ? vertexCfg.draftModel : vertexCfg.fastModel,
+        fetchImpl: params.fetchImpl,
+      });
+    } catch {
+      // Fall back to Gemini API key below
     }
   }
 
   const gKey = (params.geminiApiKey ?? '').trim();
   if (!gKey) {
-    throw new Error('No LLM API key configured (GEMINI_API_KEY or OPENROUTER_API_KEY).');
+    throw new Error('No LLM API key configured (Vertex AI, GEMINI_API_KEY, or OPENROUTER_API_KEY).');
   }
   const fn = params.geminiJson ?? callGeminiJson;
   return fn<T>(gKey, params.prompt);

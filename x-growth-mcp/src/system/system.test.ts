@@ -17,12 +17,28 @@ import {
 } from './github.js';
 import { harvestGoodXReplies } from './reply-patterns.js';
 import {
+  buildSemanticVoiceCloningRagBlock,
   buildVoiceCloningRagBlock,
   computeAccountVoiceDna,
   findRelevantHistoricalPosts,
   ingestAccountCorpus,
   normalizeInspirationMix,
 } from './corpus.js';
+import {
+  collectPublishedMetricsTick,
+} from './optimizer.js';
+import {
+  formatPgVectorLiteral,
+  syncWorkspaceVectorsFromSqlite,
+  type PgVectorStore,
+  type SemanticVectorUpsertInput,
+} from './vectors.js';
+import {
+  callVertexGeminiJson,
+  embedTextsWithVertex,
+  resetVertexTokenCache,
+  type VertexConfig,
+} from './vertex.js';
 import {
   buildAutonomyReadinessReport,
   buildLearningPromptBlock,
@@ -2437,6 +2453,247 @@ describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Histori
         await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       }
     } finally {
+      store.close();
+    }
+  });
+
+  it('Phase 3: executes Vertex AI OAuth + 768d embeddings, pgvector semantic Voice Blend RAG, and 48h Apify metrics collector', async () => {
+    const store = new GrowthStore(':memory:');
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    resetVertexTokenCache();
+
+    const vertexCfg: VertexConfig = {
+      enabled: true,
+      projectId: 'gen-lang-client-test',
+      location: 'us-central1',
+      embeddingModel: 'text-embedding-005',
+      draftModel: 'gemini-2.5-pro',
+      fastModel: 'gemini-2.5-flash',
+      credentialsPath: null,
+      credentials: {
+        client_email: 'xgrowth-vertex@gen-lang-client-test.iam.gserviceaccount.com',
+        private_key: privatePem,
+        project_id: 'gen-lang-client-test',
+      },
+    };
+
+    const vecFor = (text: string): number[] => {
+      const lower = text.toLowerCase();
+      const v = new Array<number>(768).fill(0);
+      v[0] = lower.includes('wallet') || lower.includes('seed') || lower.includes('non-custodial') ? 0.92 : 0.12;
+      v[1] = lower.includes('base') || lower.includes('agent') ? 0.85 : 0.1;
+      v[2] = lower.includes('first principles') ? 0.9 : 0.05;
+      const norm = Math.hypot(...v) || 1;
+      return v.map((x) => x / norm);
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'vtx-access-tok', expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes(':predict')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { instances: Array<{ content: string }> };
+        return new Response(
+          JSON.stringify({
+            predictions: body.instances.map((i) => ({ embeddings: { values: vecFor(i.content) } })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ ok: true, model: 'gemini-2.5-pro' }) }] } }],
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch URL in mock: ${url}`);
+    };
+
+    // 1. Test Vertex AI 768d embeddings + Vertex Gemini 2.5 Pro JSON generation
+    const vecs = await embedTextsWithVertex(['non-custodial smart wallet on Base'], {
+      config: vertexCfg,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(vecs.length, 1);
+    assert.equal(vecs[0]!.length, 768);
+    assert.ok(formatPgVectorLiteral(vecs[0]!).startsWith('['));
+
+    const genRes = await callVertexGeminiJson<{ ok: boolean; model: string }>({
+      prompt: 'Return JSON',
+      config: vertexCfg,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(genRes.model, 'gemini-2.5-pro');
+
+    // 2. Test in-memory PgVectorStore fake implementing cosine search + incremental delta sync
+    const storedVecs = new Map<string, SemanticVectorUpsertInput>();
+    const fakeVectorStore = {
+      async ensureSchema() {},
+      async getExistingHashes(sourceKind: string) {
+        const m = new Map<string, string>();
+        for (const v of storedVecs.values()) {
+          if (v.sourceKind === sourceKind) m.set(v.sourceId, v.textHash);
+        }
+        return m;
+      },
+      async upsertVectors(items: SemanticVectorUpsertInput[]) {
+        for (const it of items) storedVecs.set(`${it.sourceKind}:${it.sourceId}`, it);
+        return items.length;
+      },
+      async searchSimilar(p: {
+        queryEmbedding: number[];
+        sourceKind: string;
+        accountHandle?: string;
+        postType?: string;
+        minPostedAtIso?: string;
+        limit?: number;
+      }) {
+        const cos = (a: number[], b: number[]) => a.reduce((s, x, i) => s + x * (b[i] ?? 0), 0);
+        return [...storedVecs.values()]
+          .filter((v) => v.sourceKind === p.sourceKind)
+          .filter(
+            (v) =>
+              !p.accountHandle ||
+              v.accountHandle.replace(/^@/, '').toLowerCase() === p.accountHandle.replace(/^@/, '').toLowerCase(),
+          )
+          .filter((v) => !p.postType || p.postType === 'any' || v.postType === p.postType)
+          .map((v) => {
+            const c = Math.round(Math.max(0, cos(p.queryEmbedding, v.embedding)) * 1000) / 1000;
+            return {
+              id: v.id,
+              sourceKind: v.sourceKind,
+              sourceId: v.sourceId,
+              accountHandle: v.accountHandle,
+              postType: v.postType ?? null,
+              postedAt: v.postedAt ?? null,
+              phoenixScore: v.phoenixScore ?? 0,
+              textPreview: v.textPreview,
+              cosineSimilarity: c,
+              combinedRank: c,
+            };
+          })
+          .sort((a, b) => b.cosineSimilarity - a.cosineSimilarity)
+          .slice(0, p.limit ?? 5);
+      },
+      async getStatus() {
+        return {
+          configured: true,
+          connected: true,
+          totalVectors: storedVecs.size,
+          byKind: { account_post: storedVecs.size },
+          lastError: null,
+        };
+      },
+      async close() {},
+    } as unknown as PgVectorStore;
+
+    try {
+      const acct = store.upsertAccount({
+        handle: 'samywalters',
+        accountType: 'personal',
+        voiceProfile: {
+          inspirationMix: [
+            { handle: 'samywalters', role: 'owner', weightPct: 70 },
+            { handle: 'jessepollak', role: 'reference', weightPct: 30 },
+          ],
+        },
+      });
+      const recentIso = new Date(Date.now() - 86_400_000).toISOString();
+      store.upsertAccountPost({
+        accountHandle: 'samywalters',
+        socialAccountId: acct.id,
+        corpusRole: 'own',
+        xPostId: 'sem_o1',
+        postType: 'original',
+        url: 'https://x.com/samywalters/status/sem_o1',
+        text: 'zero seed phrases on first session, bounded smart wallet keys on Base',
+        cleanText: 'zero seed phrases on first session, bounded smart wallet keys on Base',
+        likes: 45,
+        bookmarks: 14,
+        replies: 6,
+        postedAt: recentIso,
+      });
+      store.upsertAccountPost({
+        accountHandle: 'jessepollak',
+        corpusRole: 'reference',
+        xPostId: 'sem_jp1',
+        postType: 'original',
+        url: 'https://x.com/jessepollak/status/sem_jp1',
+        text: 'smart wallets unlock smooth consumer agent flows on Base',
+        cleanText: 'smart wallets unlock smooth consumer agent flows on Base',
+        likes: 300,
+        bookmarks: 60,
+        postedAt: recentIso,
+      });
+
+      const sync1 = await syncWorkspaceVectorsFromSqlite({
+        store,
+        vectorStore: fakeVectorStore,
+        vertexConfig: vertexCfg,
+        embedFn: (texts, opts) => embedTextsWithVertex(texts, { ...opts, config: vertexCfg, fetchImpl: mockFetch }),
+      });
+      assert.equal(sync1.syncedPosts, 2);
+
+      // Second sync skips already-indexed identical text hashes
+      const sync2 = await syncWorkspaceVectorsFromSqlite({
+        store,
+        vectorStore: fakeVectorStore,
+        vertexConfig: vertexCfg,
+        embedFn: (texts, opts) => embedTextsWithVertex(texts, { ...opts, config: vertexCfg, fetchImpl: mockFetch }),
+      });
+      assert.equal(sync2.syncedPosts, 0);
+      assert.equal(sync2.skippedAlreadyIndexed, 2);
+
+      const semRag = await buildSemanticVoiceCloningRagBlock({
+        store,
+        vectorStore: fakeVectorStore,
+        accountHandle: 'samywalters',
+        queryText: 'self-custody agent wallets without seed phrase friction on Base',
+        mode: 'post',
+        vertexConfig: vertexCfg,
+        embedFn: (texts, opts) => embedTextsWithVertex(texts, { ...opts, config: vertexCfg, fetchImpl: mockFetch }),
+      });
+      assert.equal(semRag.mode, 'semantic_pgvector');
+      assert.ok(semRag.semanticHits >= 2);
+      assert.ok(semRag.semanticOverlapPct !== null && semRag.semanticOverlapPct >= 78);
+      assert.ok(semRag.ragBlock.includes('SEMANTIC PGVECTOR VOICE MATCHES'));
+      assert.ok(semRag.ragBlock.includes('SEMANTIC ANTI-REPETITION GUARD'));
+
+      // 3. Test 48h Apify metrics collector updates account_posts + performance_feedback
+      const metricsProvider: XDataProvider = {
+        name: 'mock-metrics',
+        searchTweets: async () => [],
+        fetchInboundInteractions: async () => [],
+        fetchTweetsByIds: async () => [],
+        fetchUserRecentPosts: async (h) =>
+          h.toLowerCase() === 'samywalters'
+            ? [
+                makeTweet({
+                  id: '9999999999999',
+                  authorHandle: 'samywalters',
+                  text: 'shipped bounded spend limits for ChatGPT crypto orders on Base',
+                  likes: 62,
+                  bookmarks: 19,
+                  replies: 8,
+                  quotes: 2,
+                  views: 4200,
+                  createdAt: recentIso,
+                  createdAtMs: Date.parse(recentIso),
+                }),
+              ]
+            : [],
+      };
+      const collected = await collectPublishedMetricsTick({ store, provider: metricsProvider });
+      assert.ok(collected.postsRefreshed >= 1);
+      assert.ok(collected.feedbackRecorded >= 1);
+      const feedbacks = store.listPerformanceFeedback({ socialAccountId: acct.id });
+      assert.ok(feedbacks.some((f) => f.postId === '9999999999999' && f.bookmarks === 19));
+    } finally {
+      resetVertexTokenCache();
       store.close();
     }
   });

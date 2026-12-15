@@ -1,4 +1,5 @@
 import { Queue, Worker, type ConnectionOptions, type Job } from 'bullmq';
+import { Redis as IORedis } from 'ioredis';
 
 export type WorkflowJobName =
   | 'inbound_scan'
@@ -158,10 +159,37 @@ export async function startBullMqEngine(
   config: BullMqEngineConfig,
   callbacks: BullMqEngineCallbacks,
 ): Promise<BullMqEngineHandle> {
-  const connection = parseRedisConnectionOptions(config.redisUrl) as ConnectionOptions;
+  const redisOpts = parseRedisConnectionOptions(config.redisUrl);
+  const queueClient = new IORedis({ ...redisOpts, lazyConnect: true });
+  queueClient.on('error', (err) => {
+    console.error('[x-growth-bullmq] redis queue client error:', err.message);
+  });
+
+  try {
+    await withTimeout(queueClient.connect(), 5_000, 'Redis connect');
+    await withTimeout(queueClient.ping(), 3_000, 'Redis PING');
+  } catch (err) {
+    queueClient.disconnect();
+    throw err;
+  }
+
+  const workerClient = new IORedis({ ...redisOpts, lazyConnect: true });
+  workerClient.on('error', (err) => {
+    console.error('[x-growth-bullmq] redis worker client error:', err.message);
+  });
+  try {
+    await withTimeout(workerClient.connect(), 5_000, 'Redis worker connect');
+  } catch (err) {
+    queueClient.disconnect();
+    workerClient.disconnect();
+    throw err;
+  }
+
+  const queueConnection = queueClient as unknown as ConnectionOptions;
+  const workerConnection = workerClient as unknown as ConnectionOptions;
 
   const queue = new Queue<WorkflowJobPayload, unknown, WorkflowJobName>(WORKFLOW_QUEUE_NAME, {
-    connection,
+    connection: queueConnection,
     defaultJobOptions: {
       attempts: 3,
       backoff: { type: 'exponential', delay: 15_000 },
@@ -174,7 +202,7 @@ export async function startBullMqEngine(
   });
 
   const dlq = new Queue<DlqJobPayload, unknown, string>(DLQ_QUEUE_NAME, {
-    connection,
+    connection: queueConnection,
     defaultJobOptions: {
       removeOnComplete: false,
       removeOnFail: false,
@@ -183,9 +211,6 @@ export async function startBullMqEngine(
   dlq.on('error', (err) => {
     console.error('[x-growth-bullmq] dlq error:', err.message);
   });
-
-  // Verify Redis connectivity before committing to BullMQ mode
-  await withTimeout(queue.waitUntilReady(), 5_000, 'Redis connection');
 
   const worker = new Worker<WorkflowJobPayload, unknown, WorkflowJobName>(
     WORKFLOW_QUEUE_NAME,
@@ -223,7 +248,7 @@ export async function startBullMqEngine(
       }
     },
     {
-      connection,
+      connection: workerConnection,
       concurrency: 2,
     },
   );
@@ -333,7 +358,7 @@ export async function startBullMqEngine(
 
   return {
     stop: async () => {
-      await Promise.allSettled([worker.close(), queue.close(), dlq.close()]);
+      await Promise.allSettled([worker.close(), queue.close(), dlq.close(), queueClient.quit(), workerClient.quit()]);
     },
     enqueueNow: async (jobName, extra) => {
       const payload = makePayload({
@@ -350,9 +375,7 @@ export async function startBullMqEngine(
     getTelemetry: async () => {
       let redisConnected = false;
       try {
-        await withTimeout(queue.waitUntilReady(), 2_000, 'Redis check');
-        await withTimeout(queue.getJobCounts('waiting'), 2_000, 'Redis round-trip');
-        redisConnected = true;
+        redisConnected = (await withTimeout(queueClient.ping(), 2_000, 'Redis ping')) === 'PONG';
       } catch {
         redisConnected = false;
       }

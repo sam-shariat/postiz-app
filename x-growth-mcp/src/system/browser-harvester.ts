@@ -50,6 +50,160 @@ export function resolveAuthenticatedBrowserSession(
   return null;
 }
 
+const X_RATE_LIMIT_GQL_CODES = new Set([226, 326, 64, 88, 429]);
+
+/**
+ * Strict exact-account browser session lookup for write actions (like/reply).
+ * Never falls back to another account's cookies and rejects verified username mismatches.
+ */
+export function resolveStrictAccountBrowserSession(
+  store: GrowthStore,
+  accountHandle: string,
+): { session: StoredBrowserSession } | { error: string } {
+  const clean = cleanXHandle(accountHandle).toLowerCase();
+  if (!clean) {
+    return { error: 'Invalid X account handle for VM browser session.' };
+  }
+  const session = getXBrowserSession(store, clean);
+  if (!session) {
+    return {
+      error: `No VM X browser cookies saved for @${clean}. Open Cookie Settings for @${clean} to add auth_token + ct0.`,
+    };
+  }
+  if (session.verifiedUsername) {
+    const verifiedClean = cleanXHandle(session.verifiedUsername).toLowerCase();
+    if (verifiedClean && verifiedClean !== clean) {
+      return {
+        error: `Cookie mismatch: saved session for @${clean} is verified as @${verifiedClean}.`,
+      };
+    }
+  }
+  return { session };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Finds the index of the focal target tweet among all rendered `<article>` elements on an X thread page.
+ * Avoids matching parent/ancestor tweets above or quoted tweets that merely link to the target status.
+ */
+export function findFocalArticleIndex(
+  articles: Array<{ statusHrefs: string[] }>,
+  tweetId: string,
+): number {
+  const cleanId = tweetId.trim();
+  if (!cleanId) return -1;
+  const rx = new RegExp(`/status/${escapeRegExp(cleanId)}(?:/|\\?|$)`);
+
+  for (let i = 0; i < articles.length; i += 1) {
+    const firstHref = articles[i]?.statusHrefs?.[0] ?? '';
+    if (rx.test(firstHref)) return i;
+  }
+
+  for (let i = articles.length - 1; i >= 0; i -= 1) {
+    const hrefs = articles[i]?.statusHrefs ?? [];
+    if (hrefs.some((h) => rx.test(h))) return i;
+  }
+
+  return -1;
+}
+
+export function parseFavoriteTweetGraphqlResult(
+  status: number,
+  bodyText: string,
+): { ok: boolean; rateLimited: boolean; error: string | null } {
+  if (status === 403 || status === 429) {
+    return { ok: false, rateLimited: true, error: `HTTP ${status}` };
+  }
+  let parsed: { errors?: Array<{ code?: number; message?: string }> } | null = null;
+  if (bodyText.trim()) {
+    try {
+      parsed = JSON.parse(bodyText) as { errors?: Array<{ code?: number; message?: string }> };
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+    const first = parsed.errors[0];
+    const code = Number(first?.code);
+    const rateLimited = Number.isFinite(code) && X_RATE_LIMIT_GQL_CODES.has(code);
+    const msg = `${Number.isFinite(code) ? `code ${code}: ` : ''}${first?.message ?? 'GraphQL error'}`;
+    return { ok: false, rateLimited, error: msg };
+  }
+  if (status === 200) {
+    return { ok: true, rateLimited: false, error: null };
+  }
+  return { ok: false, rateLimited: false, error: `HTTP ${status}` };
+}
+
+export function parseCreateTweetGraphqlResult(
+  status: number,
+  bodyText: string,
+): { ok: boolean; replyTweetId: string | null; rateLimited: boolean; error: string | null } {
+  if (status === 403 || status === 429) {
+    return { ok: false, replyTweetId: null, rateLimited: true, error: `HTTP ${status}` };
+  }
+  type CreateTweetGqlPayload = {
+    errors?: Array<{ code?: number; message?: string }>;
+    data?: {
+      create_tweet?: {
+        tweet_results?: {
+          result?: {
+            rest_id?: string;
+            tweet?: { rest_id?: string };
+          };
+        };
+      };
+    };
+  };
+  let parsed: CreateTweetGqlPayload | null = null;
+  if (bodyText.trim()) {
+    try {
+      parsed = JSON.parse(bodyText) as CreateTweetGqlPayload;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+    const first = parsed.errors[0];
+    const code = Number(first?.code);
+    const rateLimited = Number.isFinite(code) && X_RATE_LIMIT_GQL_CODES.has(code);
+    const msg = `${Number.isFinite(code) ? `code ${code}: ` : ''}${first?.message ?? 'GraphQL error'}`;
+    return { ok: false, replyTweetId: null, rateLimited, error: msg };
+  }
+  const resObj = parsed?.data?.create_tweet?.tweet_results?.result;
+  const restId = resObj?.rest_id ?? resObj?.tweet?.rest_id ?? null;
+  if (status === 200 && restId) {
+    return { ok: true, replyTweetId: String(restId), rateLimited: false, error: null };
+  }
+  if (status === 200) {
+    return {
+      ok: false,
+      replyTweetId: null,
+      rateLimited: false,
+      error: 'CreateTweet 200 returned no rest_id.',
+    };
+  }
+  return { ok: false, replyTweetId: null, rateLimited: false, error: `HTTP ${status}` };
+}
+
+async function locateFocalArticleOnPage(page: import('playwright-core').Page, cleanTweetId: string) {
+  await page.waitForSelector('article', { timeout: 15_000 }).catch(() => null);
+  await page.waitForTimeout(1_000);
+  const articles = await page.evaluate(() =>
+    [...document.querySelectorAll('article')].map((a) => ({
+      statusHrefs: [...a.querySelectorAll('a[href*="/status/"]')].map(
+        (el) => el.getAttribute('href') || '',
+      ),
+    })),
+  );
+  const idx = findFocalArticleIndex(articles, cleanTweetId);
+  if (idx < 0) return null;
+  return page.locator('article').nth(idx);
+}
+
 export interface StoredXCookie {
   name: string;
   value: string;
@@ -1265,9 +1419,9 @@ export async function likePostViaBrowser(params: {
     };
   }
 
-  // Deduplication: never re-like or accidentally unlike
+  // Deduplication: only skip automatically if we previously performed a verified 'liked' click
   const existing = params.store.getBrowserLike(cleanAccount, cleanTweetId);
-  if (existing && (existing.status === 'liked' || existing.status === 'already_liked')) {
+  if (existing && existing.status === 'liked') {
     return {
       ok: true,
       status: 'already_liked',
@@ -1311,15 +1465,15 @@ export async function likePostViaBrowser(params: {
     };
   }
 
-  const resolved = resolveAuthenticatedBrowserSession(params.store, cleanAccount);
-  if (!resolved) {
+  const resolved = resolveStrictAccountBrowserSession(params.store, cleanAccount);
+  if ('error' in resolved) {
     const rec = params.store.recordBrowserLike({
       accountHandle: cleanAccount,
       conversationId: params.conversationId,
       tweetId: cleanTweetId,
       postUrl: params.postUrl,
       status: 'failed',
-      error: `No VM X browser session found for @${cleanAccount}.`,
+      error: resolved.error,
     });
     return { ok: false, status: 'failed', message: rec.error!, record: rec };
   }
@@ -1330,19 +1484,25 @@ export async function likePostViaBrowser(params: {
       const page = await context.newPage();
       let favoriteConfirmed = false;
       let rateLimitHit = false;
+      let graphqlError: string | null = null;
 
-      page.on('response', (res) => {
+      page.on('response', async (res) => {
         const u = res.url();
         if (/FavoriteTweet/i.test(u)) {
-          if (res.status() === 200) favoriteConfirmed = true;
-          if (res.status() === 429 || res.status() === 403) rateLimitHit = true;
+          const postData = res.request().postData() ?? '';
+          if (postData && !postData.includes(cleanTweetId)) return;
+          const bodyText = await res.text().catch(() => '');
+          const parsed = parseFavoriteTweetGraphqlResult(res.status(), bodyText);
+          if (parsed.ok) favoriteConfirmed = true;
+          if (parsed.rateLimited) rateLimitHit = true;
+          if (!parsed.ok && parsed.error) graphqlError = parsed.error;
         }
       });
 
       await page.goto(params.postUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.waitForTimeout(2_500);
+      await page.waitForTimeout(1_000);
 
-      if (/\/i\/flow\/login|\/login|account\/access/i.test(page.url())) {
+      if (/\/i\/flow\/login|\/login|account\/access|arkose|challenge/i.test(page.url())) {
         params.store.setBrowserLikeSettingEnabled(false);
         const rec = params.store.recordBrowserLike({
           accountHandle: cleanAccount,
@@ -1355,13 +1515,29 @@ export async function likePostViaBrowser(params: {
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
 
-      const alreadyLiked = await page.evaluate(() => {
-        const unlikeBtn =
-          document.querySelector('button[data-testid="unlike"]') ||
-          document.querySelector('button[aria-label*="Liked" i], button[aria-label*="Unlike" i]');
-        return Boolean(unlikeBtn);
-      });
-      if (alreadyLiked) {
+      const focal = await locateFocalArticleOnPage(page, cleanTweetId);
+      if (!focal) {
+        const rec = params.store.recordBrowserLike({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          status: 'failed',
+          error: `Could not locate focal tweet ${cleanTweetId} on X status page.`,
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await focal.scrollIntoViewIfNeeded().catch(() => {});
+
+      const isFocalAlreadyLiked = async () =>
+        focal.evaluate((el) => {
+          if (el.querySelector('button[data-testid="unlike"]')) return true;
+          const btns = [...el.querySelectorAll('button')];
+          return btns.some((b) => /\b(Liked|Unlike)\b/i.test(b.getAttribute('aria-label') || ''));
+        });
+
+      if (await isFocalAlreadyLiked()) {
         const rec = params.store.recordBrowserLike({
           accountHandle: cleanAccount,
           conversationId: params.conversationId,
@@ -1369,12 +1545,20 @@ export async function likePostViaBrowser(params: {
           postUrl: params.postUrl,
           status: 'already_liked',
         });
-        return { ok: true, status: 'already_liked', message: 'Post was already liked on X.', record: rec };
+        return {
+          ok: true,
+          status: 'already_liked',
+          message: `Focal post ${cleanTweetId} was already liked on X.`,
+          record: rec,
+        };
       }
 
-      const likeBtn = page
-        .locator('button[data-testid="like"], button[aria-label*="Like" i]')
-        .first();
+      let likeBtn = focal.locator('button[data-testid="like"]').first();
+      if ((await likeBtn.count()) === 0) {
+        likeBtn = focal
+          .locator('button[aria-label*="Like" i]:not([aria-label*="Liked" i]):not([aria-label*="Unlike" i])')
+          .first();
+      }
       if ((await likeBtn.count()) === 0) {
         const rec = params.store.recordBrowserLike({
           accountHandle: cleanAccount,
@@ -1382,7 +1566,7 @@ export async function likePostViaBrowser(params: {
           tweetId: cleanTweetId,
           postUrl: params.postUrl,
           status: 'failed',
-          error: 'Could not locate Like button on X status page.',
+          error: `Could not locate Like button on focal tweet ${cleanTweetId}.`,
         });
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
@@ -1390,7 +1574,13 @@ export async function likePostViaBrowser(params: {
       await likeBtn.hover();
       await page.waitForTimeout(350 + Math.floor(Math.random() * 400));
       await likeBtn.click();
-      await page.waitForTimeout(1_800);
+
+      let flippedToLiked = false;
+      for (let i = 0; i < 20; i += 1) {
+        flippedToLiked = await isFocalAlreadyLiked();
+        if (rateLimitHit || graphqlError || (favoriteConfirmed && flippedToLiked)) break;
+        await page.waitForTimeout(250);
+      }
 
       if (rateLimitHit) {
         params.store.setBrowserLikeSettingEnabled(false);
@@ -1400,26 +1590,21 @@ export async function likePostViaBrowser(params: {
           tweetId: cleanTweetId,
           postUrl: params.postUrl,
           status: 'failed',
-          error: 'Circuit breaker tripped: X returned 403/429 on FavoriteTweet. Browser liking auto-disabled.',
+          error: `Circuit breaker tripped: X rate-limited/blocked FavoriteTweet (${graphqlError ?? '403/429'}). Browser liking auto-disabled.`,
         });
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
 
-      const flippedToLiked = await page.evaluate(() => {
-        return Boolean(
-          document.querySelector('button[data-testid="unlike"]') ||
-            document.querySelector('button[aria-label*="Liked" i], button[aria-label*="Unlike" i]'),
-        );
-      });
-
-      if (!favoriteConfirmed && !flippedToLiked) {
+      if (graphqlError || (!favoriteConfirmed && !flippedToLiked)) {
         const rec = params.store.recordBrowserLike({
           accountHandle: cleanAccount,
           conversationId: params.conversationId,
           tweetId: cleanTweetId,
           postUrl: params.postUrl,
           status: 'failed',
-          error: 'Clicked Like, but neither FavoriteTweet 200 nor Liked state was confirmed.',
+          error: graphqlError
+            ? `FavoriteTweet failed: ${graphqlError}`
+            : `Clicked Like on ${cleanTweetId}, but neither FavoriteTweet 200 nor focal Liked state was confirmed.`,
         });
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
@@ -1589,8 +1774,8 @@ export async function replyPostViaBrowser(params: {
     };
   }
 
-  const resolved = resolveAuthenticatedBrowserSession(params.store, cleanAccount);
-  if (!resolved) {
+  const resolved = resolveStrictAccountBrowserSession(params.store, cleanAccount);
+  if ('error' in resolved) {
     const rec = params.store.recordBrowserReply({
       accountHandle: cleanAccount,
       conversationId: params.conversationId,
@@ -1598,7 +1783,7 @@ export async function replyPostViaBrowser(params: {
       postUrl: params.postUrl,
       replyText,
       status: 'failed',
-      error: `No VM X browser session found for @${cleanAccount}.`,
+      error: resolved.error,
     });
     return { ok: false, status: 'failed', message: rec.error!, record: rec };
   }
@@ -1610,29 +1795,30 @@ export async function replyPostViaBrowser(params: {
       let createTweetConfirmed = false;
       let createdTweetId: string | null = null;
       let rateLimitHit = false;
+      let graphqlError: string | null = null;
+      let wrongTargetTweet = false;
 
       page.on('response', async (res) => {
         const u = res.url();
         if (/CreateTweet/i.test(u)) {
-          if (res.status() === 200) {
-            createTweetConfirmed = true;
-            try {
-              const json = (await res.json()) as {
-                data?: { create_tweet?: { tweet_results?: { result?: { rest_id?: string } } } };
-              };
-              const restId = json?.data?.create_tweet?.tweet_results?.result?.rest_id;
-              if (restId) createdTweetId = String(restId);
-            } catch {
-              // GraphQL body optional once HTTP 200 CreateTweet is observed
-            }
-          } else if (res.status() === 429 || res.status() === 403) {
-            rateLimitHit = true;
+          const postData = res.request().postData() ?? '';
+          if (postData.includes('in_reply_to_tweet_id') && !postData.includes(cleanTweetId)) {
+            wrongTargetTweet = true;
+            return;
           }
+          const bodyText = await res.text().catch(() => '');
+          const parsed = parseCreateTweetGraphqlResult(res.status(), bodyText);
+          if (parsed.ok) {
+            createTweetConfirmed = true;
+            createdTweetId = parsed.replyTweetId;
+          }
+          if (parsed.rateLimited) rateLimitHit = true;
+          if (!parsed.ok && parsed.error) graphqlError = parsed.error;
         }
       });
 
       await page.goto(params.postUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-      await page.waitForTimeout(2_500);
+      await page.waitForTimeout(1_000);
 
       if (/\/i\/flow\/login|\/login|account\/access|arkose|challenge/i.test(page.url())) {
         params.store.setBrowserReplySettingEnabled(false);
@@ -1648,14 +1834,52 @@ export async function replyPostViaBrowser(params: {
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
 
-      let composer = page.locator('[data-testid="tweetTextarea_0"]').first();
-      if ((await composer.count()) === 0) {
-        const replyIcon = page.locator('button[data-testid="reply"]').first();
-        if ((await replyIcon.count()) > 0) {
-          await replyIcon.click();
-          await page.waitForTimeout(900);
-          composer = page.locator('[data-testid="tweetTextarea_0"]').first();
+      const focal = await locateFocalArticleOnPage(page, cleanTweetId);
+      if (!focal) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: `Could not locate focal tweet ${cleanTweetId} on X status page.`,
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await focal.scrollIntoViewIfNeeded().catch(() => {});
+
+      const replyBtnOnFocal = focal
+        .locator('button[data-testid="reply"], button[aria-label*="Reply" i]')
+        .first();
+      if ((await replyBtnOnFocal.count()) > 0) {
+        const ariaDisabled = await replyBtnOnFocal.getAttribute('aria-disabled');
+        if (ariaDisabled === 'true' || (await replyBtnOnFocal.isDisabled())) {
+          const rec = params.store.recordBrowserReply({
+            accountHandle: cleanAccount,
+            conversationId: params.conversationId,
+            tweetId: cleanTweetId,
+            postUrl: params.postUrl,
+            replyText,
+            status: 'failed',
+            error: 'Replies are disabled or restricted on this post.',
+          });
+          return { ok: false, status: 'failed', message: rec.error!, record: rec };
         }
+      }
+
+      const composerSelector =
+        'textarea[aria-label*="Post your reply" i], textarea[placeholder*="Post your reply" i], [data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"]';
+      let composer = page.locator(composerSelector).first();
+      if ((await composer.count()) === 0 && (await replyBtnOnFocal.count()) > 0) {
+        await replyBtnOnFocal.click();
+        await page.waitForTimeout(1_000);
+        const dialog = page.locator('[role="dialog"]').first();
+        composer =
+          (await dialog.count()) > 0
+            ? dialog.locator(composerSelector).first()
+            : page.locator(composerSelector).first();
       }
 
       if ((await composer.count()) === 0) {
@@ -1673,12 +1897,32 @@ export async function replyPostViaBrowser(params: {
 
       await composer.click();
       await page.waitForTimeout(300 + Math.floor(Math.random() * 350));
-      await page.keyboard.type(replyText, { delay: 18 });
-      await page.waitForTimeout(450 + Math.floor(Math.random() * 450));
 
-      const sendBtn = page
+      const tagName = await composer.evaluate((el) => el.tagName.toUpperCase());
+      if (tagName === 'TEXTAREA') {
+        await page.keyboard.type(replyText, { delay: 18 });
+        const typedVal = (await composer.inputValue().catch(() => '')).trim();
+        if (typedVal !== replyText) {
+          await composer.fill(replyText);
+        }
+      } else {
+        await page.keyboard.insertText(replyText);
+        const inner = (await composer.innerText().catch(() => '')).trim();
+        if (inner.length < Math.min(replyText.length, 5)) {
+          await page.keyboard.type(replyText, { delay: 18 });
+        }
+      }
+      await page.waitForTimeout(450 + Math.floor(Math.random() * 400));
+
+      const dialog = page.locator('[role="dialog"]').first();
+      const scope = (await dialog.count()) > 0 ? dialog : page;
+      let sendBtn = scope
         .locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
         .first();
+      if ((await sendBtn.count()) === 0) {
+        sendBtn = scope.locator('button').filter({ hasText: /^Reply$/ }).last();
+      }
+
       if ((await sendBtn.count()) === 0 || (await sendBtn.isDisabled())) {
         const rec = params.store.recordBrowserReply({
           accountHandle: cleanAccount,
@@ -1693,8 +1937,8 @@ export async function replyPostViaBrowser(params: {
       }
 
       await sendBtn.click();
-      for (let i = 0; i < 20; i += 1) {
-        if (createTweetConfirmed || rateLimitHit) break;
+      for (let i = 0; i < 25; i += 1) {
+        if (createTweetConfirmed || rateLimitHit || Boolean(graphqlError) || wrongTargetTweet) break;
         await page.waitForTimeout(400);
       }
 
@@ -1707,12 +1951,12 @@ export async function replyPostViaBrowser(params: {
           postUrl: params.postUrl,
           replyText,
           status: 'failed',
-          error: 'Circuit breaker tripped: X returned 403/429 on CreateTweet. Browser replying auto-disabled.',
+          error: `Circuit breaker tripped: X rate-limited/blocked CreateTweet (${graphqlError ?? '403/429'}). Browser replying auto-disabled.`,
         });
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
 
-      if (!createTweetConfirmed) {
+      if (wrongTargetTweet) {
         const rec = params.store.recordBrowserReply({
           accountHandle: cleanAccount,
           conversationId: params.conversationId,
@@ -1720,7 +1964,22 @@ export async function replyPostViaBrowser(params: {
           postUrl: params.postUrl,
           replyText,
           status: 'failed',
-          error: 'Clicked Reply, but CreateTweet 200 was not confirmed within 8s.',
+          error: `CreateTweet targeted wrong tweet ID instead of ${cleanTweetId}.`,
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      if (graphqlError || !createTweetConfirmed) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: graphqlError
+            ? `CreateTweet failed: ${graphqlError}`
+            : 'Clicked Reply, but CreateTweet 200 with rest_id was not confirmed within 10s.',
         });
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }

@@ -2775,7 +2775,7 @@ function renderLearningTab() {
         </div>
       </div>
       <div class="grid2">
-        <div class="subcard">
+        <div class="subcard" id="browser-session-card">
           <div class="kpi-label" style="margin-bottom:6px;">Connect X Browser Session (Fast 10s Cookie Bridge)</div>
           <div class="muted" style="margin-bottom:8px;">On <code>x.com</code> open Chrome DevTools → Application → Cookies → copy <code>auth_token</code> and <code>ct0</code> (or paste Cookie-Editor JSON).</div>
           <div class="row" style="margin-bottom:6px;">
@@ -3313,6 +3313,24 @@ async function disconnectXOAuth(handle) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+function openBrowserCookieSettings(handle) {
+  const clean = String(handle || '').replace(/^@/, '').toLowerCase();
+  switchTab('learning');
+  setTimeout(() => {
+    const sel = document.getElementById('brSessAcct');
+    if (sel && clean) sel.value = clean;
+    const card = document.getElementById('browser-session-card');
+    if (card) {
+      if (card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const prevBorder = card.style.borderColor;
+      card.style.borderColor = 'rgba(96,165,250,.85)';
+      setTimeout(() => { card.style.borderColor = prevBorder; }, 2200);
+    }
+    const tok = document.getElementById('brAuthToken');
+    if (tok && tok.focus) tok.focus();
+  }, 60);
+}
+
 function renderBrowserReplyCard() {
   const br = STATE.browserReplySafety || {
     envEnabled: false,
@@ -3330,6 +3348,30 @@ function renderBrowserReplyCard() {
   const toggleBtn = br.envEnabled
     ? '<button class="xs ' + (br.dbEnabled ? 'danger' : 'jade') + '" onclick="toggleBrowserReply(' + (!br.dbEnabled) + ')">' + (br.dbEnabled ? 'Disable Browser Reply' : 'Enable Browser Reply') + '</button>'
     : '<span class="muted">Set X_BROWSER_REPLY_ENABLED=1</span>';
+
+  const sessions = STATE.browserSessions || [];
+  const accounts = (STATE.accounts && STATE.accounts.length)
+    ? STATE.accounts.map((a) => ({ raw: a.rawHandle || a.handle.replace(/^@/, ''), label: a.handle }))
+    : sessions.map((s) => ({ raw: String(s.handle || '').replace(/^@/, ''), label: '@' + String(s.handle || '').replace(/^@/, '') }));
+
+  const sessionRows = accounts.map((acct) => {
+    const clean = acct.raw.toLowerCase();
+    const bs = sessions.find((s) => String(s.handle || '').replace(/^@/, '').toLowerCase() === clean);
+    const hasCookies = Boolean(bs && bs.configured);
+    const verified = Boolean(bs && bs.verifiedUsername);
+    const statusText = verified
+      ? 'Cookies Verified (@' + esc(String(bs.verifiedUsername).replace(/^@/, '')) + ')'
+      : hasCookies
+        ? 'Cookies Saved (Unverified)'
+        : 'No Cookies Saved';
+    const statusCls = verified ? 'ok' : hasCookies ? 'blue' : 'warn';
+    return '<div class="subcard row between" style="margin-top:8px;">'
+      + '<div><strong>' + esc(acct.label) + '</strong> <span class="pill ' + statusCls + '">' + statusText + '</span></div>'
+      + '<div class="row">'
+      + '<button class="xs ghost" onclick="openBrowserCookieSettings(\\'' + esc(clean) + '\\')">Cookie Settings →</button>'
+      + '</div></div>';
+  }).join('');
+
   return '<div class="subcard" style="margin-top:10px;border-color:rgba(16,185,129,.28);">'
     + '<div class="row between" style="margin-bottom:4px;">'
     + '<strong style="font-size:13.5px;">VM Browser Reply Fallback (For Outbound Posts)</strong>'
@@ -3337,12 +3379,14 @@ function renderBrowserReplyCard() {
     + '<span class="pill ' + pillCls + '">' + pillLabel + '</span>'
     + toggleBtn
     + '</div></div>'
-    + '<div class="muted">Used automatically when X API v2 returns 403 on outbound posts. Caps: '
+    + '<div class="muted" style="margin-bottom:4px;">Used automatically when X API v2 returns 403 on outbound posts (strictly uses each account\\'s own X cookies). Caps: '
     + (br.repliesLastHour || 0) + '/' + (br.maxRepliesPerHour || 3) + ' hr · '
     + (br.repliesLast24h || 0) + '/' + (br.maxRepliesPerDay || 12) + ' day · '
     + (br.cooldownSec || 120) + 's cooldown'
     + (br.lockedReason ? ' · ' + esc(br.lockedReason) : '')
-    + '</div></div>';
+    + '</div>'
+    + sessionRows
+    + '</div>';
 }
 
 async function toggleBrowserReply(enabled) {

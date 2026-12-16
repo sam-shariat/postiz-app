@@ -71,10 +71,14 @@ import {
   syncPlaybookWatchlistToAccounts,
 } from './playbooks.js';
 import {
+  findFocalArticleIndex,
   getBrowserLikeSafetyStatus,
   getBrowserReplySafetyStatus,
   likePostViaBrowser,
+  parseCreateTweetGraphqlResult,
+  parseFavoriteTweetGraphqlResult,
   replyPostViaBrowser,
+  resolveStrictAccountBrowserSession,
 } from './browser-harvester.js';
 import {
   analyzeThreadPeerReplies,
@@ -4013,6 +4017,87 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       else process.env.X_BROWSER_REPLY_ENABLED = prevEnv;
       if (prevHr === undefined) delete process.env.X_MAX_BROWSER_REPLIES_PER_HOUR;
       else process.env.X_MAX_BROWSER_REPLIES_PER_HOUR = prevHr;
+      store.close();
+    }
+  });
+
+  it('targets exact focal tweet in multi-tweet threads, validates GraphQL errors, and isolates cookies per account', () => {
+    // 1. Focal tweet lookup on 5-article thread (parent at idx 2 liked, focal at idx 4 not liked)
+    const threadArticles = [
+      { statusHrefs: ['/IWishHeWood/status/2132966956131045735'] },
+      { statusHrefs: ['/SamyWalters/status/2133000509405487237'] },
+      { statusHrefs: ['/IWishHeWood/status/2133002542091055489'] },
+      { statusHrefs: ['/SamyWalters/status/2133170979149168827'] },
+      { statusHrefs: ['/IWishHeWood/status/2133222153939976674', '/IWishHeWood/status/2133222153939976674/analytics'] },
+    ];
+    assert.equal(findFocalArticleIndex(threadArticles, '2133222153939976674'), 4);
+    assert.equal(findFocalArticleIndex(threadArticles, '2133002542091055489'), 2);
+    assert.equal(findFocalArticleIndex(threadArticles, '9999999999999999999'), -1);
+
+    // Quoted tweet referencing focal ID as second href does not steal match from focal article
+    const quotedArticles = [
+      { statusHrefs: ['/OtherUser/status/111', '/IWishHeWood/status/2133222153939976674'] },
+      { statusHrefs: ['/IWishHeWood/status/2133222153939976674'] },
+    ];
+    assert.equal(findFocalArticleIndex(quotedArticles, '2133222153939976674'), 1);
+
+    // 2. GraphQL response validation (HTTP 200 errors, TweetWithVisibilityResults rest_id, 429)
+    const okCreate = parseCreateTweetGraphqlResult(
+      200,
+      JSON.stringify({ data: { create_tweet: { tweet_results: { result: { rest_id: '555666777' } } } } }),
+    );
+    assert.equal(okCreate.ok, true);
+    assert.equal(okCreate.replyTweetId, '555666777');
+
+    const nestedCreate = parseCreateTweetGraphqlResult(
+      200,
+      JSON.stringify({ data: { create_tweet: { tweet_results: { result: { tweet: { rest_id: '888999000' } } } } } }),
+    );
+    assert.equal(nestedCreate.ok, true);
+    assert.equal(nestedCreate.replyTweetId, '888999000');
+
+    const gq226 = parseCreateTweetGraphqlResult(
+      200,
+      JSON.stringify({ errors: [{ code: 226, message: 'This request looks like it might be automated.' }] }),
+    );
+    assert.equal(gq226.ok, false);
+    assert.equal(gq226.rateLimited, true);
+    assert.match(gq226.error ?? '', /code 226/);
+
+    const favOk = parseFavoriteTweetGraphqlResult(200, JSON.stringify({ data: { favorite_tweet: 'Done' } }));
+    assert.equal(favOk.ok, true);
+    const favErr = parseFavoriteTweetGraphqlResult(
+      200,
+      JSON.stringify({ errors: [{ code: 326, message: 'Account locked' }] }),
+    );
+    assert.equal(favErr.ok, false);
+    assert.equal(favErr.rateLimited, true);
+
+    // 3. Strict exact-account session isolation (no cross-account cookie leakage)
+    const store = new GrowthStore(':memory:');
+    try {
+      saveXBrowserSession(store, 'samywalters', {
+        authToken: 'tok-samy',
+        ct0: 'ct0-samy',
+        verifiedUsername: 'SamyWalters',
+      });
+
+      const okSess = resolveStrictAccountBrowserSession(store, 'samywalters');
+      assert.ok('session' in okSess);
+
+      const missingSetova = resolveStrictAccountBrowserSession(store, 'setova_xyz');
+      assert.ok('error' in missingSetova);
+      assert.match(missingSetova.error, /@setova_xyz/);
+
+      saveXBrowserSession(store, 'setova_xyz', {
+        authToken: 'tok-wrong',
+        ct0: 'ct0-wrong',
+        verifiedUsername: 'SamyWalters',
+      });
+      const mismatch = resolveStrictAccountBrowserSession(store, 'setova_xyz');
+      assert.ok('error' in mismatch);
+      assert.match(mismatch.error, /Cookie mismatch/);
+    } finally {
       store.close();
     }
   });

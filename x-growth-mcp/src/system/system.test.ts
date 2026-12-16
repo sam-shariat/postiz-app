@@ -110,7 +110,10 @@ import { DEFAULT_RANKING_WEIGHTS, GrowthStore } from './db.js';
 import {
   approveAndQueueDispatch,
   computeHumanSendTime,
+  isHourInAwakeWindow,
+  loadDispatchSafety,
   processDueDispatches,
+  saveDispatchSafety,
 } from './dispatcher.js';
 import {
   applyWatchlistOptimization,
@@ -3787,6 +3790,76 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       const memBlock = formatGbrainMemoryPromptBlock(qRes.hits);
       assert.ok(memBlock.includes('GBRAIN SOCIAL KNOWLEDGE GRAPH MEMORY'));
       assert.ok(memBlock.includes('[people/jessepollak]'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('supports overnight waking hours (10 AM -> 2 AM next day), DB safety config, and queue publish time updates', async () => {
+    assert.equal(isHourInAwakeWindow(10, 10, 2), true);
+    assert.equal(isHourInAwakeWindow(23, 10, 2), true);
+    assert.equal(isHourInAwakeWindow(1, 10, 2), true);
+    assert.equal(isHourInAwakeWindow(2, 10, 2), false);
+    assert.equal(isHourInAwakeWindow(9, 10, 2), false);
+
+    const store = new GrowthStore(':memory:');
+    try {
+      const saved = saveDispatchSafety(store, {
+        activeHoursStart: 10,
+        activeHoursEnd: 2,
+        timezoneOffsetMinutes: 0,
+        minJitterMinutes: 2,
+        maxJitterMinutes: 2,
+      });
+      assert.equal(saved.activeHoursStart, 10);
+      assert.equal(saved.activeHoursEnd, 2);
+      assert.equal(loadDispatchSafety(store).activeHoursEnd, 2);
+
+      // 01:00 UTC is inside 10->2 window (no morning deferral)
+      const at1am = computeHumanSendTime(new Date('2026-12-17T01:00:00.000Z'), saved, () => 0);
+      assert.equal(at1am.toISOString(), '2026-12-17T01:02:00.000Z');
+
+      // 03:00 UTC is outside 10->2 window -> defers to 10:02 same day
+      const at3am = computeHumanSendTime(new Date('2026-12-17T03:00:00.000Z'), saved, () => 0);
+      assert.equal(at3am.toISOString(), '2026-12-17T10:02:00.000Z');
+
+      const samy = store.getAccountByHandle('samywalters')!;
+      const conv = store.upsertConversation({
+        socialAccountId: samy.id,
+        sourcePostId: '2133999888',
+        authorHandle: 'iwishhewood',
+        originalPostUrl: 'https://x.com/iwishhewood/status/2133999888',
+        originalPostText: 'Working on my third app',
+        conversationType: 'outbound',
+        topic: 'Builders',
+        relevanceScore: 85,
+      }).record;
+      const queued = approveAndQueueDispatch({
+        store,
+        conversationId: conv.id,
+        customText: 'Nice! What is the app about?',
+        approvedBy: 'mcp',
+      });
+
+      const server = createXGrowthHttpServer({
+        apiKey: 'qtime-test-key',
+        deps: { store, getApifyToken: () => 'test-apify' },
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const { port } = server.address() as AddressInfo;
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/dashboard/dispatch/update-time`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer qtime-test-key' },
+          body: JSON.stringify({ id: queued.id, scheduledSendAt: '2026-12-17T18:30:00.000Z' }),
+        });
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as { ok: boolean; dispatchItem: { scheduledSendAt: string } };
+        assert.equal(body.ok, true);
+        assert.equal(body.dispatchItem.scheduledSendAt, '2026-12-17T18:30:00.000Z');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     } finally {
       store.close();
     }

@@ -66,8 +66,9 @@ import {
   approveAndQueueDispatch,
   createEnvDirectReplySender,
   isAutoDispatchEnabled,
-  loadDispatchSafetyFromEnv,
+  loadDispatchSafety,
   processDueDispatches,
+  saveDispatchSafety,
   setAutoDispatchEnabled,
 } from './dispatcher.js';
 import {
@@ -285,7 +286,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     inCooldown: Boolean(p.cooldownUntil && Date.parse(p.cooldownUntil) > nowMs),
   }));
   const dispatchItems = store.listDispatchQueue({ limit: 80 });
-  const safety = loadDispatchSafetyFromEnv();
+  const safety = loadDispatchSafety(store);
   const oneHourAgoIso = new Date(nowMs - 3_600_000).toISOString();
   const oneDayAgoIso = new Date(nowMs - 86_400_000).toISOString();
   const usageByAccount: Record<string, { lastHour: number; lastDay: number }> = {};
@@ -1342,6 +1343,60 @@ export async function handleDashboardApiRequest(params: {
       const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined;
       const cancelled = store.cancelQueuedDispatches(id);
       sendJson(res, 200, { ok: true, cancelled });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/dispatch/update-time') {
+      const id = String(body.id ?? '').trim();
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'Dispatch item id is required.' });
+        return true;
+      }
+      let nextIso = '';
+      if (typeof body.minutesFromNow === 'number' && Number.isFinite(body.minutesFromNow)) {
+        const mins = Math.max(0, Math.min(10080, body.minutesFromNow));
+        nextIso = new Date((deps.now?.() ?? new Date()).getTime() + Math.round(mins * 60_000)).toISOString();
+      } else if (typeof body.scheduledSendAt === 'string' && body.scheduledSendAt.trim()) {
+        const parsedMs = Date.parse(body.scheduledSendAt.trim());
+        if (!Number.isFinite(parsedMs)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid scheduledSendAt timestamp.' });
+          return true;
+        }
+        nextIso = new Date(parsedMs).toISOString();
+      } else {
+        sendJson(res, 400, { ok: false, error: 'Provide scheduledSendAt or minutesFromNow.' });
+        return true;
+      }
+
+      const patch: { scheduledSendAt: string; replyText?: string } = { scheduledSendAt: nextIso };
+      if (typeof body.replyText === 'string' && body.replyText.trim()) {
+        patch.replyText = body.replyText.trim();
+      }
+      const updated = store.updateDispatchItem(id, patch);
+      if (!updated) {
+        sendJson(res, 404, { ok: false, error: 'Dispatch item not found.' });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, dispatchItem: updated });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/dispatch/save-safety') {
+      const numOrUndef = (v: unknown) => {
+        if (v === undefined || v === null || v === '') return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const safety = saveDispatchSafety(store, {
+        activeHoursStart: numOrUndef(body.activeHoursStart),
+        activeHoursEnd: numOrUndef(body.activeHoursEnd),
+        timezoneOffsetMinutes: numOrUndef(body.timezoneOffsetMinutes),
+        minJitterMinutes: numOrUndef(body.minJitterMinutes),
+        maxJitterMinutes: numOrUndef(body.maxJitterMinutes),
+        maxRepliesPerHour: numOrUndef(body.maxRepliesPerHour),
+        maxRepliesPerDay: numOrUndef(body.maxRepliesPerDay),
+      });
+      sendJson(res, 200, { ok: true, safety });
       return true;
     }
 

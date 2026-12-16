@@ -20,26 +20,84 @@ export const DEFAULT_DISPATCH_SAFETY: DispatchSafetyConfig = {
   minJitterMinutes: 2,
   maxJitterMinutes: 10,
   activeHoursStart: 10,
-  activeHoursEnd: 23,
+  activeHoursEnd: 2, // 10 AM -> 2 AM next day
   timezoneOffsetMinutes: 210, // Asia/Tehran (+03:30)
   maxRepliesPerHour: 4,
   maxRepliesPerDay: 20,
 };
 
+export const DISPATCH_SAFETY_SETTING_KEY = 'dispatch_safety_config_v1';
+
 export function loadDispatchSafetyFromEnv(): DispatchSafetyConfig {
   const num = (v: string | undefined, fallback: number) => {
+    if (v === undefined || v.trim() === '') return fallback;
     const n = Number(v);
     return Number.isFinite(n) ? n : fallback;
   };
   return {
     minJitterMinutes: Math.max(1, num(process.env.X_DISPATCH_MIN_JITTER_MIN, DEFAULT_DISPATCH_SAFETY.minJitterMinutes)),
     maxJitterMinutes: Math.max(2, num(process.env.X_DISPATCH_MAX_JITTER_MIN, DEFAULT_DISPATCH_SAFETY.maxJitterMinutes)),
-    activeHoursStart: Math.min(23, Math.max(0, num(process.env.X_ACTIVE_HOURS_START, DEFAULT_DISPATCH_SAFETY.activeHoursStart))),
-    activeHoursEnd: Math.min(23, Math.max(1, num(process.env.X_ACTIVE_HOURS_END, DEFAULT_DISPATCH_SAFETY.activeHoursEnd))),
+    activeHoursStart: Math.min(23, Math.max(0, Math.floor(num(process.env.X_ACTIVE_HOURS_START, DEFAULT_DISPATCH_SAFETY.activeHoursStart)))),
+    activeHoursEnd: Math.min(23, Math.max(0, Math.floor(num(process.env.X_ACTIVE_HOURS_END, DEFAULT_DISPATCH_SAFETY.activeHoursEnd)))),
     timezoneOffsetMinutes: num(process.env.X_ACTIVE_TZ_OFFSET_MINUTES, DEFAULT_DISPATCH_SAFETY.timezoneOffsetMinutes),
     maxRepliesPerHour: Math.max(1, num(process.env.X_MAX_REPLIES_PER_HOUR, DEFAULT_DISPATCH_SAFETY.maxRepliesPerHour)),
     maxRepliesPerDay: Math.max(1, num(process.env.X_MAX_REPLIES_PER_DAY, DEFAULT_DISPATCH_SAFETY.maxRepliesPerDay)),
   };
+}
+
+export function loadDispatchSafety(store?: GrowthStore | null): DispatchSafetyConfig {
+  const base = loadDispatchSafetyFromEnv();
+  if (!store) return base;
+  const raw = store.getSetting(DISPATCH_SAFETY_SETTING_KEY);
+  if (!raw) return base;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DispatchSafetyConfig>;
+    return {
+      minJitterMinutes: typeof parsed.minJitterMinutes === 'number' && parsed.minJitterMinutes >= 1 ? parsed.minJitterMinutes : base.minJitterMinutes,
+      maxJitterMinutes: typeof parsed.maxJitterMinutes === 'number' && parsed.maxJitterMinutes >= 1 ? parsed.maxJitterMinutes : base.maxJitterMinutes,
+      activeHoursStart: typeof parsed.activeHoursStart === 'number' ? Math.min(23, Math.max(0, Math.floor(parsed.activeHoursStart))) : base.activeHoursStart,
+      activeHoursEnd: typeof parsed.activeHoursEnd === 'number' ? Math.min(23, Math.max(0, Math.floor(parsed.activeHoursEnd))) : base.activeHoursEnd,
+      timezoneOffsetMinutes: typeof parsed.timezoneOffsetMinutes === 'number' && Number.isFinite(parsed.timezoneOffsetMinutes) ? parsed.timezoneOffsetMinutes : base.timezoneOffsetMinutes,
+      maxRepliesPerHour: typeof parsed.maxRepliesPerHour === 'number' && parsed.maxRepliesPerHour >= 1 ? Math.floor(parsed.maxRepliesPerHour) : base.maxRepliesPerHour,
+      maxRepliesPerDay: typeof parsed.maxRepliesPerDay === 'number' && parsed.maxRepliesPerDay >= 1 ? Math.floor(parsed.maxRepliesPerDay) : base.maxRepliesPerDay,
+    };
+  } catch {
+    return base;
+  }
+}
+
+export function saveDispatchSafety(
+  store: GrowthStore,
+  patch: Partial<DispatchSafetyConfig>,
+): DispatchSafetyConfig {
+  const current = loadDispatchSafety(store);
+  const next: DispatchSafetyConfig = {
+    minJitterMinutes: patch.minJitterMinutes !== undefined ? Math.max(1, Math.floor(patch.minJitterMinutes)) : current.minJitterMinutes,
+    maxJitterMinutes: patch.maxJitterMinutes !== undefined ? Math.max(1, Math.floor(patch.maxJitterMinutes)) : current.maxJitterMinutes,
+    activeHoursStart: patch.activeHoursStart !== undefined ? Math.min(23, Math.max(0, Math.floor(patch.activeHoursStart))) : current.activeHoursStart,
+    activeHoursEnd: patch.activeHoursEnd !== undefined ? Math.min(23, Math.max(0, Math.floor(patch.activeHoursEnd))) : current.activeHoursEnd,
+    timezoneOffsetMinutes: patch.timezoneOffsetMinutes !== undefined && Number.isFinite(patch.timezoneOffsetMinutes) ? Math.floor(patch.timezoneOffsetMinutes) : current.timezoneOffsetMinutes,
+    maxRepliesPerHour: patch.maxRepliesPerHour !== undefined ? Math.max(1, Math.floor(patch.maxRepliesPerHour)) : current.maxRepliesPerHour,
+    maxRepliesPerDay: patch.maxRepliesPerDay !== undefined ? Math.max(1, Math.floor(patch.maxRepliesPerDay)) : current.maxRepliesPerDay,
+  };
+  if (next.maxJitterMinutes < next.minJitterMinutes) {
+    next.maxJitterMinutes = next.minJitterMinutes;
+  }
+  store.setSetting(DISPATCH_SAFETY_SETTING_KEY, JSON.stringify(next));
+  return next;
+}
+
+/**
+ * Checks if `localHour` (0..23) falls inside [startHour, endHour).
+ * Supports both same-day windows (e.g. 10..23) and overnight windows (e.g. 10..2 = 10 AM to 2 AM next day).
+ */
+export function isHourInAwakeWindow(localHour: number, startHour: number, endHour: number): boolean {
+  if (startHour === endHour) return true;
+  if (startHour < endHour) {
+    return localHour >= startHour && localHour < endHour;
+  }
+  // Overnight wrap-around (e.g., 10 AM -> 2 AM next day)
+  return localHour >= startHour || localHour < endHour;
 }
 
 export const AUTO_DISPATCH_SETTING_KEY = 'auto_dispatch_enabled';
@@ -81,13 +139,13 @@ export function computeHumanSendTime(
   const local = new Date(candidateMs + offsetMs);
   const localHour = local.getUTCHours();
 
-  if (localHour >= config.activeHoursStart && localHour < config.activeHoursEnd) {
+  if (isHourInAwakeWindow(localHour, config.activeHoursStart, config.activeHoursEnd)) {
     return new Date(candidateMs);
   }
 
   // Defer to the next awake window start + random jitter
   const nextLocal = new Date(local.getTime());
-  if (localHour >= config.activeHoursEnd) {
+  if (config.activeHoursStart < config.activeHoursEnd && localHour >= config.activeHoursEnd) {
     nextLocal.setUTCDate(nextLocal.getUTCDate() + 1);
   }
   nextLocal.setUTCHours(config.activeHoursStart, 0, 0, 0);
@@ -170,7 +228,7 @@ export function approveAndQueueDispatch(params: {
   const actionType: DispatchActionType =
     params.actionType ?? (conv.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply');
   const now = params.now ?? new Date();
-  const safety = params.safety ?? loadDispatchSafetyFromEnv();
+  const safety = params.safety ?? loadDispatchSafety(params.store);
   const scheduledSendAt = computeHumanSendTime(now, safety, params.randomFn).toISOString();
 
   return params.store.enqueueDispatch({
@@ -213,7 +271,7 @@ export async function processDueDispatches(params: {
   }
 
   const now = params.now ?? new Date();
-  const safety = params.safety ?? loadDispatchSafetyFromEnv();
+  const safety = params.safety ?? loadDispatchSafety(params.store);
   const due = params.store.listDispatchQueue({
     status: 'queued',
     dueBeforeIso: now.toISOString(),
@@ -227,7 +285,7 @@ export async function processDueDispatches(params: {
 
   const offsetMs = safety.timezoneOffsetMinutes * 60_000;
   const localHour = new Date(now.getTime() + offsetMs).getUTCHours();
-  const inAwakeWindow = localHour >= safety.activeHoursStart && localHour < safety.activeHoursEnd;
+  const inAwakeWindow = isHourInAwakeWindow(localHour, safety.activeHoursStart, safety.activeHoursEnd);
 
   const oneHourAgoIso = new Date(now.getTime() - 3_600_000).toISOString();
   const oneDayAgoIso = new Date(now.getTime() - 86_400_000).toISOString();

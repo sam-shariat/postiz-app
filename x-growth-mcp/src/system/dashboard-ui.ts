@@ -851,6 +851,16 @@ function renderConversationsTab(kind) {
   const peopleByHandle = {};
   for (const p of STATE.people) peopleByHandle[p.handle.toLowerCase()] = p;
 
+  const dispatchByConvId = {};
+  const dispItems = (STATE.dispatch && STATE.dispatch.items) || [];
+  const dispRank = { queued: 5, sending: 4, sent: 3, needs_manual_post: 2, failed: 1, cancelled: 0 };
+  for (const d of dispItems) {
+    const cur = dispatchByConvId[d.conversationId];
+    if (!cur || (dispRank[d.status] || 0) >= (dispRank[cur.status] || 0)) {
+      dispatchByConvId[d.conversationId] = d;
+    }
+  }
+
   const filtered = rawList.filter((c) => {
     if (acctFilter !== 'all' && c.accountHandle.toLowerCase() !== acctFilter.toLowerCase()) return false;
     if (statusFilter === 'open' && !['new', 'saved', 'remind_later'].includes(c.status)) return false;
@@ -897,6 +907,9 @@ function renderConversationsTab(kind) {
 
   const cards = filtered.map((c) => {
     const person = peopleByHandle[c.authorHandle.toLowerCase()];
+    const disp = dispatchByConvId[c.id] || null;
+    const isQueued = Boolean(disp && disp.status === 'queued');
+    const isSentDisp = Boolean(disp && disp.status === 'sent');
     const opts = getConversationOptions(c);
     const draft = getDraftForConv(c);
     const chars = draft.text.length;
@@ -947,6 +960,9 @@ function renderConversationsTab(kind) {
             \${person ? '<span class="pill purple">' + esc(person.warmthTier.toUpperCase()) + (person.inCooldown ? ' · cooldown' : '') + '</span>' : ''}
             \${isInbound && c.inboundCategory ? '<span class="pill ' + (c.priority === 'high' ? 'danger' : 'warn') + '">' + esc(c.inboundCategory.toUpperCase()) + '</span>' : ''}
             \${!isInbound ? actionBadge : ''}
+            \${isQueued ? '<span class="pill ok">QUEUED · ' + esc(fmtDate(disp.scheduledSendAt)) + '</span>' : ''}
+            \${isSentDisp ? '<span class="pill jade">SENT · ' + esc(fmtRel(disp.sentAt || disp.updatedAt)) + '</span>' : ''}
+            \${disp && disp.status === 'needs_manual_post' ? '<span class="pill warn">NEEDS MANUAL</span>' : ''}
           </div>
           <div class="row">
             <span class="mono" style="color:var(--jade);">Score \${Math.round(c.relevanceScore)}</span>
@@ -980,7 +996,7 @@ function renderConversationsTab(kind) {
           <div class="row between" style="margin-top:9px;">
             <div class="row">
               <button class="sm primary" onclick="copyDraft('\${esc(c.id)}')">Copy Reply</button>
-              <button class="sm jade" onclick="queueDispatch('\${esc(c.id)}', '\${esc(c.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply')}')">Approve &amp; Queue</button>
+              <button class="sm \${isQueued ? 'ok' : 'jade'}" onclick="queueDispatch('\${esc(c.id)}', '\${esc(c.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply')}')">\${isQueued ? 'Update Queued Reply' : 'Approve &amp; Queue'}</button>
               <button class="sm" onclick="updateConv('\${esc(c.id)}', 'published')">Mark Published</button>
             </div>
             <div class="row">
@@ -991,6 +1007,22 @@ function renderConversationsTab(kind) {
               <button class="sm danger" onclick="toggleSkipDrawer('\${esc(c.id)}')">Skip ▾</button>
             </div>
           </div>
+
+          \${isQueued ? \`
+            <div class="subcard" style="margin-top:9px;border-color:rgba(63,191,138,.45);background:rgba(16,42,35,.32);">
+              <div class="row between" style="margin-bottom:6px;">
+                <span style="font-size:12px;color:var(--jade);"><strong>Queued for Publish:</strong> \${esc(fmtDate(disp.scheduledSendAt))} (\${esc(fmtRel(disp.scheduledSendAt))}) · Auto-Pilot: <strong>\${(STATE.dispatch && STATE.dispatch.enabled) ? 'ON' : 'OFF (Copilot)'}</strong></span>
+                <button class="xs danger" onclick="cancelDispatch('\${esc(disp.id)}')">Cancel Queue</button>
+              </div>
+              <div class="row" style="gap:6px;flex-wrap:wrap;">
+                <input type="datetime-local" id="qtime-\${esc(disp.id)}" value="\${esc(toLocalDatetimeInput(disp.scheduledSendAt))}" style="font-size:12px;padding:4px 8px;" />
+                <button class="xs primary" onclick="saveQueuePublishTime('\${esc(disp.id)}', '\${esc(c.id)}')">Save Publish Time</button>
+                <button class="xs ghost" onclick="shiftQueuePublishTime('\${esc(disp.id)}', 5)">+5m</button>
+                <button class="xs ghost" onclick="shiftQueuePublishTime('\${esc(disp.id)}', 30)">+30m</button>
+                <button class="xs ghost" onclick="shiftQueuePublishTime('\${esc(disp.id)}', 120)">+2h</button>
+              </div>
+            </div>
+          \` : ''}
 
           \${SKIP_DRAWER_OPEN[c.id] ? \`
             <div class="subcard" style="margin-top:10px;border-color:rgba(248,113,113,.38);">
@@ -1144,6 +1176,42 @@ function confirmSkipConv(convId) {
   const skipNote = noteEl ? noteEl.value.trim() : '';
   const skipReasonCode = SKIP_REASON_SELECTED[convId] || 'off_topic';
   return updateConv(convId, 'skipped', { skipReasonCode, skipNote });
+}
+
+function toLocalDatetimeInput(iso) {
+  const d = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+async function saveQueuePublishTime(dispatchId, convId) {
+  const inp = document.getElementById('qtime-' + dispatchId);
+  const val = inp ? inp.value : '';
+  if (!val) return toast('Pick a publish date & time first', 'err');
+  const parsed = new Date(val);
+  if (Number.isNaN(parsed.getTime())) return toast('Invalid date/time', 'err');
+  const ta = convId ? document.getElementById('ta-' + convId) : null;
+  const replyText = ta ? ta.value.trim() : undefined;
+  try {
+    const res = await api('/api/dashboard/dispatch/update-time', {
+      method: 'POST',
+      body: JSON.stringify({ id: dispatchId, scheduledSendAt: parsed.toISOString(), replyText }),
+    });
+    toast('Updated publish time → ' + fmtDate(res.dispatchItem.scheduledSendAt));
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function shiftQueuePublishTime(dispatchId, minutesFromNow) {
+  try {
+    const res = await api('/api/dashboard/dispatch/update-time', {
+      method: 'POST',
+      body: JSON.stringify({ id: dispatchId, minutesFromNow }),
+    });
+    toast('Rescheduled → ' + fmtDate(res.dispatchItem.scheduledSendAt));
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function queueDispatch(convId, actionType) {
@@ -3449,6 +3517,20 @@ function renderConfigTab() {
           <label class="field" style="margin:0;"><span>Engage</span><input type="number" step="0.05" id="rwEng" value="\${rw.engagementPotential}" style="width:100%;" /></label>
         </div>
         <button class="sm primary" onclick="savePromptConfig()">Save Prompt &amp; Discovery Config</button>
+
+        <hr style="border:0;border-top:1px solid var(--line);margin:16px 0;" />
+        <strong style="display:block;font-size:15px;margin-bottom:6px;">Waking Hours &amp; Dispatch Guardrails</strong>
+        <div class="muted" style="margin-bottom:10px;">Supports overnight windows (e.g. <code>10</code> to <code>2</code> = 10:00 AM to 2:00 AM next day).</div>
+        <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(120px,1fr));margin-bottom:10px;">
+          <label class="field" style="margin:0;"><span>Awake Start (0–23)</span><input type="number" min="0" max="23" id="cfgAwakeStart" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.activeHoursStart) ?? 10}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Awake End (0–23)</span><input type="number" min="0" max="23" id="cfgAwakeEnd" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.activeHoursEnd) ?? 2}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>TZ Offset (min)</span><input type="number" step="30" id="cfgTzOffset" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.timezoneOffsetMinutes) ?? 210}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Min Jitter (m)</span><input type="number" min="1" id="cfgMinJitter" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.minJitterMinutes) ?? 2}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Max Jitter (m)</span><input type="number" min="1" id="cfgMaxJitter" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxJitterMinutes) ?? 10}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Max / Hour</span><input type="number" min="1" id="cfgMaxHr" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxRepliesPerHour) ?? 4}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Max / Day</span><input type="number" min="1" id="cfgMaxDay" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxRepliesPerDay) ?? 20}" style="width:100%;" /></label>
+        </div>
+        <button class="sm jade" onclick="saveDispatchSafetyConfig()">Save Waking Hours &amp; Guardrails</button>
       </div>
 
       <div class="card">
@@ -3566,6 +3648,25 @@ async function copyLivePrompt() {
     await navigator.clipboard.writeText(el.textContent || '');
     toast('Copied live prompt');
   } catch { toast('Could not copy', 'err'); }
+}
+
+async function saveDispatchSafetyConfig() {
+  try {
+    const r = await api('/api/dashboard/dispatch/save-safety', {
+      method: 'POST',
+      body: JSON.stringify({
+        activeHoursStart: Number(document.getElementById('cfgAwakeStart').value),
+        activeHoursEnd: Number(document.getElementById('cfgAwakeEnd').value),
+        timezoneOffsetMinutes: Number(document.getElementById('cfgTzOffset').value),
+        minJitterMinutes: Number(document.getElementById('cfgMinJitter').value),
+        maxJitterMinutes: Number(document.getElementById('cfgMaxJitter').value),
+        maxRepliesPerHour: Number(document.getElementById('cfgMaxHr').value),
+        maxRepliesPerDay: Number(document.getElementById('cfgMaxDay').value),
+      }),
+    });
+    toast('Saved waking hours (' + r.safety.activeHoursStart + ':00 → ' + r.safety.activeHoursEnd + ':00)');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function savePromptConfig() {

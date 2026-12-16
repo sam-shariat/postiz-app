@@ -1813,14 +1813,18 @@ export async function enrichAuthorProfileViaBrowser(params: {
       ]);
 
       // SSR DOM extraction (primary on X 2026 SSR profiles where UserByScreenName is not fired)
+      // Note: avoid inner named functions inside page.evaluate so tsx/esbuild keepNames never emits __name()
       const domData = await page
         .evaluate(() => {
-          const getText = (sel: string) =>
-            (document.querySelector(sel)?.textContent ?? '').replace(/\s+/g, ' ').trim();
-
-          const bio = getText('[data-testid="UserDescription"]');
-          const location = getText('[data-testid="UserLocation"]');
-          const nameRaw = getText('[data-testid="UserName"]');
+          const bio = (document.querySelector('[data-testid="UserDescription"]')?.textContent ?? '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const location = (document.querySelector('[data-testid="UserLocation"]')?.textContent ?? '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const nameRaw = (document.querySelector('[data-testid="UserName"]')?.textContent ?? '')
+            .replace(/\s+/g, ' ')
+            .trim();
           const displayName = nameRaw.split('@')[0]?.trim() || '';
 
           const urlEl = document.querySelector('[data-testid="UserUrl"]') as HTMLAnchorElement | null;
@@ -1843,13 +1847,18 @@ export async function enrichAuthorProfileViaBrowser(params: {
           }
 
           const bodyText = (document.body?.innerText || '').slice(0, 6000);
-          const links = Array.from(document.querySelectorAll('a[href]'))
-            .map((a) => ({
-              text: (a.textContent || '').trim().slice(0, 120),
-              href: a.getAttribute('href') || '',
-            }))
-            .filter((x) => x.href && (x.href.includes('t.co') || x.href.includes('/status/')))
-            .slice(0, 40);
+          const links: Array<{ text: string; href: string }> = [];
+          const anchors = document.querySelectorAll('a[href]');
+          for (let i = 0; i < anchors.length && links.length < 40; i++) {
+            const a = anchors[i] as HTMLAnchorElement;
+            const href = a.getAttribute('href') || '';
+            if (href && (href.includes('t.co') || href.includes('/status/'))) {
+              links.push({
+                text: (a.textContent || '').trim().slice(0, 120),
+                href,
+              });
+            }
+          }
 
           return { displayName, bio, location, urlText, urlHref, pinnedText, pinnedHref, bodyText, links };
         })

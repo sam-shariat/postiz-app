@@ -654,18 +654,26 @@ export async function harvestAccountTimelineViaBrowser(params: {
 
     page.on('response', (res) => {
       const url = res.url();
-      // Match all X GraphQL hosts/paths: api.x.com/graphql/* AND x.com/i/api/graphql/*
-      if (!/\/graphql\//i.test(url)) return;
+      // Strictly intercept tweet/timeline GraphQL feeds (both api.x.com/graphql/* & x.com/i/api/graphql/*)
+      // Ignoring background polling queries like earlyActiveUserRequestQuery / viewer_context.json prevents response-body deadlocks.
+      const isTimelineGraphQl =
+        /\/graphql\/[^?]*?(?:UserOriginalsTimeline|UserRepliesTimeline|UserTweets|UserTweetsAndReplies|UserMedia|TweetDetail|SearchTimeline|HomeTimeline|ListLatestTweetsTimeline)/i.test(
+          url,
+        );
+      if (!isTimelineGraphQl) return;
       if (res.status() !== 200) return;
-      const isTimelineFeed = /Timeline|UserTweets|TweetDetail|Profile/i.test(url);
-      const job = res
-        .json()
+
+      const job = Promise.race([
+        res.json(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
+      ])
         .then((json: unknown) => {
+          if (!json) return;
           const parsed = extractTweetsFromGraphQlPayload(json, { targetAuthorFilter: clean });
           if (parsed.length > 0) {
             graphqlResponsesCaptured += 1;
             for (const t of parsed) collected.set(t.id, t);
-          } else if (isTimelineFeed) {
+          } else {
             // Detect other-author entries / reposts inside timeline batches so progress accurately reflects skips
             try {
               const allAuthorsInBatch = extractTweetsFromGraphQlPayload(json);
@@ -678,16 +686,13 @@ export async function harvestAccountTimelineViaBrowser(params: {
               }
             } catch {}
           }
-          // Count explicit retweeted_status_result / repost nodes when present alongside parsed items
+          // Count explicit retweeted_status_result / repost nodes or filtered other-author entries alongside parsed items
           try {
             const rawStr = JSON.stringify(json);
             const rtMatches = rawStr.match(/"retweeted_status_result"|"repost_results"/g);
             if (rtMatches) {
               skippedRetweetsCount += rtMatches.length;
-              if (parsed.length === 0 && !isTimelineFeed) {
-                graphqlResponsesCaptured += 1;
-              }
-            } else if (parsed.length > 0 && isTimelineFeed) {
+            } else if (parsed.length > 0) {
               const allAuthorsInBatch = extractTweetsFromGraphQlPayload(json);
               const extraOthers = allAuthorsInBatch.length - parsed.length;
               if (extraOthers > 0) {
@@ -720,10 +725,18 @@ export async function harvestAccountTimelineViaBrowser(params: {
         );
       }
 
+      const drainPendingParses = () =>
+        pendingParses.length > 0
+          ? Promise.race([
+              Promise.allSettled(pendingParses.splice(0, pendingParses.length)),
+              new Promise<void>((r) => setTimeout(r, 6_000)),
+            ])
+          : Promise.resolve();
+
       let staleRounds = 0;
       for (let step = 0; step < maxSteps; step++) {
         if (collected.size >= maxPosts) break;
-        await Promise.allSettled(pendingParses.splice(0, pendingParses.length));
+        await drainPendingParses();
         const prevCount = collected.size;
 
         // DOM fallback ONLY populates tweets missing from GraphQL (never overwrites full GraphQL metadata)
@@ -797,7 +810,7 @@ export async function harvestAccountTimelineViaBrowser(params: {
           window.scrollTo(0, document.documentElement.scrollHeight);
         }, staleRounds);
         await page.waitForTimeout(1_600 + (step % 3) * 200);
-        await Promise.allSettled(pendingParses.splice(0, pendingParses.length));
+        await drainPendingParses();
 
         emit(
           tab.stage,
@@ -815,7 +828,10 @@ export async function harvestAccountTimelineViaBrowser(params: {
       }
     }
 
-    await Promise.allSettled(pendingParses);
+    await Promise.race([
+      Promise.allSettled(pendingParses),
+      new Promise<void>((r) => setTimeout(r, 4_000)),
+    ]);
     // Only refresh verifiedUsername/updatedAt under the actual authenticated session owner (never overwrite target reference handle!)
     if (sessionOwnerHandle) {
       session.updatedAt = new Date().toISOString();

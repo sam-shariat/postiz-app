@@ -26,6 +26,10 @@ import {
   processDueDispatches,
 } from '../system/dispatcher.js';
 import {
+  getBrowserReplySafetyStatus,
+  replyPostViaBrowser,
+} from '../system/browser-harvester.js';
+import {
   discoverOutboundOpportunities,
   generateThreeReplyOptions,
   scanInboundInteractions,
@@ -2441,6 +2445,62 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             ].join('\n')
           : `No GBrain memory hits for "${q}"${res.error ? ` (${res.error})` : ''}.`;
         return ok(md, { query: q, ok: res.ok, hits: res.hits, error: res.error });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_browser_reply',
+    {
+      title: 'VM Browser Reply Fallback (Safety-Locked & Rate-Capped)',
+      description:
+        'Checks VM Chromium reply safety status/caps or posts a single reply via authenticated VM Chromium when X API v2 blocks outbound replies. Requires X_BROWSER_REPLY_ENABLED=1 AND browser_reply_enabled=1, and enforces hourly/daily caps + cooldown.',
+      inputSchema: {
+        action: z.enum(['status', 'reply']).default('status'),
+        accountHandle: z.string().default('samywalters'),
+        conversationId: z.string().optional().describe('Optional conversation ID to resolve tweetId and postUrl'),
+        tweetId: z.string().optional().describe('Target X post ID'),
+        postUrl: z.string().optional().describe('Target X post URL'),
+        text: z.string().optional().describe('Approved reply text'),
+      },
+    },
+    async (args) => {
+      try {
+        const cleanAccount = cleanXHandle(args.accountHandle ?? 'samywalters') || 'samywalters';
+        if ((args.action ?? 'status') === 'status') {
+          const safety = getBrowserReplySafetyStatus(deps.store, cleanAccount);
+          const md = [
+            `## VM Browser Reply Safety Status (@${cleanAccount})`,
+            `- **Fully Enabled:** ${safety.fullyEnabled ? 'YES' : 'NO'}${safety.lockedReason ? ` (${safety.lockedReason})` : ''}`,
+            `- **Caps:** ${safety.repliesLastHour}/${safety.maxRepliesPerHour} hr · ${safety.repliesLast24h}/${safety.maxRepliesPerDay} day · ${safety.cooldownSec}s cooldown`,
+          ].join('\n');
+          return ok(md, { safety });
+        }
+        let tweetId = args.tweetId?.trim() ?? '';
+        let postUrl = args.postUrl?.trim() ?? '';
+        const text = args.text?.trim() ?? '';
+        if (args.conversationId && (!tweetId || !postUrl)) {
+          const conv = deps.store.getConversation(args.conversationId.trim());
+          if (conv) {
+            tweetId = tweetId || conv.sourcePostId;
+            postUrl = postUrl || conv.originalPostUrl;
+          }
+        }
+        if (!tweetId || !postUrl || !text) {
+          return fail('tweetId, postUrl, and text are required for action="reply".');
+        }
+        const res = await replyPostViaBrowser({
+          store: deps.store,
+          accountHandle: cleanAccount,
+          tweetId,
+          postUrl,
+          text,
+          conversationId: args.conversationId ?? null,
+        });
+        if (!res.ok) return fail(res.message);
+        return ok(res.message, { result: res });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

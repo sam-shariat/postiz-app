@@ -28,8 +28,10 @@ import {
   enrichAuthorProfileViaBrowser,
   fetchThreadPeerRepliesViaBrowser,
   getBrowserLikeSafetyStatus,
+  getBrowserReplySafetyStatus,
   getXBrowserSessionStatus,
   likePostViaBrowser,
+  replyPostViaBrowser,
   saveXBrowserSession,
   verifyXBrowserSession,
 } from './browser-harvester.js';
@@ -511,6 +513,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       [...inbound, ...outbound].map((c) => c.sourcePostId),
     ),
     browserLikeSafety: getBrowserLikeSafetyStatus(store, 'samywalters', now),
+    browserReplySafety: getBrowserReplySafetyStatus(store, 'samywalters', now),
   };
 }
 
@@ -1079,6 +1082,46 @@ export async function handleDashboardApiRequest(params: {
         now: deps.now?.() ?? new Date(),
       });
       sendJson(res, resLike.disabled ? 403 : resLike.ok ? 200 : 429, resLike);
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/actions/browser-reply-toggle') {
+      const enabled = Boolean(body.enabled);
+      store.setBrowserReplySettingEnabled(enabled);
+      sendJson(res, 200, {
+        ok: true,
+        browserReplySafety: getBrowserReplySafetyStatus(store, 'samywalters', deps.now?.() ?? new Date()),
+      });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/actions/browser-reply') {
+      const accountHandle = cleanXHandle(String(body.accountHandle ?? 'samywalters')) || 'samywalters';
+      const conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+      let tweetId = typeof body.tweetId === 'string' ? body.tweetId.trim() : '';
+      let postUrl = typeof body.postUrl === 'string' ? body.postUrl.trim() : '';
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (conversationId && (!tweetId || !postUrl)) {
+        const conv = store.getConversation(conversationId);
+        if (conv) {
+          tweetId = tweetId || conv.sourcePostId;
+          postUrl = postUrl || conv.originalPostUrl;
+        }
+      }
+      if (!tweetId || !postUrl || !text) {
+        sendJson(res, 400, { ok: false, error: 'tweetId, postUrl, and text are required.' });
+        return true;
+      }
+      const resReply = await replyPostViaBrowser({
+        store,
+        accountHandle,
+        tweetId,
+        postUrl,
+        text,
+        conversationId: conversationId || null,
+        now: deps.now?.() ?? new Date(),
+      });
+      sendJson(res, resReply.disabled ? 403 : resReply.ok ? 200 : 429, resReply);
       return true;
     }
 

@@ -72,7 +72,9 @@ import {
 } from './playbooks.js';
 import {
   getBrowserLikeSafetyStatus,
+  getBrowserReplySafetyStatus,
   likePostViaBrowser,
+  replyPostViaBrowser,
 } from './browser-harvester.js';
 import {
   analyzeThreadPeerReplies,
@@ -3943,6 +3945,74 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       else process.env.X_CLIENT_ID = prevId;
       if (prevSecret === undefined) delete process.env.X_CLIENT_SECRET;
       else process.env.X_CLIENT_SECRET = prevSecret;
+      store.close();
+    }
+  });
+
+  it('enforces browser reply safety lock, hourly/daily caps, and deduplication', async () => {
+    const store = new GrowthStore(':memory:');
+    const prevEnv = process.env.X_BROWSER_REPLY_ENABLED;
+    const prevHr = process.env.X_MAX_BROWSER_REPLIES_PER_HOUR;
+    delete process.env.X_BROWSER_REPLY_ENABLED;
+    try {
+      const locked = getBrowserReplySafetyStatus(store, 'samywalters');
+      assert.equal(locked.fullyEnabled, false);
+      assert.match(locked.lockedReason ?? '', /X_BROWSER_REPLY_ENABLED=0/);
+
+      const blocked = await replyPostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweetId: '2133222153939976674',
+        postUrl: 'https://x.com/IWishHeWood/status/2133222153939976674',
+        text: 'Clean point!',
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.disabled, true);
+      assert.equal(blocked.status, 'disabled_blocked');
+
+      process.env.X_BROWSER_REPLY_ENABLED = '1';
+      process.env.X_MAX_BROWSER_REPLIES_PER_HOUR = '1';
+      store.setBrowserReplySettingEnabled(true);
+
+      const now = new Date();
+      store.recordBrowserReply({
+        accountHandle: 'samywalters',
+        tweetId: '111222333',
+        postUrl: 'https://x.com/test/status/111222333',
+        replyText: 'Nice build!',
+        replyTweetId: '999888777',
+        status: 'replied',
+        createdAt: now.toISOString(),
+      });
+
+      const dup = await replyPostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweetId: '111222333',
+        postUrl: 'https://x.com/test/status/111222333',
+        text: 'Nice build!',
+        now,
+      });
+      assert.equal(dup.ok, true);
+      assert.equal(dup.status, 'already_replied');
+      assert.equal(dup.replyTweetId, '999888777');
+
+      const capped = await replyPostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweetId: '444555666',
+        postUrl: 'https://x.com/test/status/444555666',
+        text: 'Another reply',
+        now,
+      });
+      assert.equal(capped.ok, false);
+      assert.equal(capped.status, 'rate_limited');
+      assert.match(capped.message, /Hourly browser reply cap reached/);
+    } finally {
+      if (prevEnv === undefined) delete process.env.X_BROWSER_REPLY_ENABLED;
+      else process.env.X_BROWSER_REPLY_ENABLED = prevEnv;
+      if (prevHr === undefined) delete process.env.X_MAX_BROWSER_REPLIES_PER_HOUR;
+      else process.env.X_MAX_BROWSER_REPLIES_PER_HOUR = prevHr;
       store.close();
     }
   });

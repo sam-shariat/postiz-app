@@ -247,12 +247,13 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
     try {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
-      assert.equal(names.length, 36);
+      assert.equal(names.length, 37);
       for (const coreTool of [
         'x_analyze_account',
         'x_audit_draft',
         'x_big_post_from_idea',
         'x_browser_like_post',
+        'x_browser_reply',
         'x_campaign_add_post',
         'x_crm_list',
         'x_crm_upsert',

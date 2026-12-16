@@ -7,6 +7,7 @@ import {
 } from './context-reader.js';
 import type {
   BrowserLikeRecord,
+  BrowserReplyRecord,
   GrowthStore,
   PersonRecord,
   ThreadPeerRepliesRecord,
@@ -17,6 +18,7 @@ import { analyzeThreadPeerReplies } from './thread-context.js';
 // Single-flight mutex so timeline harvests, thread peer scans, and browser likes never run overlapping Chromium processes
 let BROWSER_MUTEX_CHAIN: Promise<void> = Promise.resolve();
 let LAST_BROWSER_LIKE_MS = 0;
+let LAST_BROWSER_REPLY_MS = 0;
 
 export async function withBrowserLock<T>(fn: () => Promise<T>): Promise<T> {
   const prev = BROWSER_MUTEX_CHAIN;
@@ -1431,6 +1433,315 @@ export async function likePostViaBrowser(params: {
         status: 'liked',
       });
       return { ok: true, status: 'liked', message: `Liked post ${cleanTweetId} via VM browser.`, record: rec };
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+export interface BrowserReplySafetyStatus {
+  envEnabled: boolean;
+  dbEnabled: boolean;
+  notificationsPaused: boolean;
+  fullyEnabled: boolean;
+  lockedReason: string | null;
+  maxRepliesPerHour: number;
+  maxRepliesPerDay: number;
+  cooldownSec: number;
+  repliesLastHour: number;
+  repliesLast24h: number;
+  recentReplies: BrowserReplyRecord[];
+}
+
+export function isBrowserReplyEnvEnabled(): boolean {
+  return process.env.X_BROWSER_REPLY_ENABLED?.trim() === '1';
+}
+
+export function getBrowserReplySafetyStatus(
+  store: GrowthStore,
+  accountHandle = 'samywalters',
+  now = new Date(),
+): BrowserReplySafetyStatus {
+  const clean = cleanXHandle(accountHandle) || 'samywalters';
+  const envEnabled = isBrowserReplyEnvEnabled();
+  const dbEnabled = store.isBrowserReplySettingEnabled();
+  const notificationsPaused = store.isNotificationsPaused();
+  const maxRepliesPerHour = Math.max(1, Number(process.env.X_MAX_BROWSER_REPLIES_PER_HOUR ?? 3) || 3);
+  const maxRepliesPerDay = Math.max(1, Number(process.env.X_MAX_BROWSER_REPLIES_PER_DAY ?? 12) || 12);
+  const cooldownSec = Math.max(30, Number(process.env.X_BROWSER_REPLY_MIN_COOLDOWN_SEC ?? 120) || 120);
+  const repliesLastHour = store.countBrowserRepliesSince(clean, new Date(now.getTime() - 3_600_000).toISOString());
+  const repliesLast24h = store.countBrowserRepliesSince(clean, new Date(now.getTime() - 86_400_000).toISOString());
+
+  let lockedReason: string | null = null;
+  if (!envEnabled) {
+    lockedReason = 'Disabled by default (Safety Lock: X_BROWSER_REPLY_ENABLED=0).';
+  } else if (!dbEnabled) {
+    lockedReason = 'Disabled in workspace settings (browser_reply_enabled=0).';
+  } else if (notificationsPaused) {
+    lockedReason = 'Paused via global /pause kill switch.';
+  }
+
+  return {
+    envEnabled,
+    dbEnabled,
+    notificationsPaused,
+    fullyEnabled: envEnabled && dbEnabled && !notificationsPaused,
+    lockedReason,
+    maxRepliesPerHour,
+    maxRepliesPerDay,
+    cooldownSec,
+    repliesLastHour,
+    repliesLast24h,
+    recentReplies: store.listBrowserReplies({ accountHandle: clean, limit: 15 }),
+  };
+}
+
+/**
+ * Posts a reply to an X status via VM Chromium when BOTH env (`X_BROWSER_REPLY_ENABLED=1`)
+ * and DB setting (`browser_reply_enabled=1`) are explicitly enabled.
+ * Enforces hourly/daily caps, minimum cooldown, deduplication, and trips circuit breaker
+ * on 429/403/login redirect/challenge.
+ */
+export async function replyPostViaBrowser(params: {
+  store: GrowthStore;
+  accountHandle: string;
+  tweetId: string;
+  postUrl: string;
+  text: string;
+  conversationId?: string | null;
+  now?: Date;
+}): Promise<{
+  ok: boolean;
+  disabled?: boolean;
+  status: BrowserReplyRecord['status'];
+  replyTweetId?: string | null;
+  message: string;
+  record?: BrowserReplyRecord;
+}> {
+  const cleanAccount = cleanXHandle(params.accountHandle) || 'samywalters';
+  const cleanTweetId = params.tweetId.trim();
+  const replyText = params.text.trim();
+  const now = params.now ?? new Date();
+  const safety = getBrowserReplySafetyStatus(params.store, cleanAccount, now);
+
+  if (!safety.fullyEnabled) {
+    return {
+      ok: false,
+      disabled: true,
+      status: 'disabled_blocked',
+      message: safety.lockedReason ?? 'Browser replying is disabled by default (Safety Lock).',
+    };
+  }
+
+  if (!replyText) {
+    return {
+      ok: false,
+      status: 'failed',
+      message: 'Reply text cannot be empty.',
+    };
+  }
+
+  const existing = params.store.getBrowserReply(cleanAccount, cleanTweetId);
+  if (existing && (existing.status === 'replied' || existing.status === 'already_replied')) {
+    return {
+      ok: true,
+      status: 'already_replied',
+      replyTweetId: existing.replyTweetId,
+      message: `Post ${cleanTweetId} was already replied to by @${cleanAccount} via VM browser.`,
+      record: existing,
+    };
+  }
+
+  if (safety.repliesLastHour >= safety.maxRepliesPerHour) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: cleanTweetId,
+      postUrl: params.postUrl,
+      replyText,
+      status: 'rate_limited',
+      error: `Hourly browser reply cap reached (${safety.repliesLastHour}/${safety.maxRepliesPerHour})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  if (safety.repliesLast24h >= safety.maxRepliesPerDay) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: cleanTweetId,
+      postUrl: params.postUrl,
+      replyText,
+      status: 'rate_limited',
+      error: `Daily browser reply cap reached (${safety.repliesLast24h}/${safety.maxRepliesPerDay})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  const cooldownMs = safety.cooldownSec * 1000;
+  const sinceLastMs = now.getTime() - LAST_BROWSER_REPLY_MS;
+  if (LAST_BROWSER_REPLY_MS > 0 && sinceLastMs < cooldownMs) {
+    const waitSec = Math.ceil((cooldownMs - sinceLastMs) / 1000);
+    return {
+      ok: false,
+      status: 'rate_limited',
+      message: `Cooldown active: wait ${waitSec}s before next browser reply.`,
+    };
+  }
+
+  const resolved = resolveAuthenticatedBrowserSession(params.store, cleanAccount);
+  if (!resolved) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: cleanTweetId,
+      postUrl: params.postUrl,
+      replyText,
+      status: 'failed',
+      error: `No VM X browser session found for @${cleanAccount}.`,
+    });
+    return { ok: false, status: 'failed', message: rec.error!, record: rec };
+  }
+
+  return withBrowserLock(async () => {
+    const { browser, context } = await launchXBrowserContext(resolved.session.cookies);
+    try {
+      const page = await context.newPage();
+      let createTweetConfirmed = false;
+      let createdTweetId: string | null = null;
+      let rateLimitHit = false;
+
+      page.on('response', async (res) => {
+        const u = res.url();
+        if (/CreateTweet/i.test(u)) {
+          if (res.status() === 200) {
+            createTweetConfirmed = true;
+            try {
+              const json = (await res.json()) as {
+                data?: { create_tweet?: { tweet_results?: { result?: { rest_id?: string } } } };
+              };
+              const restId = json?.data?.create_tweet?.tweet_results?.result?.rest_id;
+              if (restId) createdTweetId = String(restId);
+            } catch {
+              // GraphQL body optional once HTTP 200 CreateTweet is observed
+            }
+          } else if (res.status() === 429 || res.status() === 403) {
+            rateLimitHit = true;
+          }
+        }
+      });
+
+      await page.goto(params.postUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.waitForTimeout(2_500);
+
+      if (/\/i\/flow\/login|\/login|account\/access|arkose|challenge/i.test(page.url())) {
+        params.store.setBrowserReplySettingEnabled(false);
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: 'Circuit breaker tripped: X redirected to login/challenge. Browser replying auto-disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      let composer = page.locator('[data-testid="tweetTextarea_0"]').first();
+      if ((await composer.count()) === 0) {
+        const replyIcon = page.locator('button[data-testid="reply"]').first();
+        if ((await replyIcon.count()) > 0) {
+          await replyIcon.click();
+          await page.waitForTimeout(900);
+          composer = page.locator('[data-testid="tweetTextarea_0"]').first();
+        }
+      }
+
+      if ((await composer.count()) === 0) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: 'Could not locate reply composer on X status page.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await composer.click();
+      await page.waitForTimeout(300 + Math.floor(Math.random() * 350));
+      await page.keyboard.type(replyText, { delay: 18 });
+      await page.waitForTimeout(450 + Math.floor(Math.random() * 450));
+
+      const sendBtn = page
+        .locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
+        .first();
+      if ((await sendBtn.count()) === 0 || (await sendBtn.isDisabled())) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: 'Reply submit button missing or disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await sendBtn.click();
+      for (let i = 0; i < 20; i += 1) {
+        if (createTweetConfirmed || rateLimitHit) break;
+        await page.waitForTimeout(400);
+      }
+
+      if (rateLimitHit) {
+        params.store.setBrowserReplySettingEnabled(false);
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: 'Circuit breaker tripped: X returned 403/429 on CreateTweet. Browser replying auto-disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      if (!createTweetConfirmed) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          replyText,
+          status: 'failed',
+          error: 'Clicked Reply, but CreateTweet 200 was not confirmed within 8s.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      LAST_BROWSER_REPLY_MS = Date.now();
+      const rec = params.store.recordBrowserReply({
+        accountHandle: cleanAccount,
+        conversationId: params.conversationId,
+        tweetId: cleanTweetId,
+        postUrl: params.postUrl,
+        replyText,
+        replyTweetId: createdTweetId,
+        status: 'replied',
+      });
+      return {
+        ok: true,
+        status: 'replied',
+        replyTweetId: createdTweetId,
+        message: `Replied to ${cleanTweetId} via VM browser${createdTweetId ? ` (tweet ${createdTweetId})` : ''}.`,
+        record: rec,
+      };
     } finally {
       await browser.close();
     }

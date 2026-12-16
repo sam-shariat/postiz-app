@@ -3313,6 +3313,46 @@ async function disconnectXOAuth(handle) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+function renderBrowserReplyCard() {
+  const br = STATE.browserReplySafety || {
+    envEnabled: false,
+    dbEnabled: false,
+    fullyEnabled: false,
+    lockedReason: 'Disabled by default (Safety Lock).',
+    maxRepliesPerHour: 3,
+    maxRepliesPerDay: 12,
+    cooldownSec: 120,
+    repliesLastHour: 0,
+    repliesLast24h: 0,
+  };
+  const pillCls = br.fullyEnabled ? 'ok' : br.envEnabled ? 'blue' : 'warn';
+  const pillLabel = br.fullyEnabled ? 'ON (OUTBOUND FALLBACK)' : br.envEnabled ? 'OFF (READY)' : 'LOCKED (ENV=0)';
+  const toggleBtn = br.envEnabled
+    ? '<button class="xs ' + (br.dbEnabled ? 'danger' : 'jade') + '" onclick="toggleBrowserReply(' + (!br.dbEnabled) + ')">' + (br.dbEnabled ? 'Disable Browser Reply' : 'Enable Browser Reply') + '</button>'
+    : '<span class="muted">Set X_BROWSER_REPLY_ENABLED=1</span>';
+  return '<div class="subcard" style="margin-top:10px;border-color:rgba(16,185,129,.28);">'
+    + '<div class="row between" style="margin-bottom:4px;">'
+    + '<strong style="font-size:13.5px;">VM Browser Reply Fallback (For Outbound Posts)</strong>'
+    + '<div class="row">'
+    + '<span class="pill ' + pillCls + '">' + pillLabel + '</span>'
+    + toggleBtn
+    + '</div></div>'
+    + '<div class="muted">Used automatically when X API v2 returns 403 on outbound posts. Caps: '
+    + (br.repliesLastHour || 0) + '/' + (br.maxRepliesPerHour || 3) + ' hr · '
+    + (br.repliesLast24h || 0) + '/' + (br.maxRepliesPerDay || 12) + ' day · '
+    + (br.cooldownSec || 120) + 's cooldown'
+    + (br.lockedReason ? ' · ' + esc(br.lockedReason) : '')
+    + '</div></div>';
+}
+
+async function toggleBrowserReply(enabled) {
+  try {
+    await api('/api/dashboard/actions/browser-reply-toggle', { method: 'POST', body: JSON.stringify({ enabled }) });
+    toast(enabled ? 'VM Browser Reply fallback enabled' : 'VM Browser Reply fallback disabled');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 function renderDispatchOptimizerTab() {
   const d = STATE.dispatch;
   const s = d.safety;
@@ -3393,6 +3433,7 @@ function renderDispatchOptimizerTab() {
       </div>
       <div class="grid2" style="margin-top:12px;">\${capCards}</div>
       \${renderXOAuthConnectCard()}
+      \${renderBrowserReplyCard()}
       \${dispRows}
     </div>
 

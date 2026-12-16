@@ -598,6 +598,26 @@ export interface BrowserLikeRecord {
   createdAt: string;
 }
 
+export type BrowserReplyStatus =
+  | 'disabled_blocked'
+  | 'replied'
+  | 'already_replied'
+  | 'rate_limited'
+  | 'failed';
+
+export interface BrowserReplyRecord {
+  id: string;
+  accountHandle: string;
+  conversationId: string | null;
+  tweetId: string;
+  postUrl: string;
+  replyText: string;
+  replyTweetId: string | null;
+  status: BrowserReplyStatus;
+  error: string | null;
+  createdAt: string;
+}
+
 export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
   role: 'Web3 & AI builder (@samywalters) — shipping consumer crypto apps, AI agent workflows, and developer tools in public. Optimistic, curious, and technically grounded on X, never cynical or preachy.',
   tone: [
@@ -1222,6 +1242,22 @@ export class GrowthStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_browser_likes_acct_created ON browser_likes(account_handle, status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS browser_replies (
+        id TEXT PRIMARY KEY,
+        account_handle TEXT NOT NULL,
+        conversation_id TEXT,
+        tweet_id TEXT NOT NULL,
+        post_url TEXT NOT NULL,
+        reply_text TEXT NOT NULL DEFAULT '',
+        reply_tweet_id TEXT,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(account_handle, tweet_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_browser_replies_acct_created ON browser_replies(account_handle, status, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS regeneration_steers (
         id TEXT PRIMARY KEY,
@@ -4255,6 +4291,111 @@ export class GrowthStore {
       .prepare(
         `SELECT COUNT(*) AS c FROM browser_likes
          WHERE account_handle = ? AND status = 'liked' AND created_at >= ?`,
+      )
+      .get(clean, sinceIso) as { c?: number } | undefined;
+    return Number(row?.c) || 0;
+  }
+
+  // ---- Browser Replies Audit Log & Safety Lock ----
+
+  isBrowserReplySettingEnabled(): boolean {
+    return this.getSetting('browser_reply_enabled') === '1';
+  }
+
+  setBrowserReplySettingEnabled(enabled: boolean): void {
+    this.setSetting('browser_reply_enabled', enabled ? '1' : '0');
+  }
+
+  getBrowserReply(accountHandle: string, tweetId: string): BrowserReplyRecord | null {
+    const clean = cleanXHandle(accountHandle).toLowerCase();
+    const row = this.db
+      .prepare('SELECT * FROM browser_replies WHERE account_handle = ? AND tweet_id = ?')
+      .get(clean, tweetId.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      accountHandle: String(row.account_handle),
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      tweetId: String(row.tweet_id),
+      postUrl: String(row.post_url),
+      replyText: String(row.reply_text ?? ''),
+      replyTweetId: row.reply_tweet_id ? String(row.reply_tweet_id) : null,
+      status: String(row.status) as BrowserReplyStatus,
+      error: row.error ? String(row.error) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  recordBrowserReply(input: {
+    accountHandle: string;
+    conversationId?: string | null;
+    tweetId: string;
+    postUrl: string;
+    replyText: string;
+    replyTweetId?: string | null;
+    status: BrowserReplyStatus;
+    error?: string | null;
+    createdAt?: string;
+  }): BrowserReplyRecord {
+    const clean = cleanXHandle(input.accountHandle).toLowerCase();
+    const id = `breply_${crypto.randomBytes(8).toString('hex')}`;
+    const ts = input.createdAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO browser_replies (id, account_handle, conversation_id, tweet_id, post_url, reply_text, reply_tweet_id, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_handle, tweet_id) DO UPDATE SET
+           conversation_id = COALESCE(excluded.conversation_id, browser_replies.conversation_id),
+           reply_text = excluded.reply_text,
+           reply_tweet_id = COALESCE(excluded.reply_tweet_id, browser_replies.reply_tweet_id),
+           status = excluded.status,
+           error = excluded.error,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        id,
+        clean,
+        input.conversationId ?? null,
+        input.tweetId.trim(),
+        input.postUrl,
+        input.replyText,
+        input.replyTweetId ?? null,
+        input.status,
+        input.error ?? null,
+        ts,
+      );
+    return this.getBrowserReply(clean, input.tweetId)!;
+  }
+
+  listBrowserReplies(options?: { accountHandle?: string; limit?: number }): BrowserReplyRecord[] {
+    const limit = Math.min(200, Math.max(1, options?.limit ?? 40));
+    const rows = options?.accountHandle
+      ? (this.db
+          .prepare('SELECT * FROM browser_replies WHERE account_handle = ? ORDER BY created_at DESC LIMIT ?')
+          .all(cleanXHandle(options.accountHandle).toLowerCase(), limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM browser_replies ORDER BY created_at DESC LIMIT ?')
+          .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((row) => ({
+      id: String(row.id),
+      accountHandle: String(row.account_handle),
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      tweetId: String(row.tweet_id),
+      postUrl: String(row.post_url),
+      replyText: String(row.reply_text ?? ''),
+      replyTweetId: row.reply_tweet_id ? String(row.reply_tweet_id) : null,
+      status: String(row.status) as BrowserReplyStatus,
+      error: row.error ? String(row.error) : null,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  countBrowserRepliesSince(accountHandle: string, sinceIso: string): number {
+    const clean = cleanXHandle(accountHandle).toLowerCase();
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM browser_replies
+         WHERE account_handle = ? AND status = 'replied' AND created_at >= ?`,
       )
       .get(clean, sinceIso) as { c?: number } | undefined;
     return Number(row?.c) || 0;

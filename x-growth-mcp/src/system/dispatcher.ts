@@ -5,6 +5,7 @@ import type {
   DispatchQueueRecord,
   GrowthStore,
 } from './db.js';
+import { getBrowserReplySafetyStatus, replyPostViaBrowser } from './browser-harvester.js';
 import type { PostizClient } from './postiz.js';
 
 export interface DispatchSafetyConfig {
@@ -158,6 +159,8 @@ export interface DirectReplySender {
   sendReply: (params: {
     accountHandle: string;
     targetPostId: string;
+    targetPostUrl?: string;
+    conversationId?: string | null;
     text: string;
   }) => Promise<{ postId: string }>;
 }
@@ -474,9 +477,28 @@ export function createEnvDirectReplySender(
   store?: GrowthStore,
 ): DirectReplySender | null {
   return {
-    sendReply: async ({ accountHandle, targetPostId, text }) => {
+    sendReply: async ({ accountHandle, targetPostId, targetPostUrl, conversationId, text }) => {
       const clean = cleanXHandle(accountHandle).toLowerCase();
       const envKey = `X_USER_ACCESS_TOKEN_${clean.toUpperCase()}`;
+
+      const tryBrowserFallback = async (reason: string): Promise<{ postId: string } | null> => {
+        if (!store) return null;
+        const safety = getBrowserReplySafetyStatus(store, clean);
+        if (!safety.fullyEnabled) return null;
+        const postUrl = targetPostUrl?.trim() || `https://x.com/i/web/status/${targetPostId}`;
+        const browserRes = await replyPostViaBrowser({
+          store,
+          accountHandle: clean,
+          tweetId: targetPostId,
+          postUrl,
+          text,
+          conversationId,
+        });
+        if (browserRes.ok) {
+          return { postId: browserRes.replyTweetId || `browser:${targetPostId}` };
+        }
+        throw new Error(`Browser reply fallback failed (${reason}): ${browserRes.message}`);
+      };
 
       let token = store
         ? await refreshXOAuthTokenIfNeeded({ store, accountHandle: clean, fetchImpl }).catch(() => null)
@@ -487,6 +509,8 @@ export function createEnvDirectReplySender(
         usedStoredOAuth = false;
       }
       if (!token) {
+        const fb = await tryBrowserFallback(`MISSING_DIRECT_REPLY_TOKEN:${envKey}`);
+        if (fb) return fb;
         throw new Error(`MISSING_DIRECT_REPLY_TOKEN:${envKey}`);
       }
 
@@ -519,6 +543,13 @@ export function createEnvDirectReplySender(
 
       const bodyText = await res.text().catch(() => '');
       if (!res.ok) {
+        if (
+          res.status === 403 &&
+          /not-authorized-for-resource|mentioned or are the author/i.test(bodyText)
+        ) {
+          const fb = await tryBrowserFallback('X_API_403_OUTBOUND');
+          if (fb) return fb;
+        }
         throw new Error(`X API v2 reply failed (${res.status}): ${bodyText.slice(0, 260)}`);
       }
       const parsed = (bodyText.trim() ? JSON.parse(bodyText) : {}) as { data?: { id?: string } };
@@ -684,6 +715,8 @@ export async function processDueDispatches(params: {
         const res = await sender.sendReply({
           accountHandle: item.accountHandle,
           targetPostId: item.targetPostId,
+          targetPostUrl: item.targetPostUrl,
+          conversationId: item.conversationId,
           text: item.replyText,
         });
         sentPostId = res.postId;

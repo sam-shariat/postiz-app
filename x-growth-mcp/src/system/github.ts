@@ -11,6 +11,10 @@ import type {
   SocialAccountRecord,
 } from './db.js';
 import {
+  formatGbrainMemoryPromptBlock,
+  queryGbrainMemory,
+} from './gbrain.js';
+import {
   buildLearningPromptBlock,
   buildRegenerationSteeringPromptBlock,
   type RegenerationSteeringInput,
@@ -196,6 +200,7 @@ export function buildGitHubPostPrompt(params: {
   account: SocialAccountRecord;
   store?: GrowthStore;
   steering?: RegenerationSteeringInput | null;
+  gbrainMemoryBlock?: string;
 }): string {
   const vp = params.account.voiceProfile;
   const customCfg = params.store?.getCustomPromptConfig();
@@ -257,7 +262,7 @@ ACCOUNT VOICE:
 - Tone: ${vp.tone.join('; ')}
 - Vocabulary rules: ${vp.vocabularyRules.join('; ')}
 ${customCfg?.postExtraRules ? `- Extra post rules: ${customCfg.postExtraRules}` : ''}
-${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${playbookBlock ? `\n${playbookBlock}\n` : ''}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${params.gbrainMemoryBlock ? `\n${params.gbrainMemoryBlock}\n` : ''}${playbookBlock ? `\n${playbookBlock}\n` : ''}
 
 SHIPPED CODE SUMMARY (translate engineering work into a sharp, human builder post — NEVER dump raw git hashes, internal file paths, or secret details):
 - Project: ${params.repo.projectName}${params.repo.projectUrl ? ` (${params.repo.projectUrl} — DO NOT put URL in tweet 1; put it in selfReplyNote)` : ''}
@@ -319,12 +324,23 @@ export async function generateBuildInPublicPost(params: {
 
   if (apiKey || openRouterKey) {
     try {
+      let gbrainMemoryBlock = '';
+      if (params.store && process.env.GBRAIN_ENABLED !== '0') {
+        const gq = await queryGbrainMemory(
+          `${params.repo.projectName} ${params.push.commitMessages[0] ?? ''}`,
+          { limit: 3 },
+        ).catch(() => ({ ok: false, hits: [] }));
+        if (gq.ok && gq.hits.length > 0) {
+          gbrainMemoryBlock = formatGbrainMemoryPromptBlock(gq.hits);
+        }
+      }
       const prompt = buildGitHubPostPrompt({
         repo: params.repo,
         push: params.push,
         account: params.account,
         store: params.store,
         steering: params.steering,
+        gbrainMemoryBlock,
       });
       const parsed = await callRoutedLlmJson<{ text?: string; selfReplyNote?: string }>({
         role: 'draft',

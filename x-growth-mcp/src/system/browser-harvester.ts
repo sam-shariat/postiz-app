@@ -11,6 +11,7 @@ import type {
   PersonRecord,
   ThreadPeerRepliesRecord,
 } from './db.js';
+import { syncSinglePersonToGbrain } from './gbrain.js';
 import { analyzeThreadPeerReplies } from './thread-context.js';
 
 // Single-flight mutex so timeline harvests, thread peer scans, and browser likes never run overlapping Chromium processes
@@ -1942,6 +1943,11 @@ export async function enrichAuthorProfileViaBrowser(params: {
     profileFetchedAt: new Date().toISOString(),
     linkIntel,
   });
+
+  // Keep GBrain Social Knowledge Graph in sync asynchronously (non-blocking)
+  if (process.env.GBRAIN_ENABLED !== '0') {
+    void syncSinglePersonToGbrain(params.store, saved).catch(() => {});
+  }
 
   return { ok: true, cached: false, person: saved };
 }

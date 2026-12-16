@@ -49,6 +49,16 @@ import {
   type VertexConfig,
 } from './vertex.js';
 import {
+  formatGbrainMemoryPromptBlock,
+  queryGbrainMemory,
+  renderPersonGbrainPage,
+  renderProjectGbrainPage,
+  renderSteeringGbrainPage,
+  resetGbrainInitStateForTests,
+  syncStoreToGbrain,
+  type GbrainCommandRunner,
+} from './gbrain.js';
+import {
   buildAutonomyReadinessReport,
   buildLearningPromptBlock,
   buildRegenerationSteeringPromptBlock,
@@ -3663,6 +3673,120 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       assert.equal(ssr.followers, 352500);
       assert.equal(ssr.pinnedPostId, '2133229537001672917');
       assert.ok(ssr.pinnedPostText?.includes('global onchain economy'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('renders GBrain markdown pages with wikilinks, syncs with hash dedup, and formats grounded query memory', async () => {
+    const store = new GrowthStore(':memory:');
+    resetGbrainInitStateForTests();
+    try {
+      const samy = store.getAccountByHandle('samywalters')!;
+      const person = store.upsertPerson({
+        handle: 'jessepollak',
+        displayName: 'jesse.base.eth',
+        followers: 352500,
+        followingCount: 4916,
+        bio: '@base builder #001',
+        websiteUrl: 'https://base.org',
+        location: 'east bay',
+        topics: ['Base builders'],
+        warmthTier: 'warm',
+        ourRepliesCount: 2,
+        theirRepliesCount: 1,
+        pinnedPostText: 'Base is for everyone.',
+        profileFetchedAt: new Date().toISOString(),
+        linkIntel: {
+          url: 'https://base.org',
+          finalUrl: 'https://base.org',
+          title: 'Base',
+          description: 'Onchain economy L2',
+          summary: 'Base — Onchain economy L2',
+          relationship: 'built_project',
+          relationshipLabel: 'Built / Founder Project',
+          relationshipReason: 'Bio mentions building Base',
+          fetchedAt: new Date().toISOString(),
+        },
+      });
+      store.recordRegenerationSteer({
+        socialAccountId: samy.id,
+        surface: 'reply',
+        presets: ['shorter_punchier'],
+        customNote: 'keep replies warm and concise',
+        targetSnippet: '@jessepollak: Base update',
+      });
+
+      const personMd = renderPersonGbrainPage(person);
+      assert.ok(personMd.includes('type: person'));
+      assert.ok(personMd.includes('[[projects/base-org]]'));
+      assert.ok(personMd.includes('[[topics/base-builders]]'));
+      assert.ok(personMd.includes('Base is for everyone.'));
+
+      const proj = renderProjectGbrainPage(person);
+      assert.ok(proj);
+      assert.equal(proj.slug, 'projects/base-org');
+      assert.ok(proj.content.includes('[[people/jessepollak]]'));
+
+      const steerPage = renderSteeringGbrainPage(
+        'samywalters',
+        store.listRegenerationSteers({ socialAccountId: samy.id }),
+      );
+      assert.ok(steerPage);
+      assert.ok(steerPage.content.includes('keep replies warm and concise'));
+
+      // Mock GBrain CLI runner and verify full sync + idempotent second sync (dedup!)
+      const calls: string[][] = [];
+      const mockRunner: GbrainCommandRunner = async (args) => {
+        calls.push(args);
+        if (args[0] === 'query') {
+          return {
+            stdout: JSON.stringify({
+              results: [
+                {
+                  slug: 'people/jessepollak',
+                  title: '@jessepollak',
+                  snippet: '@base builder #001. Built [[projects/base-org]].',
+                  score: 0.92,
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        }
+        return { stdout: '{}', stderr: '' };
+      };
+      const cfg = {
+        enabled: true,
+        bin: 'gbrain',
+        homeDir: '/tmp/gbrain-unit-test-noop',
+        databaseUrl: null,
+        embeddingModel: 'google:gemini-embedding-001',
+        googleApiKey: '',
+      };
+
+      const first = await syncStoreToGbrain(store, { cfg, runner: mockRunner });
+      assert.equal(first.ok, true);
+      assert.equal(first.peopleSynced, 1);
+      assert.equal(first.projectsSynced, 1);
+      assert.equal(first.steeringPagesSynced, 1);
+      assert.equal(first.linksCreated, 1);
+      assert.equal(first.timelineEntriesAdded, 1);
+
+      // Second sync skips all unchanged pages!
+      const second = await syncStoreToGbrain(store, { cfg, runner: mockRunner });
+      assert.equal(second.ok, true);
+      assert.equal(second.peopleSynced, 0);
+      assert.equal(second.projectsSynced, 0);
+      assert.ok(second.skippedUnchanged >= 3);
+
+      // Query & format prompt memory block
+      const qRes = await queryGbrainMemory('Base builder jessepollak', { cfg, runner: mockRunner });
+      assert.equal(qRes.ok, true);
+      assert.equal(qRes.hits.length, 1);
+      const memBlock = formatGbrainMemoryPromptBlock(qRes.hits);
+      assert.ok(memBlock.includes('GBRAIN SOCIAL KNOWLEDGE GRAPH MEMORY'));
+      assert.ok(memBlock.includes('[people/jessepollak]'));
     } finally {
       store.close();
     }

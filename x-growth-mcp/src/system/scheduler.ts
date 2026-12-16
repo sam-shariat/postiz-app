@@ -18,6 +18,7 @@ import { collectPublishedMetricsTick } from './optimizer.js';
 import type { PostizClient } from './postiz.js';
 import type { XDataProvider } from './provider.js';
 import type { GrowthTelegramBot } from './telegram-bot.js';
+import { syncStoreToGbrain } from './gbrain.js';
 import { syncWorkspaceVectorsFromSqlite, type PgVectorStore } from './vectors.js';
 import { resolveVertexConfig } from './vertex.js';
 
@@ -215,11 +216,18 @@ export async function executeWorkflowJob(
       });
       vecSynced = vr.syncedPosts + vr.syncedSkips;
     }
-    const summary = `refreshed=${mr.postsRefreshed} feedback=${mr.feedbackRecorded} vectors=${vecSynced}`;
-    if (mr.postsRefreshed > 0 || mr.feedbackRecorded > 0 || vecSynced > 0) {
+    let gbrainSynced = 0;
+    if (process.env.GBRAIN_ENABLED !== '0') {
+      const gb = await syncStoreToGbrain(deps.store).catch(() => null);
+      if (gb?.ok) {
+        gbrainSynced = gb.peopleSynced + gb.projectsSynced + gb.postsSynced + gb.steeringPagesSynced;
+      }
+    }
+    const summary = `refreshed=${mr.postsRefreshed} feedback=${mr.feedbackRecorded} vectors=${vecSynced} gbrain=${gbrainSynced}`;
+    if (mr.postsRefreshed > 0 || mr.feedbackRecorded > 0 || vecSynced > 0 || gbrainSynced > 0) {
       console.error(`[x-growth-metrics] ${summary}`);
     }
-    return { summary, data: { ...mr, vecSynced } };
+    return { summary, data: { ...mr, vecSynced, gbrainSynced } };
   }
 
   if (jobName === 'dispatch_tick') {

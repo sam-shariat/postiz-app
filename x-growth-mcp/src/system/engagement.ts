@@ -45,6 +45,10 @@ import {
 import type { XDataProvider } from './provider.js';
 import { buildVoiceCloningRagBlock, resolveVoiceStyleSettings } from './corpus.js';
 import {
+  formatGbrainMemoryPromptBlock,
+  queryGbrainMemory,
+} from './gbrain.js';
+import {
   buildLearningPromptBlock,
   buildRegenerationSteeringPromptBlock,
   evaluateNegativeSkipPenalty,
@@ -730,6 +734,7 @@ export function buildReplyGenerationPrompt(params: {
   store?: GrowthStore;
   retryFeedback?: string;
   steering?: RegenerationSteeringInput | null;
+  gbrainMemoryBlock?: string;
 }): string {
   const vp = params.account.voiceProfile;
   const styleCfg = resolveVoiceStyleSettings(params.account.accountType, vp.styleSettings);
@@ -849,7 +854,7 @@ ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
 ${productBlock}
 
 ${corpus.promptGuidelines}
-${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${peerRepliesBlock ? `\n${peerRepliesBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${params.gbrainMemoryBlock ? `\n${params.gbrainMemoryBlock}\n` : ''}${peerRepliesBlock ? `\n${peerRepliesBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
 ${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
 TARGET POST BY @${params.tweet.authorHandle}:
 "${params.tweet.text}"
@@ -937,6 +942,17 @@ export async function generateThreeReplyOptions(params: {
     return fallbackOptions.sort((a, b) => (b.groxScore ?? 0) - (a.groxScore ?? 0));
   }
 
+  let gbrainMemoryBlock = '';
+  if (params.store && process.env.GBRAIN_ENABLED !== '0') {
+    const gq = await queryGbrainMemory(
+      `${params.tweet.authorHandle} ${params.topic} ${arg.coreClaim.slice(0, 120)}`,
+      { limit: 3 },
+    ).catch(() => ({ ok: false, hits: [] }));
+    if (gq.ok && gq.hits.length > 0) {
+      gbrainMemoryBlock = formatGbrainMemoryPromptBlock(gq.hits);
+    }
+  }
+
   const buildPrompt = (retryFeedback?: string) =>
     buildReplyGenerationPrompt({
       tweet: params.tweet,
@@ -951,6 +967,7 @@ export async function generateThreeReplyOptions(params: {
       store: params.store,
       retryFeedback,
       steering: params.steering,
+      gbrainMemoryBlock,
     });
 
   const styles: SuggestionStyle[] = ['insightful', 'opinionated', 'conversational'];

@@ -74,6 +74,11 @@ import {
   sendWeeklySelfTuningDigest,
 } from '../system/digest.js';
 import {
+  getGbrainStatus,
+  queryGbrainMemory,
+  syncStoreToGbrain,
+} from '../system/gbrain.js';
+import {
   classifyProfileLinkRelationship,
   fetchWebsiteData,
 } from '../system/context-reader.js';
@@ -2277,6 +2282,58 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             : []),
         ].join('\n');
         return ok(md, { cached: res.cached, person: p });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_gbrain_memory',
+    {
+      title: 'GBrain Social Knowledge Graph Memory (Status, Sync & Query)',
+      description:
+        'Manages and queries the GBrain Social Knowledge Graph (typed pages for people, linked projects, winning posts, and steering preferences with wikilinks and timelines). Actions: status, sync, query.',
+      inputSchema: {
+        action: z.enum(['status', 'sync', 'query']).default('status'),
+        question: z.string().optional().describe('Search question for action="query"'),
+        limit: z.number().int().min(1).max(10).optional().describe('Max hits for action="query" (default 4)'),
+      },
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'status';
+        if (action === 'status') {
+          const st = await getGbrainStatus(deps.store);
+          const md = [
+            `## GBrain Social Knowledge Graph Status`,
+            `- **Available:** ${st.available ? 'YES' : 'NO'} · **Initialized:** ${st.initialized ? 'YES' : 'NO'} · **Backend:** \`${st.backend}\``,
+            `- **Embedding Model:** \`${st.embeddingModel}\` · **Home:** \`${st.homeDir}\``,
+            ...(st.pageCount !== null ? [`- **Pages:** ${st.pageCount} · **Links:** ${st.linkCount ?? 0}`] : []),
+            ...(st.lastSync
+              ? [`- **Last Sync:** ${st.lastSync.syncedAt} (people=${st.lastSync.peopleSynced}, projects=${st.lastSync.projectsSynced}, posts=${st.lastSync.postsSynced}, links=${st.lastSync.linksCreated}, timeline=${st.lastSync.timelineEntriesAdded})`]
+              : []),
+            ...(st.error ? [`- **Note:** ${st.error}`] : []),
+          ].join('\n');
+          return ok(md, { status: st });
+        }
+        if (action === 'sync') {
+          const res = await syncStoreToGbrain(deps.store);
+          const md = res.ok
+            ? `GBrain sync complete in ${res.durationMs}ms: ${res.peopleSynced} people, ${res.projectsSynced} projects, ${res.postsSynced} posts, ${res.steeringPagesSynced} steering logs, ${res.linksCreated} links, ${res.timelineEntriesAdded} timeline entries (${res.skippedUnchanged} unchanged skipped).`
+            : `GBrain sync failed: ${res.error ?? 'unknown error'}`;
+          return ok(md, { sync: res });
+        }
+        const q = args.question?.trim() ?? '';
+        if (!q) return fail('question is required for action="query".');
+        const res = await queryGbrainMemory(q, { limit: args.limit ?? 4 });
+        const md = res.hits.length
+          ? [
+              `## GBrain Memory Hits (${res.hits.length}) for "${q}"`,
+              ...res.hits.map((h, i) => `${i + 1}. **[${h.slug || h.title}]** ${h.snippet}`),
+            ].join('\n')
+          : `No GBrain memory hits for "${q}"${res.error ? ` (${res.error})` : ''}.`;
+        return ok(md, { query: q, ok: res.ok, hits: res.hits, error: res.error });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

@@ -247,7 +247,7 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
     try {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
-      assert.equal(names.length, 35);
+      assert.equal(names.length, 36);
       for (const coreTool of [
         'x_analyze_account',
         'x_audit_draft',
@@ -260,6 +260,7 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
         'x_dispatch_queue',
         'x_enrich_author_profile',
         'x_fetch_website_data',
+        'x_gbrain_memory',
         'x_phoenix_optimize',
         'x_queue_and_digest',
         'x_live_x_post',

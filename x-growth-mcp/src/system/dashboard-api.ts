@@ -45,6 +45,14 @@ import {
   type BackfillMode,
 } from './corpus.js';
 import { syncWorkspaceVectorsFromSqlite } from './vectors.js';
+import {
+  getGbrainStatus,
+  getLastGbrainSync,
+  queryGbrainMemory,
+  resolveGbrainConfig,
+  syncStoreToGbrain,
+  type GbrainStatusSnapshot,
+} from './gbrain.js';
 import { resolveVertexConfig } from './vertex.js';
 import {
   buildAutonomyReadinessReport,
@@ -476,6 +484,18 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     },
     weeklyDigest: buildWeeklySelfTuningDigest(store),
     scheduler: null as SchedulerTelemetrySnapshot | null,
+    gbrain: {
+      enabled: resolveGbrainConfig().enabled,
+      available: false,
+      initialized: false,
+      backend: 'unavailable',
+      homeDir: resolveGbrainConfig().homeDir,
+      embeddingModel: resolveGbrainConfig().embeddingModel,
+      pageCount: null,
+      linkCount: null,
+      lastSync: getLastGbrainSync(store),
+      error: null,
+    } as GbrainStatusSnapshot,
     threadPeerRepliesByPostId: store.listThreadPeerRepliesMap(
       [...inbound, ...outbound].map((c) => c.sourcePostId),
     ),
@@ -578,6 +598,7 @@ export async function handleDashboardApiRequest(params: {
       if (deps.vectorStore) {
         payload.vectorDb = await deps.vectorStore.getStatus();
       }
+      payload.gbrain = await getGbrainStatus(store);
       const scheduler = deps.getScheduler?.() ?? null;
       if (scheduler?.getTelemetry) {
         try {
@@ -1972,6 +1993,25 @@ export async function handleDashboardApiRequest(params: {
         limit: 5,
       });
       sendJson(res, 200, { ok: true, ...match });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/gbrain/sync') {
+      const result = await syncStoreToGbrain(store);
+      const status = await getGbrainStatus(store);
+      sendJson(res, 200, { ok: result.ok, result, status, error: result.error });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/gbrain/query') {
+      const question = String(body.question ?? '').trim();
+      if (!question) {
+        sendJson(res, 400, { ok: false, error: 'question is required.' });
+        return true;
+      }
+      const limit = Number(body.limit) || 5;
+      const result = await queryGbrainMemory(question, { limit });
+      sendJson(res, 200, { ok: result.ok, question, hits: result.hits, error: result.error });
       return true;
     }
 

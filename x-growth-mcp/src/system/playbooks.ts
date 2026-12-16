@@ -8,6 +8,10 @@ import type {
   SocialAccountRecord,
 } from './db.js';
 import {
+  formatGbrainMemoryPromptBlock,
+  queryGbrainMemory,
+} from './gbrain.js';
+import {
   buildLearningPromptBlock,
   buildRegenerationSteeringPromptBlock,
   type RegenerationSteeringInput,
@@ -90,6 +94,7 @@ export function buildPlaybookPostPrompt(params: {
   topic?: string;
   store?: GrowthStore;
   steering?: RegenerationSteeringInput | null;
+  gbrainMemoryBlock?: string;
 }): string {
   const vp = params.account.voiceProfile;
   const customCfg = params.store?.getCustomPromptConfig();
@@ -137,7 +142,7 @@ ACCOUNT VOICE:
 - Tone: ${vars.voice_tone}
 - Vocabulary rules: ${vars.vocab_rules}
 ${vars.post_extra_rules ? `- Extra post rules: ${vars.post_extra_rules}` : ''}
-${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${params.gbrainMemoryBlock ? `\n${params.gbrainMemoryBlock}\n` : ''}
 
 COMMUNITY PLAYBOOK (${vars.playbook_name}):
 - Goal: ${vars.playbook_description}
@@ -182,12 +187,23 @@ export async function generatePlaybookPostOptions(params: {
 
   if (apiKey || openRouterKey) {
     try {
+      let gbrainMemoryBlock = '';
+      if (process.env.GBRAIN_ENABLED !== '0') {
+        const gq = await queryGbrainMemory(`${params.playbook.name} ${focus}`, { limit: 3 }).catch(() => ({
+          ok: false,
+          hits: [],
+        }));
+        if (gq.ok && gq.hits.length > 0) {
+          gbrainMemoryBlock = formatGbrainMemoryPromptBlock(gq.hits);
+        }
+      }
       const prompt = buildPlaybookPostPrompt({
         playbook: params.playbook,
         account: params.account,
         topic: focus,
         store: params.store,
         steering: params.steering,
+        gbrainMemoryBlock,
       });
       const parsed = await callRoutedLlmJson<{
         options?: Array<{ angle?: string; text?: string; selfReplyNote?: string }>;

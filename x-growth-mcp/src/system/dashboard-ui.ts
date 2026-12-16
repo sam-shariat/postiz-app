@@ -466,6 +466,7 @@ let PLAYBOOK_DRAFTS = null;
 let SHOW_NEW_PLAYBOOK = false;
 let OVERLAP_RESULT = null;
 let VOICE_RAG_PREVIEW = null;
+let GBRAIN_QUERY_RESULT = null;
 let BR_HARVEST_JOB = (STATE && STATE.browserHarvestJob) || null;
 let BR_POLL_TIMER = null;
 const VOICE_MIX_DRAFTS = {};
@@ -2590,6 +2591,32 @@ function renderLearningTab() {
       </div>
     </div>
 
+    <div class="card" style="margin-top:12px;padding:12px 16px;">
+      <div class="row between" style="margin-bottom:8px;">
+        <div>
+          <div class="row" style="gap:8px;">
+            <strong>GBrain Social Knowledge Graph</strong>
+            <span class="pill \${STATE.gbrain && STATE.gbrain.initialized ? 'ok' : (STATE.gbrain && STATE.gbrain.available ? 'blue' : 'warn')}">\${STATE.gbrain && STATE.gbrain.initialized ? ('ACTIVE · ' + esc(STATE.gbrain.backend)) : (STATE.gbrain && STATE.gbrain.available ? 'READY TO SYNC' : 'STANDBY')}</span>
+          </div>
+          <div class="muted">
+            Typed pages (<code>people/</code>, <code>projects/</code>, <code>posts/</code>, <code>preferences/</code>) + wikilinks + timelines · Model: <code>\${esc((STATE.gbrain && STATE.gbrain.embeddingModel) || 'google:gemini-embedding-001')}</code>
+            \${STATE.gbrain && STATE.gbrain.pageCount !== null ? (' · <strong>' + STATE.gbrain.pageCount + '</strong> pages · <strong>' + (STATE.gbrain.linkCount || 0) + '</strong> links') : ''}
+            \${STATE.gbrain && STATE.gbrain.lastSync ? (' · Last sync: ' + esc(fmtRel(STATE.gbrain.lastSync.syncedAt))) : ''}
+          </div>
+        </div>
+        <button class="sm jade" id="btnSyncGbrain" onclick="syncGbrainNow()">Sync GBrain Now</button>
+      </div>
+      <div class="row" style="gap:8px;">
+        <input type="text" id="gbrainQueryIn" placeholder="Ask your Social Knowledge Graph (e.g. 'who builds on Base?' or 'jessepollak')" style="flex:1;min-width:220px;" />
+        <button class="sm primary" id="btnQueryGbrain" onclick="runGbrainQuery()">Search Memory</button>
+      </div>
+      \${GBRAIN_QUERY_RESULT ? '<div style="margin-top:9px;display:grid;gap:6px;">'
+        + (GBRAIN_QUERY_RESULT.hits && GBRAIN_QUERY_RESULT.hits.length
+          ? GBRAIN_QUERY_RESULT.hits.map((h) => '<div class="subcard" style="padding:7px 10px;font-size:12px;"><strong class="mono">' + esc(h.slug || h.title) + '</strong>: ' + esc(h.snippet || '') + '</div>').join('')
+          : '<div class="muted">No hits found' + (GBRAIN_QUERY_RESULT.error ? (' (' + esc(GBRAIN_QUERY_RESULT.error) + ')') : '.') + '</div>')
+        + '</div>' : ''}
+    </div>
+
     \${renderSchedulerAndDigestCards()}
 
     <div class="section-title">
@@ -2742,6 +2769,43 @@ function renderLearningTab() {
         : '<div class="empty">No regeneration steering notes recorded yet. Click <strong>↻ Regenerate ▾</strong> on any reply, project push, or playbook draft to steer it and teach the system!</div>'}
     </div>
   \`;
+}
+
+async function syncGbrainNow() {
+  const btn = document.getElementById('btnSyncGbrain');
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing GBrain...'; }
+  try {
+    const r = await api('/api/dashboard/gbrain/sync', { method: 'POST', body: '{}' });
+    if (!r.ok) {
+      toast('GBrain sync failed: ' + (r.error || 'unknown'), 'err');
+    } else {
+      const s = r.result || {};
+      toast('GBrain synced: ' + (s.peopleSynced || 0) + ' people, ' + (s.projectsSynced || 0) + ' projects, ' + (s.postsSynced || 0) + ' posts, ' + (s.linksCreated || 0) + ' links');
+    }
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
+    if (btn) { btn.disabled = false; btn.textContent = 'Sync GBrain Now'; }
+  }
+}
+
+async function runGbrainQuery() {
+  const input = document.getElementById('gbrainQueryIn');
+  const question = input ? input.value.trim() : '';
+  if (!question) return toast('Enter a memory search query first', 'err');
+  const btn = document.getElementById('btnQueryGbrain');
+  if (btn) { btn.disabled = true; btn.textContent = 'Searching...'; }
+  try {
+    const r = await api('/api/dashboard/gbrain/query', {
+      method: 'POST',
+      body: JSON.stringify({ question, limit: 5 }),
+    });
+    GBRAIN_QUERY_RESULT = r;
+    renderCurrentTab();
+  } catch (err) {
+    toast(err.message, 'err');
+    if (btn) { btn.disabled = false; btn.textContent = 'Search Memory'; }
+  }
 }
 
 async function ingestCorpus(handle, corpusRole, backfillMode, maxPosts) {

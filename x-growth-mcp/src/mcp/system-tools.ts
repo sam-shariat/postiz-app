@@ -27,6 +27,7 @@ import {
 } from '../system/dispatcher.js';
 import {
   discoverOutboundOpportunities,
+  generateThreeReplyOptions,
   scanInboundInteractions,
 } from '../system/engagement.js';
 import {
@@ -59,6 +60,7 @@ import { syncWorkspaceVectorsFromSqlite, type PgVectorStore } from '../system/ve
 import { embedTextsWithVertex, resolveVertexConfig } from '../system/vertex.js';
 import {
   buildAutonomyReadinessReport,
+  hasRegenerationSteering,
   VALID_SKIP_REASON_CODES,
 } from '../system/learning.js';
 import type { SkipReasonCode } from '../system/db.js';
@@ -84,6 +86,7 @@ import {
 } from '../system/context-reader.js';
 import {
   enrichAuthorProfileViaBrowser,
+  fetchThreadPeerRepliesViaBrowser,
   getBrowserLikeSafetyStatus,
   likePostViaBrowser,
 } from '../system/browser-harvester.js';
@@ -737,22 +740,126 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
   server.registerTool(
     'x_outbound_queue',
     {
-      title: 'View or Update the 100-Post Outbound Reply Queue',
+      title: 'View, Update, or Regenerate Inbound/Outbound Reply Queue',
       description:
-        'Lists queued outbound reply opportunities with their 3 suggestions (Insightful, Opinionated, Conversational), or updates an item\'s status (saved, copied, published, skipped, remind_later) / edited suggestion text. Replies are always published manually by the human.',
+        'Lists queued outbound reply opportunities with their 3 suggestions, updates an item\'s status/edited text, OR regenerates replies for ANY inbound/outbound conversation_id using your live dynamic reply rules, Author Profile Intel, GBrain Social Knowledge Graph, Thread Peer Replies, and optional Regenerate Config presets + custom priority note.',
       inputSchema: {
-        action: z.enum(['list', 'update']).optional().describe('Default: list'),
+        action: z.enum(['list', 'update', 'regenerate']).optional().describe('Default: list'),
         handle: z.string().optional(),
         status: CONV_STATUS_ENUM.optional(),
         limit: z.number().int().min(1).max(50).optional(),
-        conversation_id: z.string().optional().describe('Required when action="update"'),
+        conversation_id: z.string().optional().describe('Required when action="update" or action="regenerate"'),
         new_status: CONV_STATUS_ENUM.optional().describe('Required when action="update"'),
         edited_suggestion: z.string().optional().describe('Optional edited reply text (audited automatically)'),
         remind_at: z.string().optional(),
+        presets: z.array(z.string()).max(8).optional().describe('Optional Regenerate Config presets for action="regenerate"'),
+        custom_note: z.string().optional().describe('Optional priority custom note for action="regenerate" (overrides lower rules & saved to learning)'),
+        scan_thread: z.boolean().optional().describe('Optional: scan live thread peer replies via VM browser before regenerating'),
       },
     },
     async (args) => {
       try {
+        if (args.action === 'regenerate') {
+          if (!args.conversation_id) {
+            return fail('conversation_id is required when action="regenerate".');
+          }
+          const conv = deps.store.getConversation(args.conversation_id);
+          if (!conv) return fail(`Conversation not found: ${args.conversation_id}`);
+          const account = deps.store.getAccountById(conv.socialAccountId);
+          if (!account) return fail('Social account not found.');
+
+          let person = deps.store.getPerson(conv.authorHandle);
+          if (!person?.profileFetchedAt) {
+            const enriched = await enrichAuthorProfileViaBrowser({
+              store: deps.store,
+              authorHandle: conv.authorHandle,
+              sessionHandle: account.handle,
+            }).catch(() => ({ ok: false, cached: false, person }));
+            if (enriched.person) person = enriched.person;
+          }
+
+          let threadPeerReplies = deps.store.getThreadPeerReplies(conv.sourcePostId, 24);
+          if (args.scan_thread) {
+            const scan = await fetchThreadPeerRepliesViaBrowser({
+              store: deps.store,
+              postUrl: conv.originalPostUrl,
+              postId: conv.sourcePostId,
+              authorHandle: conv.authorHandle,
+              focalPostText: conv.originalPostText,
+              sessionHandle: account.handle,
+              forceRescan: true,
+            }).catch(() => ({ record: null }));
+            if (scan.record) threadPeerReplies = scan.record;
+          }
+
+          const turns = deps.store.listConversationTurns({ conversationId: conv.id, limit: 10 });
+          const steering = hasRegenerationSteering({ presets: args.presets, customNote: args.custom_note })
+            ? { presets: args.presets ?? [], customNote: args.custom_note?.trim() || undefined }
+            : null;
+
+          const options = await generateThreeReplyOptions({
+            tweet: {
+              id: conv.sourcePostId,
+              url: conv.originalPostUrl,
+              text: conv.originalPostText,
+              authorHandle: conv.authorHandle,
+              authorName: conv.authorHandle,
+              authorFollowers: conv.authorFollowers,
+              likes: 0,
+              reposts: 0,
+              replies: 0,
+              quotes: 0,
+              bookmarks: 0,
+              views: 0,
+              createdAt: conv.discoveredAt,
+              createdAtMs: Date.parse(conv.discoveredAt) || Date.now(),
+              isReply: conv.conversationType === 'inbound_reply',
+              isRetweet: false,
+              isQuote: false,
+              quotedText: null,
+              quotedAuthor: null,
+            },
+            account,
+            topic: conv.topic ?? 'Web3 & AI',
+            parentPostText: conv.parentPostText,
+            inboundCategory: conv.inboundCategory,
+            threadHistory: turns,
+            person,
+            threadPeerReplies,
+            store: deps.store,
+            steering,
+            geminiApiKey: deps.getGeminiApiKey(),
+            geminiJson: deps.geminiJson,
+          });
+
+          const steerRecorded = steering
+            ? deps.store.recordRegenerationSteer({
+                socialAccountId: account.id,
+                surface: 'reply',
+                targetId: conv.id,
+                presets: steering.presets,
+                customNote: steering.customNote,
+                targetSnippet: `@${conv.authorHandle}: ${conv.originalPostText}`,
+              })
+            : null;
+
+          const sug = deps.store.upsertReplySuggestion({
+            conversationId: conv.id,
+            socialAccountId: account.id,
+            suggestedText: options[0]?.text ?? '',
+            alternativeSuggestions: options,
+            status: 'pending',
+          });
+
+          const md = [
+            `## Regenerated Replies for \`${conv.id}\` (@${conv.authorHandle} → @${account.handle})`,
+            ...(steerRecorded ? [`- **Steered & saved to learning:** presets=[${steerRecorded.presets.join(', ')}]${steerRecorded.customNote ? ` · note="${steerRecorded.customNote}"` : ''}`] : []),
+            ...options.map((o, i) => `${i + 1}. **${o.style}**${o.groxScore !== undefined ? ` (Grox ${o.groxScore}/3)` : ''} (${o.charCount}c): ${o.text}`),
+          ].join('\n');
+
+          return ok(md, { conversationId: conv.id, suggestion: sug, steerRecorded, person });
+        }
+
         if (args.action === 'update') {
           if (!args.conversation_id || !args.new_status) {
             return fail('conversation_id and new_status are required when action="update".');

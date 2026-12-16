@@ -34,6 +34,9 @@ import {
 } from './profile.js';
 import { registerSocialSystemTools } from './system-tools.js';
 import { GrowthStore } from '../system/db.js';
+import { generateThreeReplyOptions } from '../system/engagement.js';
+import { formatGbrainMemoryPromptBlock, queryGbrainMemory } from '../system/gbrain.js';
+import { hasRegenerationSteering } from '../system/learning.js';
 import { PostizClient } from '../system/postiz.js';
 import { ApifyXDataProvider, type XDataProvider } from '../system/provider.js';
 import { GrowthTelegramBot } from '../system/telegram-bot.js';
@@ -607,10 +610,12 @@ Return STRICT JSON: { "variations": [ { "label": "...", "hookCode": "H28", "text
         post_url: z.string().optional().describe('X post URL or numeric tweet ID (e.g. "https://x.com/user/status/123...")'),
         post_text: z.string().optional().describe('Optional raw post text if URL is unavailable or user pasted text directly'),
         author_handle: z.string().optional().describe('Optional author handle when passing raw post_text without URL'),
-        use_gemini: z.boolean().optional().describe('Optional: also generate 3 server-side Gemini reply drafts'),
+        use_gemini: z.boolean().optional().describe('Optional: also generate 3 server-side reply drafts using full reply rules, Author Profile, and GBrain Memory'),
+        presets: z.array(z.string()).max(8).optional().describe('Optional Regenerate Config steering presets (e.g. shorter_punchier, more_optimistic, casual_human)'),
+        custom_note: z.string().optional().describe('Optional top-priority custom steering note (overrides lower rules and is saved to learning)'),
       },
     },
-    async ({ handle, post_url, post_text, author_handle, use_gemini }) => {
+    async ({ handle, post_url, post_text, author_handle, use_gemini, presets, custom_note }) => {
       try {
         if (!post_url?.trim() && !post_text?.trim()) {
           return toolError('Provide either post_url or post_text.');
@@ -679,16 +684,64 @@ Return STRICT JSON: { "variations": [ { "label": "...", "hookCode": "H28", "text
           },
         ];
 
+        const storeAccount = deps.store?.getAccountByHandle(cleanXHandle(handle)) ?? null;
+        const customPromptCfg = deps.store?.getCustomPromptConfig() ?? null;
+        const authorPerson = deps.store?.getPerson(targetTweet.authorHandle) ?? null;
+        const cachedPeers = deps.store?.getThreadPeerReplies(targetTweet.id, 24) ?? null;
+        const steering = hasRegenerationSteering({ presets, customNote: custom_note })
+          ? { presets: presets ?? [], customNote: custom_note?.trim() || undefined }
+          : null;
+
+        let gbrainMemoryText = '';
+        if (deps.store && process.env.GBRAIN_ENABLED !== '0') {
+          const gq = await queryGbrainMemory(
+            `${targetTweet.authorHandle} ${targetTweet.text.slice(0, 140)}`,
+            { limit: 3 },
+          ).catch(() => ({ ok: false, hits: [] }));
+          if (gq.ok && gq.hits.length > 0) {
+            gbrainMemoryText = formatGbrainMemoryPromptBlock(gq.hits);
+          }
+        }
+
         let geminiVariations:
           | Array<{ label: string; hookCode?: string; text: string; hookWordCount: number; charCount: number }>
           | undefined;
 
         if (use_gemini) {
           const geminiKey = deps.getGeminiApiKey();
-          if (!geminiKey) {
+          if (!geminiKey && !process.env.OPENROUTER_API_KEY?.trim()) {
             return toolError('use_gemini=true requested, but GEMINI_API_KEY is not configured.');
           }
-          const prompt = `
+          if (deps.store && storeAccount) {
+            const opts = await generateThreeReplyOptions({
+              tweet: targetTweet,
+              account: storeAccount,
+              topic: targetTweet.authorHandle,
+              person: authorPerson,
+              threadPeerReplies: cachedPeers,
+              store: deps.store,
+              steering,
+              geminiApiKey: geminiKey,
+              geminiJson: deps.geminiJson,
+            });
+            if (steering) {
+              deps.store.recordRegenerationSteer({
+                socialAccountId: storeAccount.id,
+                surface: 'reply',
+                targetId: targetTweet.id,
+                presets: steering.presets,
+                customNote: steering.customNote,
+                targetSnippet: `@${targetTweet.authorHandle}: ${targetTweet.text}`,
+              });
+            }
+            geminiVariations = opts.map((o) => ({
+              label: `${o.style}${typeof o.groxScore === 'number' ? ` (Grox ${o.groxScore}/3)` : ''}`,
+              text: o.text,
+              hookWordCount: countFirstLineWords(o.text),
+              charCount: o.charCount,
+            }));
+          } else {
+            const prompt = `
 Draft 3 distinct ${classification.recommendedAction === 'quote' ? 'QUOTE-POST' : 'REPLY'} options (<175 chars each) for ${profile.handle} responding to @${targetTweet.authorHandle}.
 Account voice: ${profile.voiceFingerprint.styleSummary}
 Target post:
@@ -699,11 +752,12 @@ Rules:
 ${HOST_WRITING_INSTRUCTIONS.map((r) => `- ${r}`).join('\n')}
 Return STRICT JSON: { "variations": [ { "label": "Number / Example", "text": "..." } ] }
 `.trim();
-          geminiVariations = await generateOptionalGeminiVariations({
-            geminiApiKey: geminiKey,
-            geminiJson: deps.geminiJson,
-            taskPrompt: prompt,
-          });
+            geminiVariations = await generateOptionalGeminiVariations({
+              geminiApiKey: geminiKey,
+              geminiJson: deps.geminiJson,
+              taskPrompt: prompt,
+            });
+          }
         }
 
         const mdParts = [
@@ -714,22 +768,45 @@ Return STRICT JSON: { "variations": [ { "label": "Number / Example", "text": "..
           ...(targetTweet.quotedText
             ? [`> *(Quoting @${targetTweet.quotedAuthor ?? 'unknown'}: ${targetTweet.quotedText})*`]
             : []),
+          ...(customPromptCfg?.replyExtraRules
+            ? ['', `### Active Dynamic Reply Rules (max ${customPromptCfg.maxReplyChars} chars)`, customPromptCfg.replyExtraRules]
+            : []),
+          ...(authorPerson && (authorPerson.bio || authorPerson.linkIntel || authorPerson.pinnedPostText)
+            ? [
+                '',
+                `### Author Profile Intel (@${authorPerson.handle})`,
+                ...(authorPerson.bio ? [`- **Bio:** ${authorPerson.bio}`] : []),
+                ...(authorPerson.linkIntel
+                  ? [`- **Link [${authorPerson.linkIntel.relationshipLabel}]:** ${authorPerson.linkIntel.finalUrl} — ${authorPerson.linkIntel.summary}`]
+                  : []),
+                ...(authorPerson.pinnedPostText ? [`- **Pinned Post:** "${authorPerson.pinnedPostText.slice(0, 220)}"`] : []),
+              ]
+            : []),
+          ...(gbrainMemoryText ? ['', '### GBrain Social Knowledge Graph Memory', gbrainMemoryText] : []),
+          ...(steering
+            ? [
+                '',
+                '### Priority User Steering',
+                ...(steering.presets?.length ? [`- **Presets:** ${steering.presets.join(', ')}`] : []),
+                ...(steering.customNote ? [`- **Custom Note:** ${steering.customNote}`] : []),
+              ]
+            : []),
           '',
           formatProfileBriefMarkdown(profile, fromCache),
           '',
-          '### 3 High-Signal Reply Frameworks (Strictly <175 chars, zero empty praise)',
+          '### 3 High-Signal Reply Frameworks',
           ...replyFrameworks.map((f) => `- **${f.slot}:** ${f.rule}`),
         ];
 
         if (geminiVariations && geminiVariations.length > 0) {
-          mdParts.push('', '### Pre-Drafted Options (Gemini)');
+          mdParts.push('', '### Pre-Drafted Options (Full Reply Engine + Rules + GBrain)');
           geminiVariations.forEach((v, i) => {
             mdParts.push(`**${i + 1}. ${v.label}** (${v.charCount}c)\n\`\`\`\n${v.text}\n\`\`\``);
           });
         } else {
           mdParts.push(
             '',
-            '*Next step for assistant:* Write 3 crisp options (<175 chars each) in this account\'s exact voice using the 3 frameworks above.',
+            `*Next step for assistant:* Write 3 crisp options (<= ${customPromptCfg?.maxReplyChars ?? 165} chars each) following the Active Dynamic Reply Rules, Author Profile Intel, and GBrain Memory above.`,
           );
         }
 
@@ -740,6 +817,10 @@ Return STRICT JSON: { "variations": [ { "label": "Number / Example", "text": "..
           fetchedViaApify,
           targetPost: toCompactPostSummary(targetTweet),
           voiceFingerprint: profile.voiceFingerprint,
+          replyExtraRules: customPromptCfg?.replyExtraRules ?? null,
+          maxReplyChars: customPromptCfg?.maxReplyChars ?? 165,
+          authorProfile: authorPerson,
+          gbrainMemory: gbrainMemoryText || null,
           replyFrameworks,
           ...(geminiVariations ? { variations: geminiVariations } : {}),
         });

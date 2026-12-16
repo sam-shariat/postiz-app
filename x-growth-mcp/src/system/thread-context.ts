@@ -154,7 +154,11 @@ export function analyzeThreadPeerReplies(params: {
   vibeSummary: ThreadVibeSummary;
 } {
   const focalAuthorLower = cleanXHandle(params.focalAuthorHandle).toLowerCase();
-  const ownSet = new Set((params.ownHandles ?? ['samywalters', 'setova_xyz']).map((h) => cleanXHandle(h).toLowerCase()));
+  const ownSet = new Set(
+    [...(params.ownHandles ?? ['samywalters', 'setova_xyz']), 'grok', 'chatgpt', 'perplexity_ai'].map((h) =>
+      cleanXHandle(h).toLowerCase(),
+    ),
+  );
   const maxTop = Math.min(8, Math.max(3, params.maxTopPeers ?? 5));
 
   // Identify peer reply IDs that the focal author directly replied back to!

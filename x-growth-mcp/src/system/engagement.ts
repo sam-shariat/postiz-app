@@ -451,9 +451,12 @@ export function extractPostArgument(
   );
   const compA = vsMatch?.[1]?.replace(/\.+$/, '').trim() ?? '';
   const compB = vsMatch?.[2]?.replace(/\.+$/, '').trim() ?? '';
+  const tinyCommon = /^(the|and|for|our|his|her|its|you|all|any|but|not|are|was|has|had|can|one|two|new|old|big|way|how|why|who|now|out|off|get|got|set|put|run|use|see|say|takes?)$/i;
   const comparison: [string, string] | null =
-    compA &&
-    compB &&
+    compA.length >= 3 &&
+    compB.length >= 3 &&
+    !tinyCommon.test(compA) &&
+    !tinyCommon.test(compB) &&
     !GENERIC_REPLY_STOPWORDS.has(compA.toLowerCase()) &&
     !GENERIC_REPLY_STOPWORDS.has(compB.toLowerCase())
       ? [compA, compB]

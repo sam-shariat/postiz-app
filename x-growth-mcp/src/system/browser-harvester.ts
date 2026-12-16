@@ -990,6 +990,139 @@ export async function fetchThreadPeerRepliesViaBrowser(params: {
           await drain();
         }
 
+        // X's 2026 x-web status pages SSR initial thread replies into the DOM without a TweetDetail XHR.
+        // Extract rendered peer reply cards from the DOM so page-1 human replies are always captured.
+        const domReplies = await page
+          .evaluate((focalAuthor: string) => {
+            const out: Array<{
+              id: string;
+              handle: string;
+              text: string;
+              likes: number;
+              replies: number;
+              followedByAuthor: boolean;
+            }> = [];
+            const links = Array.from(document.querySelectorAll('a[href*="/status/"]'));
+            const seen = new Set<string>();
+            const ordered: Array<{ id: string; handle: string; rawText: string }> = [];
+
+            for (const a of links) {
+              const href = a.getAttribute('href') || '';
+              const m = href.match(/^\/([A-Za-z0-9_]{1,30})\/status\/(\d{10,25})(?:$|[/?#])/);
+              if (!m) continue;
+              const handle = m[1]!;
+              const id = m[2]!;
+              if (seen.has(id)) continue;
+              const container =
+                a.closest('article, [role="article"], li, div[tabindex]') ||
+                a.parentElement?.parentElement?.parentElement;
+              const rawText = (container?.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!rawText || rawText.length < 15) continue;
+              seen.add(id);
+              ordered.push({ id, handle, rawText });
+            }
+
+            for (let i = 0; i < ordered.length; i++) {
+              const cur = ordered[i]!;
+              const next = ordered[i + 1];
+              const followedByAuthor = Boolean(
+                next && next.handle.toLowerCase() === focalAuthor.toLowerCase(),
+              );
+              // Strip leading "Display Name @handle 13h " header and trailing counters (" 1 2")
+              let body = cur.rawText;
+              const handleMarker = '@' + cur.handle;
+              const hIdx = body.toLowerCase().indexOf(handleMarker.toLowerCase());
+              if (hIdx !== -1) {
+                body = body.slice(hIdx + handleMarker.length).trim();
+                body = body.replace(/^(?:·\s*)?(?:\d+\s*[smhd]|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+(?:,\s*\d{4})?)\s+/i, '');
+              }
+              body = body.replace(/^Replying to\s+(?:@[A-Za-z0-9_]+\s*(?:and\s+)?)+/i, '').trim();
+
+              let likes = 0;
+              let replies = 0;
+              const trailingNums = body.match(/(?:\s+(\d+(?:\.\d+)?[KkMm]?)){1,4}\s*$/);
+              if (trailingNums) {
+                const nums = trailingNums[0]
+                  .trim()
+                  .split(/\s+/)
+                  .map((n) => {
+                    const low = n.toLowerCase();
+                    if (low.endsWith('k')) return Math.round(parseFloat(low) * 1000);
+                    if (low.endsWith('m')) return Math.round(parseFloat(low) * 1_000_000);
+                    return parseInt(low, 10) || 0;
+                  });
+                if (nums.length >= 2) {
+                  replies = nums[0] ?? 0;
+                  likes = nums[nums.length - 1] ?? 0;
+                } else if (nums.length === 1) {
+                  likes = nums[0] ?? 0;
+                }
+                body = body.slice(0, body.length - trailingNums[0].length).trim();
+              }
+              if (body.length < 4) continue;
+              out.push({ id: cur.id, handle: cur.handle, text: body, likes, replies, followedByAuthor });
+            }
+            return out;
+          }, cleanAuthor)
+          .catch(() => []);
+
+        for (const d of domReplies) {
+          if (!collected.has(d.id)) {
+            collected.set(d.id, {
+              id: d.id,
+              url: `https://x.com/${d.handle}/status/${d.id}`,
+              text: d.text,
+              createdAt: '',
+              createdAtMs: 0,
+              authorHandle: d.handle,
+              authorName: d.handle,
+              authorFollowers: 0,
+              likes: d.likes,
+              replies: d.replies,
+              reposts: 0,
+              quotes: 0,
+              bookmarks: 0,
+              views: 0,
+              isReply: d.id !== cleanPostId,
+              isRetweet: false,
+              isQuote: false,
+              quotedText: null,
+              quotedAuthor: null,
+              inReplyToHandle: d.id !== cleanPostId ? cleanAuthor : null,
+              inReplyToId: d.id !== cleanPostId ? cleanPostId : null,
+            });
+          }
+          // If the very next card in DOM is the focal author, link synthetic author reply-back signal
+          if (d.followedByAuthor && d.id !== cleanPostId && d.handle.toLowerCase() !== cleanAuthor.toLowerCase()) {
+            const synthId = `author_reply_to_${d.id}`;
+            if (!collected.has(synthId)) {
+              collected.set(synthId, {
+                id: synthId,
+                url: targetUrl,
+                text: '',
+                createdAt: '',
+                createdAtMs: 0,
+                authorHandle: cleanAuthor,
+                authorName: cleanAuthor,
+                authorFollowers: 0,
+                likes: 0,
+                replies: 0,
+                reposts: 0,
+                quotes: 0,
+                bookmarks: 0,
+                views: 0,
+                isReply: true,
+                isRetweet: false,
+                isQuote: false,
+                quotedText: null,
+                quotedAuthor: null,
+                inReplyToHandle: d.handle,
+                inReplyToId: d.id,
+              });
+            }
+          }
+        }
+
         const ownHandles = params.store.listAccounts().map((a) => a.handle);
         const analysis = analyzeThreadPeerReplies({
           rawTweets: [...collected.values()],

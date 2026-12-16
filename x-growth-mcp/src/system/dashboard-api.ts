@@ -47,8 +47,11 @@ import { syncWorkspaceVectorsFromSqlite } from './vectors.js';
 import { resolveVertexConfig } from './vertex.js';
 import {
   buildAutonomyReadinessReport,
+  hasRegenerationSteering,
+  REGENERATE_PRESETS,
   SKIP_REASON_LABELS,
   VALID_SKIP_REASON_CODES,
+  type RegenerationSteeringInput,
 } from './learning.js';
 import {
   approveAndQueueDispatch,
@@ -462,6 +465,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     learning: {
       ...learning,
       reasonLabels: SKIP_REASON_LABELS,
+      regeneratePresets: REGENERATE_PRESETS,
     },
     corpus: {
       countsByHandle: corpusCounts,
@@ -489,6 +493,19 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, ex
 
 function asObj(val: unknown): Record<string, unknown> {
   return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : {};
+}
+
+function parseSteeringFromBody(body: Record<string, unknown>): RegenerationSteeringInput | null {
+  const presets = Array.isArray(body.presets)
+    ? body.presets.map((p) => String(p).trim()).filter(Boolean).slice(0, 8)
+    : [];
+  const customNote =
+    typeof body.customNote === 'string' ? body.customNote.trim().slice(0, 500) : '';
+  const steering: RegenerationSteeringInput = {
+    presets,
+    customNote: customNote || undefined,
+  };
+  return hasRegenerationSteering(steering) ? steering : null;
 }
 
 export async function handleDashboardApiRequest(params: {
@@ -825,6 +842,7 @@ export async function handleDashboardApiRequest(params: {
         });
         if (scan.record) threadPeerReplies = scan.record;
       }
+      const steering = parseSteeringFromBody(body);
       const options = await generateThreeReplyOptions({
         tweet: {
           id: conv.sourcePostId,
@@ -855,9 +873,20 @@ export async function handleDashboardApiRequest(params: {
         person,
         threadPeerReplies,
         store,
+        steering,
         geminiApiKey: deps.getGeminiApiKey?.() ?? '',
         geminiJson: deps.geminiJson,
       });
+      const steerRecorded = steering
+        ? store.recordRegenerationSteer({
+            socialAccountId: account.id,
+            surface: 'reply',
+            targetId: conv.id,
+            presets: steering.presets,
+            customNote: steering.customNote,
+            targetSnippet: `@${conv.authorHandle}: ${conv.originalPostText}`,
+          })
+        : null;
       const sug = store.upsertReplySuggestion({
         conversationId: conv.id,
         socialAccountId: account.id,
@@ -865,7 +894,7 @@ export async function handleDashboardApiRequest(params: {
         alternativeSuggestions: options,
         status: 'pending',
       });
-      sendJson(res, 200, { ok: true, suggestion: sug, threadPeerReplies });
+      sendJson(res, 200, { ok: true, suggestion: sug, threadPeerReplies, steerRecorded });
       return true;
     }
 
@@ -1400,6 +1429,7 @@ export async function handleDashboardApiRequest(params: {
         };
       const account =
         store.getAccountByHandle(ev.accountHandle) ?? store.listAccounts()[0]!;
+      const steering = parseSteeringFromBody(body);
       const draft = await generateBuildInPublicPost({
         repo,
         push: {
@@ -1416,15 +1446,26 @@ export async function handleDashboardApiRequest(params: {
         },
         account,
         store,
+        steering,
         geminiApiKey: deps.getGeminiApiKey?.() ?? '',
         geminiJson: deps.geminiJson,
       });
+      const steerRecorded = steering
+        ? store.recordRegenerationSteer({
+            socialAccountId: account.id,
+            surface: 'github',
+            targetId: ev.id,
+            presets: steering.presets,
+            customNote: steering.customNote,
+            targetSnippet: `${repo.projectName}: ${ev.commitMessages[0] ?? ev.branch}`,
+          })
+        : null;
       const updated = store.updateGitHubPushEvent(ev.id, {
         generatedPostText: draft.text,
         isMajor: true,
         status: 'draft_ready',
       });
-      sendJson(res, 200, { ok: true, event: updated, auditStatus: draft.auditStatus });
+      sendJson(res, 200, { ok: true, event: updated, auditStatus: draft.auditStatus, steerRecorded });
       return true;
     }
 
@@ -1588,15 +1629,33 @@ export async function handleDashboardApiRequest(params: {
       const handle = cleanXHandle(String(body.handle ?? pb.targetAccounts[0] ?? 'samywalters'));
       const account = store.getAccountByHandle(handle) ?? store.listAccounts()[0]!;
       const topic = typeof body.topic === 'string' ? body.topic.trim() : undefined;
+      const steering = parseSteeringFromBody(body);
       const options = await generatePlaybookPostOptions({
         store,
         playbook: pb,
         account,
         topic,
+        steering,
         geminiApiKey: deps.getGeminiApiKey?.() ?? '',
         geminiJson: deps.geminiJson,
       });
-      sendJson(res, 200, { ok: true, playbook: pb.name, account: `@${account.handle}`, options });
+      const steerRecorded = steering
+        ? store.recordRegenerationSteer({
+            socialAccountId: account.id,
+            surface: 'playbook',
+            targetId: pb.id,
+            presets: steering.presets,
+            customNote: steering.customNote,
+            targetSnippet: `${pb.name}: ${topic || pb.contentAngles[0] || ''}`,
+          })
+        : null;
+      sendJson(res, 200, {
+        ok: true,
+        playbook: pb.name,
+        account: `@${account.handle}`,
+        options,
+        steerRecorded,
+      });
       return true;
     }
 

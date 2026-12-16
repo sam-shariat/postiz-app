@@ -473,6 +473,10 @@ const DRAFT_STATE = {};
 const EXPANDED_POSTS = {};
 const SKIP_DRAWER_OPEN = {};
 const SKIP_REASON_SELECTED = {};
+const REGEN_DRAWER_OPEN = {};
+const REGEN_PRESETS_SELECTED = {};
+const REGEN_CUSTOM_NOTES = {};
+const REGEN_SCAN_THREAD = {};
 const POST_EDIT_OPEN = {};
 let SHOW_ADD_POST = false;
 let SHOW_NEW_CAMPAIGN = false;
@@ -484,6 +488,74 @@ function esc(v) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function getRegenPresetsForSurface(surface) {
+  const all = (STATE && STATE.learning && STATE.learning.regeneratePresets) || [];
+  return all.filter((p) => !p.surfaces || p.surfaces.indexOf(surface) !== -1);
+}
+
+function getSelectedRegenPresets(key) {
+  const map = REGEN_PRESETS_SELECTED[key] || {};
+  return Object.keys(map).filter((k) => !!map[k]);
+}
+
+function toggleRegenDrawer(key) {
+  REGEN_DRAWER_OPEN[key] = !REGEN_DRAWER_OPEN[key];
+  renderCurrentTab();
+}
+
+function toggleRegenPreset(key, presetKey) {
+  if (!REGEN_PRESETS_SELECTED[key]) REGEN_PRESETS_SELECTED[key] = {};
+  REGEN_PRESETS_SELECTED[key][presetKey] = !REGEN_PRESETS_SELECTED[key][presetKey];
+  renderCurrentTab();
+}
+
+function setRegenCustomNote(key, val) {
+  REGEN_CUSTOM_NOTES[key] = val;
+}
+
+function setRegenScanThread(key, checked) {
+  REGEN_SCAN_THREAD[key] = !!checked;
+}
+
+function clearRegenConfig(key) {
+  REGEN_PRESETS_SELECTED[key] = {};
+  REGEN_CUSTOM_NOTES[key] = '';
+  REGEN_DRAWER_OPEN[key] = false;
+}
+
+function renderRegenConfigDrawer(surface, id, submitFnName, quickFnCall) {
+  const key = surface + ':' + id;
+  if (!REGEN_DRAWER_OPEN[key]) return '';
+  const presets = getRegenPresetsForSurface(surface);
+  const selected = REGEN_PRESETS_SELECTED[key] || {};
+  const noteVal = REGEN_CUSTOM_NOTES[key] || '';
+  const scanChecked = !!REGEN_SCAN_THREAD[key];
+
+  const pillsHtml = presets.map((p) => {
+    const active = !!selected[p.key];
+    return '<button type="button" class="var-btn ' + (active ? 'active' : '') + '" title="' + esc(p.directive) + '" onclick="toggleRegenPreset(\\'' + esc(key) + '\\', \\'' + esc(p.key) + '\\')">' + esc(p.label) + '</button>';
+  }).join('');
+
+  const scanHtml = surface === 'reply'
+    ? '<label class="row muted" style="font-size:12px;margin-bottom:8px;"><input type="checkbox" ' + (scanChecked ? 'checked' : '') + ' onchange="setRegenScanThread(\\'' + esc(key) + '\\', this.checked)" /> Also scan live thread peer replies via VM browser</label>'
+    : '';
+
+  const btnId = 'regen-go-' + esc(surface) + '-' + esc(id);
+  return '<div class="subcard" style="margin-top:10px;border-color:rgba(96,165,250,.45);background:rgba(15,23,42,.55);">'
+    + '<div class="row between" style="margin-bottom:7px;">'
+    + '<strong style="font-size:12.2px;color:#93C5FD;">Regenerate Direction (Priority Override · Saved to Learning)</strong>'
+    + '<button type="button" class="xs ghost" onclick="toggleRegenDrawer(\\'' + esc(key) + '\\')">Close</button>'
+    + '</div>'
+    + '<div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">' + pillsHtml + '</div>'
+    + scanHtml
+    + '<div class="row" style="gap:8px;">'
+    + '<input type="text" id="regennote-' + esc(key) + '" value="' + esc(noteVal) + '" oninput="setRegenCustomNote(\\'' + esc(key) + '\\', this.value)" placeholder="Priority custom note (overrides other rules, e.g. focus on Base latency, keep under 110 chars)" style="flex:1;min-width:220px;" />'
+    + '<button type="button" class="sm primary" id="' + btnId + '" onclick="' + submitFnName + '(\\'' + esc(id) + '\\', false)">Regenerate with Direction</button>'
+    + '<button type="button" class="sm ghost" onclick="' + quickFnCall + '">Quick Regen</button>'
+    + '</div>'
+    + '</div>';
 }
 
 function fmtRel(iso) {
@@ -881,11 +953,13 @@ function renderConversationsTab(kind) {
             <div class="row">\${variantBtns}</div>
             <div class="row">
               <span class="char-counter \${chars > maxReply ? 'over' : ''}" id="cc-\${esc(c.id)}">\${chars}/\${maxReply} chars</span>
-              <button class="xs ghost" id="regen-scan-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', true)" title="Scan live human replies in this thread via VM Chromium and regenerate">Scan Thread + Regen</button>
-              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', false)">↻ Regenerate</button>
+              <button class="xs ghost" id="regen-scan-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', true, false)" title="Scan live human replies in this thread via VM Chromium and regenerate">Scan Thread + Regen</button>
+              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="toggleRegenDrawer('reply:\${esc(c.id)}')">↻ Regenerate ▾</button>
             </div>
           </div>
           <textarea id="ta-\${esc(c.id)}" oninput="onDraftEdit('\${esc(c.id)}', this.value, \${maxReply})">\${esc(draft.text)}</textarea>
+
+          \${renderRegenConfigDrawer('reply', c.id, 'submitRegenerateReplies', "regenerateReplies('" + esc(c.id) + "', false, false)")}
 
           <div class="row between" style="margin-top:9px;">
             <div class="row">
@@ -956,21 +1030,40 @@ function onDraftEdit(convId, val, maxChars = 165) {
   }
 }
 
-async function regenerateReplies(convId, scanThread) {
-  const btn = document.getElementById(scanThread ? 'regen-scan-' + convId : 'regen-' + convId);
+async function submitRegenerateReplies(convId) {
+  const key = 'reply:' + convId;
+  await regenerateReplies(convId, !!REGEN_SCAN_THREAD[key], true);
+}
+
+async function regenerateReplies(convId, scanThread, useSteering) {
+  const key = 'reply:' + convId;
+  const presets = useSteering ? getSelectedRegenPresets(key) : [];
+  const customNote = useSteering ? String(REGEN_CUSTOM_NOTES[key] || '').trim() : '';
+  const btn = document.getElementById(
+    useSteering ? ('regen-go-reply-' + convId) : (scanThread ? 'regen-scan-' + convId : 'regen-' + convId)
+  );
+  const origLabel = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = scanThread ? 'Scanning thread...' : 'Generating...'; }
   try {
     const res = await api('/api/dashboard/conversations/regenerate', {
       method: 'POST',
-      body: JSON.stringify({ conversationId: convId, scanThread: !!scanThread, forceRescan: !!scanThread }),
+      body: JSON.stringify({
+        conversationId: convId,
+        scanThread: !!scanThread,
+        forceRescan: !!scanThread,
+        presets,
+        customNote: customNote || undefined,
+      }),
     });
     DRAFT_STATE[convId] = { variantIdx: 0, text: res.suggestion.suggestedText };
+    if (useSteering) clearRegenConfig(key);
     const peerCnt = (res.threadPeerReplies && res.threadPeerReplies.peerReplies && res.threadPeerReplies.peerReplies.length) || 0;
-    toast(scanThread ? ('Scanned ' + peerCnt + ' human peer replies & regenerated') : 'Regenerated 3 optimistic technical replies');
+    const steeredMsg = (presets.length || customNote) ? ' (steered & saved to learning)' : '';
+    toast((scanThread ? ('Scanned ' + peerCnt + ' human peer replies & regenerated') : 'Regenerated 3 replies') + steeredMsg);
     await loadState();
   } catch (err) {
     toast(err.message, 'err');
-    if (btn) { btn.disabled = false; btn.textContent = scanThread ? 'Scan Thread + Regen' : '↻ Regenerate'; }
+    if (btn) { btn.disabled = false; btn.textContent = origLabel || (scanThread ? 'Scan Thread + Regen' : '↻ Regenerate ▾'); }
   }
 }
 
@@ -1458,8 +1551,10 @@ function renderPlaybooksTab() {
           \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}
         </select>
         <input type="text" id="pbGenTopic" placeholder="What are you shipping/sharing on \${esc(active.name)}? (leave blank for a fresh angle)" style="flex:1;min-width:260px;" />
-        <button class="sm primary" id="btnGenPb" onclick="generatePlaybookPosts('\${esc(active.id)}')">Draft 3 Posts</button>
+        <button class="sm ghost" onclick="toggleRegenDrawer('playbook:\${esc(active.id)}')">⚙ Direction\${(getSelectedRegenPresets('playbook:' + active.id).length || (REGEN_CUSTOM_NOTES['playbook:' + active.id] || '').trim()) ? ' (' + (getSelectedRegenPresets('playbook:' + active.id).length + ((REGEN_CUSTOM_NOTES['playbook:' + active.id] || '').trim() ? 1 : 0)) + ')' : ''} ▾</button>
+        <button class="sm primary" id="btnGenPb" onclick="generatePlaybookPosts('\${esc(active.id)}', true)">Draft 3 Posts</button>
       </div>
+      \${renderRegenConfigDrawer('playbook', active.id, 'submitGeneratePlaybookPosts', "generatePlaybookPosts('" + esc(active.id) + "', false)")}
     </div>
     \${draftsHtml}
 
@@ -1565,7 +1660,14 @@ async function syncPlaybookWatchlist(id) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
-async function generatePlaybookPosts(id) {
+async function submitGeneratePlaybookPosts(id) {
+  await generatePlaybookPosts(id, true);
+}
+
+async function generatePlaybookPosts(id, useSteering) {
+  const key = 'playbook:' + id;
+  const presets = useSteering !== false ? getSelectedRegenPresets(key) : [];
+  const customNote = useSteering !== false ? String(REGEN_CUSTOM_NOTES[key] || '').trim() : '';
   const btn = document.getElementById('btnGenPb');
   if (btn) { btn.disabled = true; btn.textContent = 'Drafting...'; }
   try {
@@ -1575,10 +1677,13 @@ async function generatePlaybookPosts(id) {
         id,
         handle: document.getElementById('pbGenAcct').value,
         topic: document.getElementById('pbGenTopic').value.trim(),
+        presets,
+        customNote: customNote || undefined,
       }),
     });
     PLAYBOOK_DRAFTS = r;
-    toast('Drafted ' + r.options.length + ' posts');
+    if (presets.length || customNote) clearRegenConfig(key);
+    toast('Drafted ' + r.options.length + ' posts' + ((presets.length || customNote) ? ' (steered & saved to learning)' : ''));
     renderCurrentTab();
   } catch (err) {
     toast(err.message, 'err');
@@ -1951,10 +2056,11 @@ function renderGitHubTab() {
                   <span class="pill \${ev.accountHandle === 'samywalters' ? 'lime' : 'ok'}">Build-in-Public Draft · @\${esc(ev.accountHandle)}</span>
                   <div class="row">
                     <span class="char-counter \${text.length > 280 ? 'over' : ''}" id="ghcc-\${esc(ev.id)}">\${text.length}/280</span>
-                    <button class="xs ghost" onclick="generateGitHubPost('\${esc(ev.id)}')">↻ Regenerate</button>
+                    <button class="xs ghost" onclick="toggleRegenDrawer('github:\${esc(ev.id)}')">↻ Regenerate ▾</button>
                   </div>
                 </div>
                 <textarea id="ghta-\${esc(ev.id)}" oninput="const c=document.getElementById('ghcc-\${esc(ev.id)}'); if(c){c.textContent=this.value.length+'/280'; c.className='char-counter'+(this.value.length>280?' over':'');}">\${esc(text)}</textarea>
+                \${renderRegenConfigDrawer('github', ev.id, 'submitGenerateGitHubPost', "generateGitHubPost('" + esc(ev.id) + "', false)")}
                 <div class="row between" style="margin-top:8px;">
                   <div class="row">
                     <button class="sm primary" onclick="copyGhDraft('\${esc(ev.id)}')">Copy Post</button>
@@ -1970,8 +2076,9 @@ function renderGitHubTab() {
               </div>
             \` : \`
               <div class="row" style="margin-top:8px;">
-                <button class="sm jade" onclick="generateGitHubPost('\${esc(ev.id)}')">Generate Post Anyway</button>
+                <button class="sm jade" onclick="toggleRegenDrawer('github:\${esc(ev.id)}')">Generate Post ▾</button>
               </div>
+              \${renderRegenConfigDrawer('github', ev.id, 'submitGenerateGitHubPost', "generateGitHubPost('" + esc(ev.id) + "', false)")}
             \`}
           </div>\`;
       }).join('')
@@ -2107,11 +2214,26 @@ async function scanGitHubNow(repoId) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
-async function generateGitHubPost(eventId) {
+async function submitGenerateGitHubPost(eventId) {
+  await generateGitHubPost(eventId, true);
+}
+
+async function generateGitHubPost(eventId, useSteering) {
+  const key = 'github:' + eventId;
+  const presets = useSteering ? getSelectedRegenPresets(key) : [];
+  const customNote = useSteering ? String(REGEN_CUSTOM_NOTES[key] || '').trim() : '';
   try {
     toast('Generating build-in-public post...');
-    await api('/api/dashboard/github/generate-post', { method: 'POST', body: JSON.stringify({ eventId }) });
-    toast('Generated post draft');
+    await api('/api/dashboard/github/generate-post', {
+      method: 'POST',
+      body: JSON.stringify({
+        eventId,
+        presets,
+        customNote: customNote || undefined,
+      }),
+    });
+    if (useSteering) clearRegenConfig(key);
+    toast('Generated post draft' + ((presets.length || customNote) ? ' (steered & saved to learning)' : ''));
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -2556,6 +2678,35 @@ function renderLearningTab() {
     <div class="grid2" style="margin-top:14px;">
       <div class="card"><div class="kpi-label" style="margin-bottom:10px;">Recent Skip Feedback &amp; Notes</div>\${recentSkipsHtml}</div>
       <div class="card"><div class="kpi-label" style="margin-bottom:10px;">Recent AI → Human Rewrites</div>\${recentEditsHtml}</div>
+    </div>
+
+    <div class="card" style="margin-top:14px;">
+      <div class="row between" style="margin-bottom:10px;">
+        <div>
+          <div class="kpi-label">Regeneration Steering &amp; Learned Directions (\${L.regenerationSteerCount || 0} logged)</div>
+          <div class="muted">Every preset or priority note you use when regenerating is stored here and automatically injected into future first drafts.</div>
+        </div>
+        <div class="row">
+          \${(L.steerPresetBreakdown || []).slice(0, 5).map((p) => '<span class="pill blue">' + esc(p.label) + ' ×' + p.count + '</span>').join('')}
+        </div>
+      </div>
+      \${(L.recentSteers && L.recentSteers.length)
+        ? L.recentSteers.map((st) => \`
+            <div class="subcard" style="margin-bottom:8px;">
+              <div class="row between" style="margin-bottom:4px;">
+                <div class="row">
+                  <span class="pill \${st.surface === 'reply' ? 'lime' : st.surface === 'github' ? 'purple' : 'blue'}">\${esc(st.surface)}</span>
+                  \${(st.presets || []).map((k) => {
+                    const def = (L.regeneratePresets || []).find((p) => p.key === k);
+                    return '<span class="pill">' + esc(def ? def.label : k) + '</span>';
+                  }).join('')}
+                </div>
+                <span class="muted">\${esc(fmtRel(st.createdAt))}</span>
+              </div>
+              \${st.customNote ? '<div style="font-size:13px;margin-top:3px;"><strong>Priority Note:</strong> "' + esc(st.customNote) + '"</div>' : ''}
+              \${st.targetSnippet ? '<div class="muted" style="margin-top:3px;font-size:12px;">On: ' + esc(st.targetSnippet.slice(0, 140)) + '</div>' : ''}
+            </div>\`).join('')
+        : '<div class="empty">No regeneration steering notes recorded yet. Click <strong>↻ Regenerate ▾</strong> on any reply, project push, or playbook draft to steer it and teach the system!</div>'}
     </div>
   \`;
 }

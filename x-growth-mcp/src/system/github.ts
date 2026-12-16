@@ -10,7 +10,11 @@ import type {
   GrowthStore,
   SocialAccountRecord,
 } from './db.js';
-import { buildLearningPromptBlock } from './learning.js';
+import {
+  buildLearningPromptBlock,
+  buildRegenerationSteeringPromptBlock,
+  type RegenerationSteeringInput,
+} from './learning.js';
 import {
   formatPlaybooksForPrompt,
   getActivePlaybooksForAccount,
@@ -191,6 +195,7 @@ export function buildGitHubPostPrompt(params: {
   push: GitHubPushSummary;
   account: SocialAccountRecord;
   store?: GrowthStore;
+  steering?: RegenerationSteeringInput | null;
 }): string {
   const vp = params.account.voiceProfile;
   const customCfg = params.store?.getCustomPromptConfig();
@@ -213,35 +218,39 @@ export function buildGitHubPostPrompt(params: {
     ? buildVoiceCloningRagBlock(params.store, params.account.handle, contextHint, 'post')
     : '';
   const learningBlock = params.store
-    ? buildLearningPromptBlock(params.store, params.account.id, contextHint)
+    ? buildLearningPromptBlock(params.store, params.account.id, contextHint, 'github')
     : '';
+  const steeringBlock = buildRegenerationSteeringPromptBlock(params.steering);
+  const steeringPrefix = steeringBlock ? `${steeringBlock}\n\n` : '';
 
   if (customCfg?.customGitHubPromptOverride?.trim()) {
-    return renderDynamicTemplate(customCfg.customGitHubPromptOverride.trim(), {
-      account_handle: `@${params.account.handle}`,
-      account_type: params.account.accountType,
-      project_name: params.repo.projectName,
-      project_url: params.repo.projectUrl ?? '',
-      branch: params.push.branch,
-      commit_count: String(params.push.commitCount),
-      files_changed: String(params.push.filesChanged),
-      additions: String(params.push.additions),
-      deletions: String(params.push.deletions),
-      areas: areaBuckets.join(', ') || 'core app',
-      commit_messages: params.push.commitMessages.slice(0, 8).map((m) => `- ${m.split('\n')[0]}`).join('\n'),
-      release_notes: params.push.releaseBody?.slice(0, 350) ?? '',
-      voice_role: vp.role,
-      voice_tone: vp.tone.join('; '),
-      vocab_rules: vp.vocabularyRules.join('; '),
-      voice_rag_block: voiceRagBlock,
-      learning_block: learningBlock,
-      playbook_block: playbookBlock,
-      post_extra_rules: customCfg.postExtraRules ?? '',
-    });
+    return (
+      steeringPrefix +
+      renderDynamicTemplate(customCfg.customGitHubPromptOverride.trim(), {
+        account_handle: `@${params.account.handle}`,
+        account_type: params.account.accountType,
+        project_name: params.repo.projectName,
+        project_url: params.repo.projectUrl ?? '',
+        branch: params.push.branch,
+        commit_count: String(params.push.commitCount),
+        files_changed: String(params.push.filesChanged),
+        additions: String(params.push.additions),
+        deletions: String(params.push.deletions),
+        areas: areaBuckets.join(', ') || 'core app',
+        commit_messages: params.push.commitMessages.slice(0, 8).map((m) => `- ${m.split('\n')[0]}`).join('\n'),
+        release_notes: params.push.releaseBody?.slice(0, 350) ?? '',
+        voice_role: vp.role,
+        voice_tone: vp.tone.join('; '),
+        vocab_rules: vp.vocabularyRules.join('; '),
+        voice_rag_block: voiceRagBlock,
+        learning_block: learningBlock,
+        playbook_block: playbookBlock,
+        post_extra_rules: customCfg.postExtraRules ?? '',
+      })
+    );
   }
 
-  return `
-You are writing ONE crisp, authentic build-in-public X post for @${params.account.handle} (${params.account.accountType} account) about a major code push just shipped for ${params.repo.projectName}.
+  return `${steeringPrefix}You are writing ONE crisp, authentic build-in-public X post for @${params.account.handle} (${params.account.accountType} account) about a major code push just shipped for ${params.repo.projectName}.
 
 ACCOUNT VOICE:
 - Role: ${vp.role}
@@ -300,6 +309,7 @@ export async function generateBuildInPublicPost(params: {
   push: GitHubPushSummary;
   account: SocialAccountRecord;
   store?: GrowthStore;
+  steering?: RegenerationSteeringInput | null;
   geminiApiKey?: string;
   openRouterApiKey?: string;
   geminiJson?: typeof callGeminiJson;
@@ -314,6 +324,7 @@ export async function generateBuildInPublicPost(params: {
         push: params.push,
         account: params.account,
         store: params.store,
+        steering: params.steering,
       });
       const parsed = await callRoutedLlmJson<{ text?: string; selfReplyNote?: string }>({
         role: 'draft',

@@ -479,6 +479,20 @@ export interface MediaAssetRecord {
   createdAt: string;
 }
 
+export type RegenerationSteerSurface = 'reply' | 'github' | 'playbook';
+
+export interface RegenerationSteerRecord {
+  id: string;
+  workspaceId: string;
+  socialAccountId: string;
+  surface: RegenerationSteerSurface;
+  targetId: string | null;
+  presets: string[];
+  customNote: string | null;
+  targetSnippet: string | null;
+  createdAt: string;
+}
+
 export interface RankingWeights {
   topicRelevance: number;
   conversationPotential: number;
@@ -1174,6 +1188,20 @@ export class GrowthStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_browser_likes_acct_created ON browser_likes(account_handle, status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS regeneration_steers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        surface TEXT NOT NULL CHECK(surface IN ('reply', 'github', 'playbook')),
+        target_id TEXT,
+        presets_json TEXT NOT NULL DEFAULT '[]',
+        custom_note TEXT,
+        target_snippet TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_regen_steers_acct_created ON regeneration_steers(social_account_id, created_at DESC);
     `);
 
     // Safe additive column migrations for existing SQLite volumes
@@ -4105,6 +4133,89 @@ export class GrowthStore {
       )
       .get(clean, sinceIso) as { c?: number } | undefined;
     return Number(row?.c) || 0;
+  }
+
+  recordRegenerationSteer(input: {
+    workspaceId?: string;
+    socialAccountId: string;
+    surface: RegenerationSteerSurface;
+    targetId?: string | null;
+    presets?: string[];
+    customNote?: string | null;
+    targetSnippet?: string | null;
+    createdAt?: string;
+  }): RegenerationSteerRecord {
+    const id = `steer_${crypto.randomBytes(8).toString('hex')}`;
+    const workspaceId = input.workspaceId ?? 'default';
+    const presets = Array.from(
+      new Set((input.presets ?? []).map((p) => String(p).trim()).filter(Boolean)),
+    ).slice(0, 8);
+    const customNote = input.customNote?.trim() ? input.customNote.trim().slice(0, 500) : null;
+    const targetSnippet = input.targetSnippet?.trim()
+      ? input.targetSnippet.replace(/\s+/g, ' ').trim().slice(0, 220)
+      : null;
+    const createdAt = input.createdAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO regeneration_steers (
+          id, workspace_id, social_account_id, surface, target_id, presets_json, custom_note, target_snippet, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        workspaceId,
+        input.socialAccountId,
+        input.surface,
+        input.targetId ?? null,
+        JSON.stringify(presets),
+        customNote,
+        targetSnippet,
+        createdAt,
+      );
+    return {
+      id,
+      workspaceId,
+      socialAccountId: input.socialAccountId,
+      surface: input.surface,
+      targetId: input.targetId ?? null,
+      presets,
+      customNote,
+      targetSnippet,
+      createdAt,
+    };
+  }
+
+  listRegenerationSteers(options?: {
+    socialAccountId?: string;
+    surface?: RegenerationSteerSurface;
+    limit?: number;
+  }): RegenerationSteerRecord[] {
+    const limit = Math.min(200, Math.max(1, options?.limit ?? 30));
+    const clauses: string[] = [];
+    const args: Array<string | number | null> = [];
+    if (options?.socialAccountId) {
+      clauses.push('social_account_id = ?');
+      args.push(options.socialAccountId);
+    }
+    if (options?.surface) {
+      clauses.push('surface = ?');
+      args.push(options.surface);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM regeneration_steers ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      workspaceId: String(row.workspace_id ?? 'default'),
+      socialAccountId: String(row.social_account_id),
+      surface: String(row.surface) as RegenerationSteerSurface,
+      targetId: row.target_id ? String(row.target_id) : null,
+      presets: safeJsonParse<string[]>(typeof row.presets_json === 'string' ? row.presets_json : null, []),
+      customNote: row.custom_note ? String(row.custom_note) : null,
+      targetSnippet: row.target_snippet ? String(row.target_snippet) : null,
+      createdAt: String(row.created_at),
+    }));
   }
 }
 

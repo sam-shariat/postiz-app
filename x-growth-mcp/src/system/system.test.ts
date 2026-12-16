@@ -10,6 +10,7 @@ import { createXGrowthHttpServer } from '../mcp/http.js';
 import { createXGrowthMcpServer } from '../mcp/server.js';
 import { buildAnalyticsReport } from './analytics.js';
 import {
+  buildGitHubPostPrompt,
   evaluateMajorPush,
   parseGitHubRepoInput,
   pollGitHubRepoCommits,
@@ -48,9 +49,12 @@ import {
 import {
   buildAutonomyReadinessReport,
   buildLearningPromptBlock,
+  buildRegenerationSteeringPromptBlock,
   evaluateNegativeSkipPenalty,
+  REGENERATE_PRESETS,
 } from './learning.js';
 import {
+  buildPlaybookPostPrompt,
   generatePlaybookPostOptions,
   syncPlaybookWatchlistToAccounts,
 } from './playbooks.js';
@@ -3349,6 +3353,150 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
     } finally {
       if (prevLikeEnv === undefined) delete process.env.X_BROWSER_LIKE_ENABLED;
       else process.env.X_BROWSER_LIKE_ENABLED = prevLikeEnv;
+      store.close();
+    }
+  });
+
+  it('prepends priority regeneration steering to reply/github/playbook prompts and learns from past steers', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const samy = store.getAccountByHandle('samywalters')!;
+      assert.ok(REGENERATE_PRESETS.length >= 8);
+
+      const steering = {
+        presets: ['shorter_punchier', 'more_optimistic'],
+        customNote: 'Highlight Base sub-second finality and keep under 100 chars',
+      };
+      const block = buildRegenerationSteeringPromptBlock(steering);
+      assert.ok(block.includes('HIGHEST PRIORITY USER DIRECTION'));
+      assert.ok(block.includes('Highlight Base sub-second finality'));
+      assert.ok(block.includes('Shorter & punchier'));
+
+      // 1. Reply prompt starts with steering block
+      const tweet = makeTweet({
+        id: '99123456789',
+        authorHandle: 'jessepollak',
+        text: 'Base flashblocks just dropped confirmation latency to 200ms on mainnet.',
+      });
+      const replyPrompt = buildReplyGenerationPrompt({
+        tweet,
+        account: samy,
+        arg: extractPostArgument(tweet.text),
+        store,
+        steering,
+      });
+      assert.equal(replyPrompt.indexOf('HIGHEST PRIORITY USER DIRECTION') < 100, true);
+      assert.ok(replyPrompt.indexOf('HIGHEST PRIORITY USER DIRECTION') < replyPrompt.indexOf('ACCOUNT VOICE PROFILE'));
+
+      // 2. GitHub post prompt starts with steering block
+      const ghPrompt = buildGitHubPostPrompt({
+        repo: {
+          fullName: 'sam-shariat/postiz-app',
+          projectName: 'X Growth Engine',
+          projectUrl: 'https://xgrowth.ai-cdn.xyz',
+          branch: 'setova-social-hub',
+        },
+        push: {
+          repoFullName: 'sam-shariat/postiz-app',
+          branch: 'setova-social-hub',
+          headSha: 'abc12345',
+          compareUrl: null,
+          commitCount: 2,
+          filesChanged: 4,
+          additions: 120,
+          deletions: 12,
+          commitMessages: ['feat: add regenerate config priority steering'],
+          changedFiles: ['x-growth-mcp/src/system/learning.ts'],
+        },
+        account: samy,
+        store,
+        steering,
+      });
+      assert.equal(ghPrompt.indexOf('HIGHEST PRIORITY USER DIRECTION') < 100, true);
+
+      // 3. Playbook post prompt starts with steering block
+      const pb = store.listPlaybooks()[0]!;
+      const pbPrompt = buildPlaybookPostPrompt({
+        playbook: pb,
+        account: samy,
+        topic: 'Shipping Base smart wallet tools',
+        store,
+        steering,
+      });
+      assert.equal(pbPrompt.indexOf('HIGHEST PRIORITY USER DIRECTION') < 100, true);
+
+      // 4. HTTP /api/dashboard/conversations/regenerate persists steering & injects it into LLM prompt
+      const conv = store.upsertConversation({
+        socialAccountId: samy.id,
+        sourcePostId: tweet.id,
+        authorHandle: tweet.authorHandle,
+        originalPostUrl: tweet.url,
+        originalPostText: tweet.text,
+        conversationType: 'outbound',
+        topic: 'Base builders',
+        relevanceScore: 88,
+      }).record;
+
+      let capturedPrompt = '';
+      const server = createXGrowthHttpServer({
+        apiKey: 'steer-test-key',
+        deps: {
+          store,
+          getApifyToken: () => 'test-apify',
+          getGeminiApiKey: () => 'test-gemini-key',
+          geminiJson: (async (_apiKey: string, prompt: string) => {
+            capturedPrompt = prompt;
+            return {
+              options: [
+                { style: 'insightful', text: '200ms Base flashblocks make onchain UX feel instant for builders' },
+                { style: 'opinionated', text: 'sub-second Base finality removes the last UX excuse for consumer apps' },
+                { style: 'conversational', text: 'huge unlock on Base flashblocks, how is RPC indexing keeping up at 200ms?' },
+              ],
+            };
+          }) as unknown as typeof import('../draft.js').callGeminiJson,
+        },
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const { port } = server.address() as AddressInfo;
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/dashboard/conversations/regenerate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer steer-test-key',
+          },
+          body: JSON.stringify({
+            conversationId: conv.id,
+            presets: ['shorter_punchier', 'more_optimistic'],
+            customNote: 'mention Base 200ms finality and keep super short',
+          }),
+        });
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          ok: boolean;
+          steerRecorded: { id: string; presets: string[]; customNote: string } | null;
+          suggestion: { suggestedText: string };
+        };
+        assert.equal(body.ok, true);
+        assert.ok(body.steerRecorded);
+        assert.deepEqual(body.steerRecorded.presets, ['shorter_punchier', 'more_optimistic']);
+        assert.ok(capturedPrompt.includes('HIGHEST PRIORITY USER DIRECTION'));
+        assert.ok(capturedPrompt.includes('mention Base 200ms finality'));
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+
+      // 5. Future learning block & AutonomyReadinessReport automatically include recorded steer!
+      const learnedBlock = buildLearningPromptBlock(store, samy.id, 'Base flashblocks latency', 'reply');
+      assert.ok(learnedBlock.includes('User regeneration steering patterns'));
+      assert.ok(learnedBlock.includes('Shorter & punchier (1x)'));
+      assert.ok(learnedBlock.includes('mention Base 200ms finality'));
+
+      const readiness = buildAutonomyReadinessReport(store, 'samywalters');
+      assert.equal(readiness.regenerationSteerCount, 1);
+      assert.equal(readiness.recentSteers.length, 1);
+      assert.equal(readiness.steerPresetBreakdown[0]?.count, 1);
+    } finally {
       store.close();
     }
   });

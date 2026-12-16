@@ -44,7 +44,13 @@ import {
 } from './crm.js';
 import type { XDataProvider } from './provider.js';
 import { buildVoiceCloningRagBlock, resolveVoiceStyleSettings } from './corpus.js';
-import { buildLearningPromptBlock, evaluateNegativeSkipPenalty } from './learning.js';
+import {
+  buildLearningPromptBlock,
+  buildRegenerationSteeringPromptBlock,
+  evaluateNegativeSkipPenalty,
+  hasRegenerationSteering,
+  type RegenerationSteeringInput,
+} from './learning.js';
 import {
   formatPlaybooksForPrompt,
   getActivePlaybooksForAccount,
@@ -723,6 +729,7 @@ export function buildReplyGenerationPrompt(params: {
   threadPeerReplies?: ThreadPeerRepliesRecord | null;
   store?: GrowthStore;
   retryFeedback?: string;
+  steering?: RegenerationSteeringInput | null;
 }): string {
   const vp = params.account.voiceProfile;
   const styleCfg = resolveVoiceStyleSettings(params.account.accountType, vp.styleSettings);
@@ -773,41 +780,45 @@ export function buildReplyGenerationPrompt(params: {
     ? buildVoiceCloningRagBlock(params.store, params.account.handle, `${params.tweet.text} ${params.parentPostText ?? ''}`, 'reply')
     : '';
   const learningBlock = params.store
-    ? buildLearningPromptBlock(params.store, params.account.id, params.tweet.text)
+    ? buildLearningPromptBlock(params.store, params.account.id, params.tweet.text, 'reply')
     : '';
   const peerRepliesBlock = buildPeerRepliesPromptBlock(params.threadPeerReplies);
+  const steeringBlock = buildRegenerationSteeringPromptBlock(params.steering);
+  const steeringPrefix = steeringBlock ? `${steeringBlock}\n\n` : '';
 
   if (customCfg?.customReplyPromptOverride?.trim()) {
-    return renderDynamicTemplate(customCfg.customReplyPromptOverride.trim(), {
-      account_handle: `@${params.account.handle}`,
-      account_type: params.account.accountType,
-      voice_role: vp.role,
-      voice_tone: vp.tone.join('; '),
-      vocab_rules: vp.vocabularyRules.join('; '),
-      topics_to_avoid: vp.topicsToAvoid.join('; '),
-      product_block: productBlock,
-      pattern_block: corpus.promptGuidelines,
-      voice_rag_block: voiceRagBlock,
-      learning_block: learningBlock,
-      playbook_block: playbooksBlock,
-      extra_rules: customCfg.replyExtraRules,
-      crm_block: crmBlock,
-      thread_block: threadBlock,
-      linked_block: linkedBlock,
-      parent_post: params.parentPostText ?? '',
-      author_handle: `@${params.tweet.authorHandle}`,
-      target_post: params.tweet.text,
-      core_claim: params.arg.coreClaim,
-      entities: params.arg.entities.join(', '),
-      question: params.arg.question ?? 'none',
-      stance: params.arg.stance,
-      max_chars: String(maxReplyChars),
-      retry_feedback: params.retryFeedback ?? '',
-    });
+    return (
+      steeringPrefix +
+      renderDynamicTemplate(customCfg.customReplyPromptOverride.trim(), {
+        account_handle: `@${params.account.handle}`,
+        account_type: params.account.accountType,
+        voice_role: vp.role,
+        voice_tone: vp.tone.join('; '),
+        vocab_rules: vp.vocabularyRules.join('; '),
+        topics_to_avoid: vp.topicsToAvoid.join('; '),
+        product_block: productBlock,
+        pattern_block: corpus.promptGuidelines,
+        voice_rag_block: voiceRagBlock,
+        learning_block: learningBlock,
+        playbook_block: playbooksBlock,
+        extra_rules: customCfg.replyExtraRules,
+        crm_block: crmBlock,
+        thread_block: threadBlock,
+        linked_block: linkedBlock,
+        parent_post: params.parentPostText ?? '',
+        author_handle: `@${params.tweet.authorHandle}`,
+        target_post: params.tweet.text,
+        core_claim: params.arg.coreClaim,
+        entities: params.arg.entities.join(', '),
+        question: params.arg.question ?? 'none',
+        stance: params.arg.stance,
+        max_chars: String(maxReplyChars),
+        retry_feedback: params.retryFeedback ?? '',
+      })
+    );
   }
 
-  return `
-You are drafting 3 distinct, natural X replies for @${params.account.handle} (${params.account.accountType} account).
+  return `${steeringPrefix}You are drafting 3 distinct, natural X replies for @${params.account.handle} (${params.account.accountType} account).
 
 ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
 - Role: ${vp.role}
@@ -867,6 +878,7 @@ export async function generateThreeReplyOptions(params: {
   linkedContext?: LinkedPageContext | null;
   threadPeerReplies?: ThreadPeerRepliesRecord | null;
   store?: GrowthStore;
+  steering?: RegenerationSteeringInput | null;
   geminiApiKey?: string;
   openRouterApiKey?: string;
   draftModel?: string;
@@ -917,6 +929,7 @@ export async function generateThreeReplyOptions(params: {
       threadPeerReplies: params.threadPeerReplies,
       store: params.store,
       retryFeedback,
+      steering: params.steering,
     });
 
   const styles: SuggestionStyle[] = ['insightful', 'opinionated', 'conversational'];
@@ -947,7 +960,8 @@ export async function generateThreeReplyOptions(params: {
         priorTurns,
         specificity: spec,
       });
-      if (!spec.ok || grade.score < 2) {
+      const userSteered = hasRegenerationSteering(params.steering);
+      if ((!userSteered && (!spec.ok || grade.score < 2)) || (userSteered && grade.score < 1)) {
         rejections.push(`${style}: rejected (${grade.reason})`);
         return;
       }

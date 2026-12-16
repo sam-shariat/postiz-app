@@ -7,7 +7,11 @@ import type {
   GrowthStore,
   SocialAccountRecord,
 } from './db.js';
-import { buildLearningPromptBlock } from './learning.js';
+import {
+  buildLearningPromptBlock,
+  buildRegenerationSteeringPromptBlock,
+  type RegenerationSteeringInput,
+} from './learning.js';
 
 export interface PlaybookPostDraftOption {
   angle: string;
@@ -85,6 +89,7 @@ export function buildPlaybookPostPrompt(params: {
   account: SocialAccountRecord;
   topic?: string;
   store?: GrowthStore;
+  steering?: RegenerationSteeringInput | null;
 }): string {
   const vp = params.account.voiceProfile;
   const customCfg = params.store?.getCustomPromptConfig();
@@ -97,8 +102,10 @@ export function buildPlaybookPostPrompt(params: {
     ? buildVoiceCloningRagBlock(params.store, params.account.handle, `${params.playbook.name} ${focusTopic}`, 'post')
     : '';
   const learningBlock = params.store
-    ? buildLearningPromptBlock(params.store, params.account.id, focusTopic)
+    ? buildLearningPromptBlock(params.store, params.account.id, focusTopic, 'playbook')
     : '';
+  const steeringBlock = buildRegenerationSteeringPromptBlock(params.steering);
+  const steeringPrefix = steeringBlock ? `${steeringBlock}\n\n` : '';
 
   const vars: Record<string, string> = {
     account_handle: `@${params.account.handle}`,
@@ -120,11 +127,10 @@ export function buildPlaybookPostPrompt(params: {
   };
 
   if (customCfg?.customPlaybookPromptOverride?.trim()) {
-    return renderDynamicTemplate(customCfg.customPlaybookPromptOverride.trim(), vars);
+    return steeringPrefix + renderDynamicTemplate(customCfg.customPlaybookPromptOverride.trim(), vars);
   }
 
-  return `
-You are drafting 3 authentic, high-signal X posts for ${vars.account_handle} (${vars.account_type}) using the "${vars.playbook_name}" community playbook.
+  return `${steeringPrefix}You are drafting 3 authentic, high-signal X posts for ${vars.account_handle} (${vars.account_type}) using the "${vars.playbook_name}" community playbook.
 
 ACCOUNT VOICE:
 - Role: ${vars.voice_role}
@@ -165,6 +171,7 @@ export async function generatePlaybookPostOptions(params: {
   playbook: EcosystemPlaybookRecord;
   account: SocialAccountRecord;
   topic?: string;
+  steering?: RegenerationSteeringInput | null;
   geminiApiKey?: string;
   openRouterApiKey?: string;
   geminiJson?: typeof callGeminiJson;
@@ -180,6 +187,7 @@ export async function generatePlaybookPostOptions(params: {
         account: params.account,
         topic: focus,
         store: params.store,
+        steering: params.steering,
       });
       const parsed = await callRoutedLlmJson<{
         options?: Array<{ angle?: string; text?: string; selfReplyNote?: string }>;

@@ -3285,7 +3285,17 @@ function renderDispatchOptimizerTab() {
               <div>\${esc(item.replyText.slice(0, 140))}</div>
               <div class="muted"><a href="\${esc(item.targetPostUrl)}" target="_blank" rel="noreferrer">Target post ↗</a>\${item.lastError ? ' · <span style="color:var(--red);">' + esc(item.lastError) + '</span>' : ''}</div>
             </td>
-            <td class="muted">\${esc(fmtDate(item.scheduledSendAt))}</td>
+            <td>
+              <div class="muted">\${esc(fmtDate(item.scheduledSendAt))} <span style="opacity:.75;">(\${esc(fmtRel(item.scheduledSendAt))})</span></div>
+              \${item.status === 'queued' ? \`
+                <div class="row" style="gap:4px;margin-top:5px;flex-wrap:wrap;">
+                  <input type="datetime-local" id="qtime-\${esc(item.id)}" value="\${esc(toLocalDatetimeInput(item.scheduledSendAt))}" style="font-size:11.5px;padding:3px 6px;" />
+                  <button class="xs primary" onclick="saveQueuePublishTime('\${esc(item.id)}')">Save</button>
+                  <button class="xs ghost" onclick="shiftQueuePublishTime('\${esc(item.id)}', 5)">+5m</button>
+                  <button class="xs ghost" onclick="shiftQueuePublishTime('\${esc(item.id)}', 30)">+30m</button>
+                  <button class="xs ghost" onclick="shiftQueuePublishTime('\${esc(item.id)}', 120)">+2h</button>
+                </div>\` : ''}
+            </td>
             <td><span class="pill \${item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'danger' : item.status === 'queued' ? 'lime' : 'warn'}">\${esc(item.status)}</span></td>
             <td>\${item.status === 'queued' ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>' : ''}</td>
           </tr>\`).join('')}

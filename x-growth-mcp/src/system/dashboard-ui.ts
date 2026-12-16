@@ -916,6 +916,20 @@ function renderConversationsTab(kind) {
           </div>
         </details>\`
       : '';
+    const authorIntelHtml = person && (person.bio || person.linkIntel || person.pinnedPostText)
+      ? '<details style="margin-top:7px;">'
+        + '<summary class="muted" style="cursor:pointer;font-size:11.5px;">Author Intel: '
+        + (person.linkIntel ? '<span class="pill blue" style="padding:1px 6px;font-size:10.5px;">' + esc(person.linkIntel.relationshipLabel) + '</span> ' : '')
+        + (person.bio ? esc(person.bio.slice(0, 90)) + (person.bio.length > 90 ? '…' : '') : 'Profile enriched')
+        + '</summary>'
+        + '<div class="subcard" style="margin-top:6px;padding:7px 10px;font-size:12px;display:grid;gap:4px;">'
+        + (person.bio ? '<div><strong>Bio:</strong> ' + esc(person.bio) + '</div>' : '')
+        + (person.linkIntel
+          ? '<div><strong>Link (' + esc(person.linkIntel.relationshipLabel) + '):</strong> <a href="' + esc(person.linkIntel.finalUrl) + '" target="_blank" rel="noreferrer">' + esc(person.linkIntel.finalUrl) + ' ↗</a> — ' + esc(person.linkIntel.summary.slice(0, 180)) + '</div>'
+          : (person.websiteUrl ? '<div><strong>Link:</strong> <a href="' + esc(person.websiteUrl) + '" target="_blank" rel="noreferrer">' + esc(person.websiteUrl) + ' ↗</a></div>' : ''))
+        + (person.pinnedPostText ? '<div><strong>Pinned Post:</strong> "' + esc(person.pinnedPostText.slice(0, 200)) + (person.pinnedPostText.length > 200 ? '…' : '') + '"</div>' : '')
+        + '</div></details>'
+      : '';
     const variantBtns = opts.map((o, idx) => {
       const grox = typeof o.groxScore === 'number' ? ' · ' + o.groxScore + '/3' : '';
       return \`<button class="var-btn \${draft.variantIdx === idx ? 'active' : ''}" onclick="selectVariant('\${esc(c.id)}', \${idx})">\${esc(styleLabels[o.style] || o.style)}\${esc(grox)}</button>\`;
@@ -946,6 +960,7 @@ function renderConversationsTab(kind) {
           \${isLongPost ? '<button class="expand-link" onclick="togglePostExpand(\\'' + esc(c.id) + '\\')">' + (isExpanded ? 'Show less ▲' : 'Show full post (' + c.originalPostText.length + ' chars) ▼') + '</button>' : ''}
           \${c.whyRelevant ? '<div class="why-line">' + esc(c.whyRelevant) + '</div>' : ''}
           \${peerVibeHtml}
+          \${authorIntelHtml}
         </div>
 
         <div class="reply-zone">
@@ -970,6 +985,7 @@ function renderConversationsTab(kind) {
             <div class="row">
               <button class="sm ghost" onclick="likeConvViaBrowser('\${esc(c.id)}')" title="\${esc(likeSafe.fullyEnabled ? 'Like post via VM browser' : (likeSafe.lockedReason || 'Disabled by default (Safety Lock)'))}" style="\${likeSafe.fullyEnabled ? '' : 'opacity:.6;'}">\${likeSafe.fullyEnabled ? '♡ Like' : '♡ Like (Locked)'}</button>
               <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Bookmark</button>
+              <button class="sm ghost" onclick="enrichCrmProfile('\${esc(c.authorHandle)}', true)" title="Fetch bio, website link intel, and pinned post via VM browser">\${person && person.profileFetchedAt ? '↻ Profile' : 'Enrich Profile'}</button>
               <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">Thread</button>
               <button class="sm danger" onclick="toggleSkipDrawer('\${esc(c.id)}')">Skip ▾</button>
             </div>
@@ -2317,8 +2333,11 @@ function renderCrmTab() {
     return \`
       <tr>
         <td>
-          <div><a href="https://x.com/\${esc(p.handle)}" target="_blank" rel="noreferrer"><strong>@\${esc(p.handle)}</strong></a></div>
-          <div class="muted">\${Number(p.followers || 0).toLocaleString()} followers</div>
+          <div><a href="https://x.com/\${esc(p.handle)}" target="_blank" rel="noreferrer"><strong>@\${esc(p.handle)}</strong></a>\${p.displayName ? ' <span class="muted">· ' + esc(p.displayName) + '</span>' : ''}</div>
+          <div class="muted">\${Number(p.followers || 0).toLocaleString()} followers\${p.location ? ' · ' + esc(p.location) : ''}</div>
+          \${p.bio ? '<div style="font-size:11.5px;color:var(--ink2);margin-top:3px;max-width:340px;">' + esc(p.bio.slice(0, 140)) + (p.bio.length > 140 ? '…' : '') + '</div>' : ''}
+          \${p.linkIntel ? '<div style="font-size:11.5px;margin-top:3px;"><span class="pill blue" style="padding:1px 6px;font-size:10px;">' + esc(p.linkIntel.relationshipLabel) + '</span> <a href="' + esc(p.linkIntel.finalUrl) + '" target="_blank" rel="noreferrer">' + esc(p.linkIntel.title.slice(0, 48)) + ' ↗</a></div>' : (p.websiteUrl ? '<div style="font-size:11.5px;margin-top:3px;"><a href="' + esc(p.websiteUrl) + '" target="_blank" rel="noreferrer">' + esc(p.websiteUrl) + ' ↗</a></div>' : '')}
+          \${p.pinnedPostText ? '<div class="muted" style="font-size:11px;margin-top:2px;max-width:340px;">📌 "' + esc(p.pinnedPostText.slice(0, 110)) + (p.pinnedPostText.length > 110 ? '…' : '') + '"</div>' : ''}
         </td>
         <td>
           <select onchange="updateCrmTier('\${esc(p.handle)}', this.value)" style="padding:4px 8px;font-size:12px;">
@@ -2338,6 +2357,7 @@ function renderCrmTab() {
           <div class="row">
             <input type="text" id="note-\${esc(p.handle)}" value="\${esc(p.notes)}" placeholder="Private note..." style="width:170px;padding:4px 8px;font-size:12px;" />
             <button class="xs ghost" onclick="saveCrmNote('\${esc(p.handle)}')">Save Note</button>
+            <button class="xs ghost" onclick="enrichCrmProfile('\${esc(p.handle)}', true)" title="Fetch bio, website link intel, and pinned post via VM browser">\${p.profileFetchedAt ? '↻ Profile' : 'Enrich'}</button>
             <button class="xs ghost" onclick="openThread('', '\${esc(p.handle)}')">Thread</button>
           </div>
         </td>
@@ -2351,6 +2371,19 @@ function renderCrmTab() {
         <tbody>\${rows}</tbody>
       </table>
     </div>\`;
+}
+
+async function enrichCrmProfile(handle, forceRefresh) {
+  toast('Enriching @' + handle + ' profile + bio link via VM browser...');
+  try {
+    const r = await api('/api/dashboard/crm/enrich-profile', {
+      method: 'POST',
+      body: JSON.stringify({ handle, forceRefresh: !!forceRefresh }),
+    });
+    const rel = r.person && r.person.linkIntel ? (' · ' + r.person.linkIntel.relationshipLabel) : '';
+    toast('Enriched @' + handle + (r.cached ? ' (cached)' : '') + rel);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function addCrmPerson() {

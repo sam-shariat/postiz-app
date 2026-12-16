@@ -1,6 +1,16 @@
 import fs from 'node:fs';
 import { cleanXHandle, type XTweet } from '../apify.js';
-import type { BrowserLikeRecord, GrowthStore, ThreadPeerRepliesRecord } from './db.js';
+import {
+  extractExternalUrlsFromTweet,
+  fetchAndClassifyAuthorLink,
+  normalizePublicWebsiteUrl,
+} from './context-reader.js';
+import type {
+  BrowserLikeRecord,
+  GrowthStore,
+  PersonRecord,
+  ThreadPeerRepliesRecord,
+} from './db.js';
 import { analyzeThreadPeerReplies } from './thread-context.js';
 
 // Single-flight mutex so timeline harvests, thread peer scans, and browser likes never run overlapping Chromium processes
@@ -1424,4 +1434,329 @@ export async function likePostViaBrowser(params: {
       await browser.close();
     }
   });
+}
+
+export interface ExtractedXProfile {
+  handle: string;
+  displayName: string;
+  bio: string;
+  websiteUrl: string | null;
+  bioLinks: string[];
+  location: string | null;
+  followers: number;
+  followingCount: number;
+  verified: boolean;
+  joinedAt: string | null;
+  pinnedPostId: string | null;
+}
+
+/**
+ * Pure parser for X's `UserByScreenName` GraphQL response (supports both legacy & 2026 schemas).
+ */
+export function extractUserProfileFromGraphQlPayload(
+  payload: unknown,
+  fallbackHandle: string,
+): ExtractedXProfile | null {
+  const root = payload as Record<string, unknown> | null;
+  const data = root?.data as Record<string, unknown> | undefined;
+  const userObj = (data?.user ?? data?.user_result_by_screen_name) as Record<string, unknown> | undefined;
+  const result = (userObj?.result ?? userObj) as Record<string, unknown> | undefined;
+  if (!result || typeof result !== 'object') return null;
+
+  const legacy = (result.legacy ?? {}) as Record<string, unknown>;
+  const core = (result.core ?? {}) as Record<string, unknown>;
+  const profileBio = (result.profile_bio ?? {}) as Record<string, unknown>;
+  const locObj = (result.location ?? {}) as Record<string, unknown>;
+  const relCounts = (result.relationship_counts ?? {}) as Record<string, unknown>;
+  const entities = (legacy.entities ?? {}) as Record<string, unknown>;
+
+  const handle = cleanXHandle(
+    String(core.screen_name ?? legacy.screen_name ?? fallbackHandle),
+  ).toLowerCase();
+  const displayName = String(core.name ?? legacy.name ?? '').trim();
+  const bio = String(legacy.description ?? profileBio.description ?? '').trim();
+
+  const urlEntities = ((entities.url as Record<string, unknown> | undefined)?.urls ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const descEntities = ((entities.description as Record<string, unknown> | undefined)?.urls ?? []) as Array<
+    Record<string, unknown>
+  >;
+
+  const websiteCandidate =
+    String(urlEntities[0]?.expanded_url ?? urlEntities[0]?.display_url ?? legacy.url ?? '').trim();
+  const websiteUrl =
+    websiteCandidate && !/^https?:\/\/t\.co\//i.test(websiteCandidate)
+      ? normalizePublicWebsiteUrl(websiteCandidate)
+      : null;
+
+  const bioLinksSet = new Set<string>();
+  for (const ent of descEntities) {
+    const exp = String(ent.expanded_url ?? ent.display_url ?? '').trim();
+    if (exp && !/^https?:\/\/t\.co\//i.test(exp)) {
+      const norm = normalizePublicWebsiteUrl(exp);
+      if (norm) bioLinksSet.add(norm);
+    }
+  }
+  for (const raw of extractExternalUrlsFromTweet(bio)) {
+    if (!/^https?:\/\/t\.co\//i.test(raw)) bioLinksSet.add(raw);
+  }
+
+  const locationRaw =
+    typeof legacy.location === 'string'
+      ? legacy.location
+      : typeof locObj.location === 'string'
+        ? locObj.location
+        : '';
+  const location = locationRaw.trim() || null;
+
+  const followers =
+    Number(legacy.followers_count ?? relCounts.followers ?? result.followers_count ?? 0) || 0;
+  const followingCount =
+    Number(legacy.friends_count ?? relCounts.following ?? result.friends_count ?? 0) || 0;
+  const verified = Boolean(result.is_blue_verified ?? legacy.verified);
+  const joinedAt = String(core.created_at ?? legacy.created_at ?? '').trim() || null;
+
+  const pinnedArr = Array.isArray(legacy.pinned_tweet_ids_str)
+    ? legacy.pinned_tweet_ids_str
+    : [];
+  const pinnedPostId = pinnedArr[0] ? String(pinnedArr[0]).trim() : null;
+
+  if (!displayName && !bio && followers === 0 && !websiteUrl && !pinnedPostId) {
+    return null;
+  }
+
+  return {
+    handle: handle || cleanXHandle(fallbackHandle).toLowerCase(),
+    displayName,
+    bio,
+    websiteUrl,
+    bioLinks: [...bioLinksSet].slice(0, 6),
+    location,
+    followers,
+    followingCount,
+    verified,
+    joinedAt,
+    pinnedPostId,
+  };
+}
+
+/**
+ * Enriches an X author's CRM record using our VM Chromium browser:
+ * - Captures bio, expanded website link, bio links, location, follower/following counts, and pinned post
+ * - Performs 1 SSRF-safe fetch of the author's primary bio/website link and classifies its relationship
+ * - Caches for 7 days (unless forceRefresh=true) so repeated replies are instant
+ */
+export async function enrichAuthorProfileViaBrowser(params: {
+  store: GrowthStore;
+  authorHandle: string;
+  sessionHandle?: string;
+  forceRefresh?: boolean;
+  maxAgeHours?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  cached: boolean;
+  person: PersonRecord | null;
+  error?: string;
+}> {
+  const cleanHandle = cleanXHandle(params.authorHandle).toLowerCase();
+  if (!cleanHandle) {
+    return { ok: false, cached: false, person: null, error: 'Invalid author handle.' };
+  }
+
+  const existing = params.store.getPerson(cleanHandle);
+  const maxAgeMs = (params.maxAgeHours ?? 168) * 3_600_000; // 7 days default
+  if (
+    !params.forceRefresh &&
+    existing?.profileFetchedAt &&
+    Date.now() - Date.parse(existing.profileFetchedAt) < maxAgeMs
+  ) {
+    return { ok: true, cached: true, person: existing };
+  }
+
+  const resolved = resolveAuthenticatedBrowserSession(params.store, params.sessionHandle ?? 'samywalters');
+  if (!resolved) {
+    return {
+      ok: false,
+      cached: false,
+      person: existing,
+      error: 'No verified VM X browser session configured.',
+    };
+  }
+
+  const profileUrl = `https://x.com/${cleanHandle}`;
+
+  const scraped = await withBrowserLock(async () => {
+    const { chromium } = await import('playwright-core');
+    const browser = await chromium.launch({
+      executablePath: resolveChromiumExecutablePath() ?? undefined,
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    });
+
+    let extractedProfile: ExtractedXProfile | null = null;
+    const capturedTweets = new Map<string, XTweet>();
+    const pendingParses: Promise<void>[] = [];
+
+    try {
+      const context = await browser.newContext({
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        viewport: { width: 1280, height: 900 },
+        locale: 'en-US',
+      });
+      await context.addCookies(resolved.session.cookies);
+      const page = await context.newPage();
+
+      page.on('response', (res) => {
+        const url = res.url();
+        if (!url.includes('/graphql/')) return;
+        const isUserOp = /\/UserByScreenName(?:\?|$)/i.test(url);
+        const isTimelineOp =
+          /\/(UserTweets|UserOriginalsTimeline|UserTweetsAndReplies|UserRepliesTimeline)(?:\?|$)/i.test(url);
+        if (!isUserOp && !isTimelineOp) return;
+        if (res.status() !== 200) return;
+
+        const p = Promise.race([
+          res.json(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
+        ])
+          .then((json) => {
+            if (!json) return;
+            if (isUserOp) {
+              const prof = extractUserProfileFromGraphQlPayload(json, cleanHandle);
+              if (prof) extractedProfile = prof;
+            }
+            if (isTimelineOp) {
+              for (const tw of extractTweetsFromGraphQlPayload(json)) {
+                capturedTweets.set(tw.id, tw);
+              }
+            }
+          })
+          .catch(() => {});
+        pendingParses.push(p);
+      });
+
+      await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await page.waitForTimeout(3_500);
+      await Promise.race([
+        Promise.allSettled(pendingParses),
+        new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+      ]);
+
+      // SSR DOM fallback for bio, link, location, displayName, and pinned tweet
+      const domData = await page
+        .evaluate(() => {
+          const getText = (sel: string) =>
+            (document.querySelector(sel)?.textContent ?? '').replace(/\s+/g, ' ').trim();
+
+          const bio = getText('[data-testid="UserDescription"]');
+          const location = getText('[data-testid="UserLocation"]');
+          const nameRaw = getText('[data-testid="UserName"]');
+          const displayName = nameRaw.split('@')[0]?.trim() || '';
+
+          const urlEl = document.querySelector('[data-testid="UserUrl"]') as HTMLAnchorElement | null;
+          const urlText = (urlEl?.textContent ?? '').trim();
+          const urlHref = urlEl?.getAttribute('href') ?? '';
+
+          // Detect pinned tweet from first article if labeled "Pinned"
+          let pinnedText = '';
+          let pinnedHref = '';
+          const articles = Array.from(document.querySelectorAll('article'));
+          for (const art of articles.slice(0, 3)) {
+            const ctx = (art.querySelector('[data-testid="socialContext"]')?.textContent ?? '').toLowerCase();
+            if (ctx.includes('pinned')) {
+              pinnedText = (art.querySelector('[data-testid="tweetText"]')?.textContent ?? '')
+                .replace(/\s+/g, ' ')
+                .trim();
+              const link = art.querySelector('a[href*="/status/"]') as HTMLAnchorElement | null;
+              pinnedHref = link?.getAttribute('href') ?? '';
+              break;
+            }
+          }
+
+          return { displayName, bio, location, urlText, urlHref, pinnedText, pinnedHref };
+        })
+        .catch(() => null);
+
+      return { extractedProfile, capturedTweets, domData };
+    } finally {
+      await browser.close();
+    }
+  });
+
+  const gql = scraped.extractedProfile as ExtractedXProfile | null;
+  const dom = scraped.domData;
+
+  const displayName = gql?.displayName || dom?.displayName || existing?.displayName || '';
+  const bio = gql?.bio || dom?.bio || existing?.bio || '';
+  const location = gql?.location || dom?.location || existing?.location || null;
+
+  let websiteUrl = gql?.websiteUrl ?? null;
+  if (!websiteUrl && dom?.urlText && !dom.urlText.startsWith('http://t.co') && !dom.urlText.startsWith('https://t.co')) {
+    websiteUrl = normalizePublicWebsiteUrl(dom.urlText);
+  }
+
+  const bioLinks = Array.from(
+    new Set([...(gql?.bioLinks ?? []), ...extractExternalUrlsFromTweet(bio)]),
+  ).filter((u) => !/^https?:\/\/t\.co\//i.test(u));
+
+  // Resolve pinned post text + URL from GraphQL captured tweets or DOM fallback
+  let pinnedPostId = gql?.pinnedPostId ?? null;
+  let pinnedPostText: string | null = null;
+  let pinnedPostUrl: string | null = null;
+
+  if (pinnedPostId) {
+    const matched = scraped.capturedTweets.get(pinnedPostId);
+    if (matched) {
+      pinnedPostText = matched.text.slice(0, 500);
+      pinnedPostUrl = matched.url;
+    } else {
+      pinnedPostUrl = `https://x.com/${cleanHandle}/status/${pinnedPostId}`;
+    }
+  }
+  if (!pinnedPostText && dom?.pinnedText) {
+    pinnedPostText = dom.pinnedText.slice(0, 500);
+    if (dom.pinnedHref) {
+      const m = dom.pinnedHref.match(/\/status\/(\d+)/);
+      if (m?.[1]) pinnedPostId = pinnedPostId ?? m[1];
+      pinnedPostUrl = dom.pinnedHref.startsWith('http')
+        ? dom.pinnedHref
+        : `https://x.com${dom.pinnedHref}`;
+    }
+  }
+
+  // Perform 1 fetch of the primary external link (profile website or first bio link) + classify relationship
+  const primaryLink = websiteUrl || bioLinks[0] || null;
+  let linkIntel = existing?.linkIntel ?? null;
+  if (primaryLink && (params.forceRefresh || !linkIntel || linkIntel.url !== primaryLink)) {
+    linkIntel = await fetchAndClassifyAuthorLink({
+      url: primaryLink,
+      authorHandle: cleanHandle,
+      authorDisplayName: displayName,
+      authorBio: bio,
+      fetchImpl: params.fetchImpl,
+    });
+  }
+
+  const saved = params.store.upsertPerson({
+    handle: cleanHandle,
+    displayName: displayName || undefined,
+    followers: gql?.followers,
+    followingCount: gql?.followingCount,
+    verified: gql?.verified,
+    bio,
+    websiteUrl: websiteUrl ?? existing?.websiteUrl ?? null,
+    bioLinks: bioLinks.length > 0 ? bioLinks : existing?.bioLinks,
+    location,
+    joinedAt: gql?.joinedAt ?? existing?.joinedAt ?? null,
+    pinnedPostId: pinnedPostId ?? existing?.pinnedPostId ?? null,
+    pinnedPostText: pinnedPostText ?? existing?.pinnedPostText ?? null,
+    pinnedPostUrl: pinnedPostUrl ?? existing?.pinnedPostUrl ?? null,
+    profileFetchedAt: new Date().toISOString(),
+    linkIntel,
+  });
+
+  return { ok: true, cached: false, person: saved };
 }

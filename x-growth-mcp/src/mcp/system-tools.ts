@@ -74,6 +74,11 @@ import {
   sendWeeklySelfTuningDigest,
 } from '../system/digest.js';
 import {
+  classifyProfileLinkRelationship,
+  fetchWebsiteData,
+} from '../system/context-reader.js';
+import {
+  enrichAuthorProfileViaBrowser,
   getBrowserLikeSafetyStatus,
   likePostViaBrowser,
 } from '../system/browser-harvester.js';
@@ -2178,6 +2183,100 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           );
         }
         return ok(res.message, res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_fetch_website_data',
+    {
+      title: 'Fetch Website Data & Classify Profile Link Relationship',
+      description:
+        'SSRF-safe tool that fetches readable metadata (title, description, headline, excerpt) from any public website URL. If author_handle or author_bio is provided, also classifies the link relationship (built_project, founder_company, personal_site, social_profile, github_profile, newsletter_blog, community_link, or other).',
+      inputSchema: {
+        url: z.string().min(3).describe('Public website URL or domain (e.g. https://basetree.app or basetree.app)'),
+        author_handle: z.string().optional().describe('Optional X handle to classify how this link relates to the author'),
+        author_display_name: z.string().optional().describe('Optional X display name'),
+        author_bio: z.string().optional().describe('Optional X bio text to classify builder/founder/personal/social relationship'),
+      },
+    },
+    async (args) => {
+      try {
+        const site = await fetchWebsiteData(args.url);
+        const relationship = args.author_handle
+          ? classifyProfileLinkRelationship({
+              url: args.url,
+              finalUrl: site.finalUrl,
+              siteData: site.ok ? site : null,
+              authorHandle: args.author_handle,
+              authorDisplayName: args.author_display_name,
+              authorBio: args.author_bio,
+            })
+          : null;
+
+        const md = [
+          `## Website Data: ${site.finalUrl || args.url}`,
+          `- **Status:** ${site.ok ? 'OK' : `Failed (${site.error ?? 'unknown'})`}`,
+          ...(site.title ? [`- **Title:** ${site.title}`] : []),
+          ...(site.description ? [`- **Description:** ${site.description}`] : []),
+          ...(site.headline && site.headline !== site.title ? [`- **Headline:** ${site.headline}`] : []),
+          ...(relationship
+            ? [`- **Relationship to @${cleanXHandle(args.author_handle ?? '')}:** ${relationship.relationshipLabel} (${relationship.relationship}) — ${relationship.relationshipReason}`]
+            : []),
+          ...(site.excerpt ? [`\n**Excerpt:**\n${site.excerpt.slice(0, 600)}`] : []),
+        ].join('\n');
+
+        return ok(md, { site, relationship });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_enrich_author_profile',
+    {
+      title: 'Enrich X Author Profile (Bio, Link Intel & Pinned Post) via VM Browser',
+      description:
+        'Uses the VM Chromium browser session to fetch an X author\'s bio, website link, bio links, location, follower/following counts, and pinned post, performs 1 SSRF-safe website fetch on their primary link with relationship classification, and saves everything into the Relationship CRM (`people`) for smarter reply context.',
+      inputSchema: {
+        handle: z.string().min(1).describe('X handle to enrich (e.g. jessepollak or @jessepollak)'),
+        force_refresh: z.boolean().optional().describe('Bypass the 7-day cache and re-scrape live via VM browser'),
+        session_handle: z.string().optional().describe('Connected VM browser session handle (default: samywalters)'),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await enrichAuthorProfileViaBrowser({
+          store: deps.store,
+          authorHandle: args.handle,
+          sessionHandle: args.session_handle ?? 'samywalters',
+          forceRefresh: args.force_refresh === true,
+        });
+        if (!res.ok || !res.person) {
+          return fail(res.error ?? 'Failed to enrich author profile.');
+        }
+        const p = res.person;
+        const md = [
+          `## Author Profile Enriched: @${p.handle}${res.cached ? ' (cached)' : ' (live VM browser)'}`,
+          `- **Name:** ${p.displayName || '—'} · **Followers:** ${p.followers.toLocaleString()} · **Following:** ${p.followingCount.toLocaleString()}${p.location ? ` · **Location:** ${p.location}` : ''}`,
+          `- **Bio:** ${p.bio || '—'}`,
+          ...(p.linkIntel
+            ? [
+                `- **Primary Link [${p.linkIntel.relationshipLabel}]:** ${p.linkIntel.finalUrl}`,
+                `  - **Site Summary:** ${p.linkIntel.summary}`,
+                `  - **Why:** ${p.linkIntel.relationshipReason}`,
+              ]
+            : p.websiteUrl
+              ? [`- **Primary Link:** ${p.websiteUrl}`]
+              : []),
+          ...(p.pinnedPostText
+            ? [`- **Pinned Post:** "${p.pinnedPostText.slice(0, 260)}"${p.pinnedPostUrl ? ` (${p.pinnedPostUrl})` : ''}`]
+            : []),
+        ].join('\n');
+        return ok(md, { cached: res.cached, person: p });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

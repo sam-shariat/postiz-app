@@ -57,10 +57,44 @@ export type SuggestionStyle = 'insightful' | 'opinionated' | 'conversational';
 
 export type WarmthTier = 'stranger' | 'engaged' | 'warm' | 'mutual' | 'advocate' | 'vip';
 
+export type PersonLinkRelationship =
+  | 'built_project'
+  | 'founder_company'
+  | 'personal_site'
+  | 'social_profile'
+  | 'github_profile'
+  | 'newsletter_blog'
+  | 'community_link'
+  | 'other';
+
+export interface PersonLinkIntel {
+  url: string;
+  finalUrl: string;
+  title: string;
+  description: string;
+  summary: string;
+  relationship: PersonLinkRelationship;
+  relationshipLabel: string;
+  relationshipReason: string;
+  fetchedAt: string;
+}
+
 export interface PersonRecord {
   handle: string;
   displayName: string;
   followers: number;
+  followingCount: number;
+  verified: boolean;
+  bio: string;
+  websiteUrl: string | null;
+  bioLinks: string[];
+  location: string | null;
+  joinedAt: string | null;
+  pinnedPostId: string | null;
+  pinnedPostText: string | null;
+  pinnedPostUrl: string | null;
+  profileFetchedAt: string | null;
+  linkIntel: PersonLinkIntel | null;
   isMutual: boolean;
   warmthTier: WarmthTier;
   ourRepliesCount: number;
@@ -1227,6 +1261,27 @@ export class GrowthStore {
     if (!campCols.some((c) => c.name === 'description')) {
       this.db.exec('ALTER TABLE campaigns ADD COLUMN description TEXT');
     }
+
+    const peopleCols = this.db
+      .prepare('PRAGMA table_info(people)')
+      .all() as Array<{ name?: string }>;
+    const addPeopleCol = (name: string, ddl: string) => {
+      if (!peopleCols.some((c) => c.name === name)) {
+        this.db.exec(`ALTER TABLE people ADD COLUMN ${name} ${ddl}`);
+      }
+    };
+    addPeopleCol('bio', "TEXT NOT NULL DEFAULT ''");
+    addPeopleCol('website_url', 'TEXT');
+    addPeopleCol('bio_links_json', "TEXT NOT NULL DEFAULT '[]'");
+    addPeopleCol('location', 'TEXT');
+    addPeopleCol('following_count', 'INTEGER NOT NULL DEFAULT 0');
+    addPeopleCol('verified', 'INTEGER NOT NULL DEFAULT 0');
+    addPeopleCol('joined_at', 'TEXT');
+    addPeopleCol('pinned_post_id', 'TEXT');
+    addPeopleCol('pinned_post_text', 'TEXT');
+    addPeopleCol('pinned_post_url', 'TEXT');
+    addPeopleCol('profile_fetched_at', 'TEXT');
+    addPeopleCol('link_intel_json', 'TEXT');
 
     // Seed X-native human reply examples if empty
     const exCount = this.db.prepare('SELECT COUNT(*) AS c FROM reply_style_examples').get() as { c?: number };
@@ -2448,6 +2503,20 @@ export class GrowthStore {
       handle: String(row.handle),
       displayName: String(row.display_name ?? ''),
       followers: Number(row.followers) || 0,
+      followingCount: Number(row.following_count) || 0,
+      verified: Boolean(row.verified),
+      bio: String(row.bio ?? ''),
+      websiteUrl: row.website_url ? String(row.website_url) : null,
+      bioLinks: safeJsonParse<string[]>(typeof row.bio_links_json === 'string' ? row.bio_links_json : '[]', []),
+      location: row.location ? String(row.location) : null,
+      joinedAt: row.joined_at ? String(row.joined_at) : null,
+      pinnedPostId: row.pinned_post_id ? String(row.pinned_post_id) : null,
+      pinnedPostText: row.pinned_post_text ? String(row.pinned_post_text) : null,
+      pinnedPostUrl: row.pinned_post_url ? String(row.pinned_post_url) : null,
+      profileFetchedAt: row.profile_fetched_at ? String(row.profile_fetched_at) : null,
+      linkIntel: row.link_intel_json
+        ? safeJsonParse<PersonLinkIntel | null>(String(row.link_intel_json), null)
+        : null,
       isMutual: Boolean(row.is_mutual),
       warmthTier: (row.warmth_tier as WarmthTier) ?? 'stranger',
       ourRepliesCount: Number(row.our_replies_count) || 0,
@@ -2491,6 +2560,18 @@ export class GrowthStore {
     handle: string;
     displayName?: string;
     followers?: number;
+    followingCount?: number;
+    verified?: boolean;
+    bio?: string;
+    websiteUrl?: string | null;
+    bioLinks?: string[];
+    location?: string | null;
+    joinedAt?: string | null;
+    pinnedPostId?: string | null;
+    pinnedPostText?: string | null;
+    pinnedPostUrl?: string | null;
+    profileFetchedAt?: string | null;
+    linkIntel?: PersonLinkIntel | null;
     isMutual?: boolean;
     warmthTier?: WarmthTier;
     ourRepliesCount?: number;
@@ -2505,10 +2586,28 @@ export class GrowthStore {
     const existing = this.getPerson(handle);
     const ts = nowIso();
 
-    const displayName = input.displayName !== undefined ? input.displayName : (existing?.displayName ?? '');
+    const displayName = input.displayName !== undefined && input.displayName !== ''
+      ? input.displayName
+      : (existing?.displayName ?? input.displayName ?? '');
     const followers = input.followers !== undefined && input.followers > 0
       ? input.followers
       : (existing?.followers ?? 0);
+    const followingCount = input.followingCount !== undefined && input.followingCount >= 0
+      ? input.followingCount
+      : (existing?.followingCount ?? 0);
+    const verified = input.verified !== undefined ? input.verified : (existing?.verified ?? false);
+    const bio = input.bio !== undefined ? input.bio : (existing?.bio ?? '');
+    const websiteUrl = input.websiteUrl !== undefined ? input.websiteUrl : (existing?.websiteUrl ?? null);
+    const bioLinks = input.bioLinks !== undefined
+      ? Array.from(new Set(input.bioLinks.map((u) => u.trim()).filter(Boolean))).slice(0, 6)
+      : (existing?.bioLinks ?? []);
+    const location = input.location !== undefined ? input.location : (existing?.location ?? null);
+    const joinedAt = input.joinedAt !== undefined ? input.joinedAt : (existing?.joinedAt ?? null);
+    const pinnedPostId = input.pinnedPostId !== undefined ? input.pinnedPostId : (existing?.pinnedPostId ?? null);
+    const pinnedPostText = input.pinnedPostText !== undefined ? input.pinnedPostText : (existing?.pinnedPostText ?? null);
+    const pinnedPostUrl = input.pinnedPostUrl !== undefined ? input.pinnedPostUrl : (existing?.pinnedPostUrl ?? null);
+    const profileFetchedAt = input.profileFetchedAt !== undefined ? input.profileFetchedAt : (existing?.profileFetchedAt ?? null);
+    const linkIntel = input.linkIntel !== undefined ? input.linkIntel : (existing?.linkIntel ?? null);
     const isMutual = input.isMutual !== undefined ? input.isMutual : (existing?.isMutual ?? false);
     const ourReplies = input.ourRepliesCount !== undefined ? input.ourRepliesCount : (existing?.ourRepliesCount ?? 0);
     const theirReplies =
@@ -2538,12 +2637,26 @@ export class GrowthStore {
     this.db
       .prepare(
         `INSERT INTO people
-         (handle, display_name, followers, is_mutual, warmth_tier, our_replies_count, their_replies_count,
+         (handle, display_name, followers, following_count, verified, bio, website_url, bio_links_json, location,
+          joined_at, pinned_post_id, pinned_post_text, pinned_post_url, profile_fetched_at, link_intel_json,
+          is_mutual, warmth_tier, our_replies_count, their_replies_count,
           reply_back_rate, topics_json, notes, last_interacted_at, cooldown_until, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(handle)
          DO UPDATE SET display_name = excluded.display_name,
                        followers = excluded.followers,
+                       following_count = excluded.following_count,
+                       verified = excluded.verified,
+                       bio = excluded.bio,
+                       website_url = excluded.website_url,
+                       bio_links_json = excluded.bio_links_json,
+                       location = excluded.location,
+                       joined_at = excluded.joined_at,
+                       pinned_post_id = excluded.pinned_post_id,
+                       pinned_post_text = excluded.pinned_post_text,
+                       pinned_post_url = excluded.pinned_post_url,
+                       profile_fetched_at = excluded.profile_fetched_at,
+                       link_intel_json = excluded.link_intel_json,
                        is_mutual = excluded.is_mutual,
                        warmth_tier = excluded.warmth_tier,
                        our_replies_count = excluded.our_replies_count,
@@ -2559,6 +2672,18 @@ export class GrowthStore {
         handle,
         displayName,
         followers,
+        followingCount,
+        verified ? 1 : 0,
+        bio,
+        websiteUrl,
+        JSON.stringify(bioLinks),
+        location,
+        joinedAt,
+        pinnedPostId,
+        pinnedPostText,
+        pinnedPostUrl,
+        profileFetchedAt,
+        linkIntel ? JSON.stringify(linkIntel) : null,
         isMutual ? 1 : 0,
         warmthTier,
         ourReplies,

@@ -19,6 +19,7 @@ import {
 import { harvestGoodXReplies } from './reply-patterns.js';
 import {
   extractTweetsFromGraphQlPayload,
+  extractUserProfileFromGraphQlPayload,
   getXBrowserSessionStatus,
   saveXBrowserSession,
 } from './browser-harvester.js';
@@ -80,9 +81,12 @@ import {
 } from './campaign.js';
 import {
   assertSafePublicUrl,
+  classifyProfileLinkRelationship,
   decideEngagementAction,
   extractExternalUrlsFromTweet,
+  fetchAndClassifyAuthorLink,
   fetchLinkedContext,
+  fetchWebsiteData,
 } from './context-reader.js';
 import {
   computeCrmPriorityBoost,
@@ -3496,6 +3500,129 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       assert.equal(readiness.regenerationSteerCount, 1);
       assert.equal(readiness.recentSteers.length, 1);
       assert.equal(readiness.steerPresetBreakdown[0]?.count, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('extracts X GraphQL profiles, fetches & classifies bio links, stores CRM intel, and injects into reply prompts', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      // 1. SSRF guard on fetchWebsiteData
+      const blocked = await fetchWebsiteData('http://127.0.0.1:8080/admin');
+      assert.equal(blocked.ok, false);
+      assert.ok(blocked.error?.includes('Blocked private/internal'));
+
+      // 2. Parse X UserByScreenName GraphQL payload
+      const parsed = extractUserProfileFromGraphQlPayload(
+        {
+          data: {
+            user: {
+              result: {
+                is_blue_verified: true,
+                legacy: {
+                  screen_name: 'alicebuilder',
+                  name: 'Alice Builder',
+                  description: 'Building @basetree — fast link hubs on Base. Prev infra eng.',
+                  location: 'San Francisco, CA',
+                  followers_count: 14200,
+                  friends_count: 420,
+                  pinned_tweet_ids_str: ['213300999888'],
+                  entities: {
+                    url: {
+                      urls: [{ expanded_url: 'https://basetree.app', display_url: 'basetree.app' }],
+                    },
+                    description: { urls: [] },
+                  },
+                },
+              },
+            },
+          },
+        },
+        'alicebuilder',
+      );
+      assert.ok(parsed);
+      assert.equal(parsed.handle, 'alicebuilder');
+      assert.equal(parsed.websiteUrl, 'https://basetree.app');
+      assert.equal(parsed.pinnedPostId, '213300999888');
+      assert.equal(parsed.followers, 14200);
+
+      // 3. Classify relationships accurately across builder project, personal site, social, newsletter
+      const mockFetch = (async () =>
+        new Response(
+          '<html><head><title>BaseTree — Onchain Link Hubs</title><meta name="description" content="Ship a fast creator link hub on Base in 30 seconds." /></head><body><h1>BaseTree for Base builders</h1></body></html>',
+          { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+        )) as unknown as typeof fetch;
+
+      const intel = await fetchAndClassifyAuthorLink({
+        url: parsed.websiteUrl!,
+        authorHandle: parsed.handle,
+        authorDisplayName: parsed.displayName,
+        authorBio: parsed.bio,
+        fetchImpl: mockFetch,
+      });
+      assert.ok(intel);
+      assert.equal(intel.relationship, 'built_project');
+      assert.ok(intel.summary.includes('BaseTree'));
+
+      const socialRel = classifyProfileLinkRelationship({
+        url: 'https://linktr.ee/alicebuilder',
+        authorHandle: 'alicebuilder',
+        authorBio: 'Crypto dev',
+      });
+      assert.equal(socialRel.relationship, 'social_profile');
+
+      const personalRel = classifyProfileLinkRelationship({
+        url: 'https://alicebuilder.dev',
+        authorHandle: 'alicebuilder',
+        authorDisplayName: 'Alice Builder',
+        authorBio: 'Writing about distributed systems',
+      });
+      assert.equal(personalRel.relationship, 'personal_site');
+
+      const newsRel = classifyProfileLinkRelationship({
+        url: 'https://alice.substack.com',
+        authorHandle: 'alicebuilder',
+        authorBio: 'Weekly crypto notes',
+      });
+      assert.equal(newsRel.relationship, 'newsletter_blog');
+
+      // 4. Persist into CRM people & verify prompt injection
+      const person = store.upsertPerson({
+        handle: parsed.handle,
+        displayName: parsed.displayName,
+        followers: parsed.followers,
+        followingCount: parsed.followingCount,
+        verified: parsed.verified,
+        bio: parsed.bio,
+        websiteUrl: parsed.websiteUrl,
+        location: parsed.location,
+        pinnedPostId: parsed.pinnedPostId,
+        pinnedPostText: 'Just shipped BaseTree v2 with instant ENS & Basename resolution!',
+        pinnedPostUrl: 'https://x.com/alicebuilder/status/213300999888',
+        profileFetchedAt: new Date().toISOString(),
+        linkIntel: intel,
+      });
+      assert.equal(person.linkIntel?.relationship, 'built_project');
+      assert.ok(person.pinnedPostText?.includes('Basename'));
+
+      const samy = store.getAccountByHandle('samywalters')!;
+      const tweet = makeTweet({
+        id: '21330111222',
+        authorHandle: 'alicebuilder',
+        text: 'Curious how everyone handles instant profile resolution on Base without hammering RPCs?',
+      });
+      const prompt = buildReplyGenerationPrompt({
+        tweet,
+        account: samy,
+        arg: extractPostArgument(tweet.text),
+        person,
+        store,
+      });
+      assert.ok(prompt.includes('RELATIONSHIP & AUTHOR PROFILE CONTEXT'));
+      assert.ok(prompt.includes('Built / Founder Project'));
+      assert.ok(prompt.includes('BaseTree'));
+      assert.ok(prompt.includes('Just shipped BaseTree v2'));
     } finally {
       store.close();
     }

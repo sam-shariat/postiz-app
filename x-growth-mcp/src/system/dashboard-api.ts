@@ -25,6 +25,7 @@ import type {
 } from './db.js';
 import {
   attemptXBrowserCredentialLogin,
+  enrichAuthorProfileViaBrowser,
   fetchThreadPeerRepliesViaBrowser,
   getBrowserLikeSafetyStatus,
   getXBrowserSessionStatus,
@@ -785,6 +786,17 @@ export async function handleDashboardApiRequest(params: {
         sendJson(res, 404, { ok: false, error: 'Conversation not found.' });
         return true;
       }
+      if (status === 'published' || status === 'copied') {
+        const existingPerson = store.getPerson(updated.authorHandle);
+        if (!existingPerson?.profileFetchedAt) {
+          const acct = store.getAccountById(updated.socialAccountId);
+          void enrichAuthorProfileViaBrowser({
+            store,
+            authorHandle: updated.authorHandle,
+            sessionHandle: acct?.handle ?? 'samywalters',
+          }).catch(() => {});
+        }
+      }
       sendJson(res, 200, { ok: true, conversation: updated });
       return true;
     }
@@ -808,7 +820,36 @@ export async function handleDashboardApiRequest(params: {
         approvedBy: 'mcp',
         now: deps.now?.() ?? new Date(),
       });
+      const convForEnrich = store.getConversation(conversationId);
+      if (convForEnrich && !store.getPerson(convForEnrich.authorHandle)?.profileFetchedAt) {
+        const acct = store.getAccountById(convForEnrich.socialAccountId);
+        void enrichAuthorProfileViaBrowser({
+          store,
+          authorHandle: convForEnrich.authorHandle,
+          sessionHandle: acct?.handle ?? 'samywalters',
+        }).catch(() => {});
+      }
       sendJson(res, 200, { ok: true, dispatchItem: item });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/crm/enrich-profile') {
+      const handle = cleanXHandle(String(body.handle ?? '')).toLowerCase();
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'handle is required.' });
+        return true;
+      }
+      const resEnrich = await enrichAuthorProfileViaBrowser({
+        store,
+        authorHandle: handle,
+        sessionHandle: typeof body.sessionHandle === 'string' ? body.sessionHandle : 'samywalters',
+        forceRefresh: body.forceRefresh === true,
+      });
+      if (!resEnrich.ok || !resEnrich.person) {
+        sendJson(res, 400, { ok: false, error: resEnrich.error ?? 'Failed to enrich profile.' });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, cached: resEnrich.cached, person: resEnrich.person });
       return true;
     }
 
@@ -828,7 +869,20 @@ export async function handleDashboardApiRequest(params: {
         sendJson(res, 404, { ok: false, error: 'Social account not found.' });
         return true;
       }
-      const person = store.getPerson(conv.authorHandle);
+      let person = store.getPerson(conv.authorHandle);
+      if (
+        body.enrichProfile === true ||
+        body.scanThread === true ||
+        (!person?.profileFetchedAt && body.skipAutoEnrich !== true)
+      ) {
+        const enriched = await enrichAuthorProfileViaBrowser({
+          store,
+          authorHandle: conv.authorHandle,
+          sessionHandle: account.handle,
+          forceRefresh: body.forceProfileRefresh === true,
+        }).catch(() => ({ ok: false, cached: false, person }));
+        if (enriched.person) person = enriched.person;
+      }
       const turns = store.listConversationTurns({ conversationId: conv.id, limit: 10 });
       let threadPeerReplies = store.getThreadPeerReplies(conv.sourcePostId, 24);
       if (body.scanThread === true || body.forceRescan === true) {

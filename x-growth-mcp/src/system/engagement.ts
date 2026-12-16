@@ -755,9 +755,30 @@ export function buildReplyGenerationPrompt(params: {
           .map((t) => `  Turn ${t.turnNumber} (${t.speaker === 'us' ? 'us' : `@${t.authorHandle}`}): "${t.text}"`)
           .join('\n')}\n`
       : '';
-  const crmBlock = params.person
-    ? `\nRELATIONSHIP CRM CONTEXT:\n- Warmth: ${params.person.warmthTier}${params.person.isMutual ? ' (mutual follow)' : ''}\n- Prior topics: ${params.person.topics.join(', ') || 'none'}${params.person.notes ? `\n- Notes: ${params.person.notes}` : ''}\n`
-    : '';
+  const crmLines: string[] = [];
+  if (params.person) {
+    const p = params.person;
+    crmLines.push(
+      `RELATIONSHIP & AUTHOR PROFILE CONTEXT (use naturally so you know who they are and what they build — NEVER recite their bio verbatim or sound creepy):`,
+    );
+    crmLines.push(
+      `- Author: @${p.handle}${p.displayName ? ` (${p.displayName})` : ''} · Warmth: ${p.warmthTier}${p.isMutual ? ' (mutual follow)' : ''}${p.followers > 0 ? ` · ${p.followers.toLocaleString()} followers` : ''}${p.location ? ` · ${p.location}` : ''}`,
+    );
+    if (p.bio) crmLines.push(`- Bio: "${p.bio.replace(/\s+/g, ' ').slice(0, 260)}"`);
+    if (p.linkIntel) {
+      crmLines.push(
+        `- Profile Link [${p.linkIntel.relationshipLabel}]: ${p.linkIntel.finalUrl} — ${p.linkIntel.summary.slice(0, 280)} (${p.linkIntel.relationshipReason})`,
+      );
+    } else if (p.websiteUrl) {
+      crmLines.push(`- Profile Link: ${p.websiteUrl}`);
+    }
+    if (p.pinnedPostText) {
+      crmLines.push(`- Pinned Post: "${p.pinnedPostText.replace(/\s+/g, ' ').slice(0, 280)}"`);
+    }
+    if (p.topics.length > 0) crmLines.push(`- Prior topics: ${p.topics.join(', ')}`);
+    if (p.notes) crmLines.push(`- Notes: ${p.notes}`);
+  }
+  const crmBlock = crmLines.length > 0 ? `\n${crmLines.join('\n')}\n` : '';
   const linkedBlock = params.linkedContext
     ? `\nLINKED ARTICLE / REPO CONTEXT (${params.linkedContext.finalUrl}):\n${params.linkedContext.summaryText}\n`
     : '';

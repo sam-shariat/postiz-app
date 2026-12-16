@@ -21,6 +21,7 @@ import {
   extractTweetsFromGraphQlPayload,
   extractUserProfileFromGraphQlPayload,
   getXBrowserSessionStatus,
+  parseSsrProfileFromDomText,
   saveXBrowserSession,
 } from './browser-harvester.js';
 import {
@@ -3623,6 +3624,45 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       assert.ok(prompt.includes('Built / Founder Project'));
       assert.ok(prompt.includes('BaseTree'));
       assert.ok(prompt.includes('Just shipped BaseTree v2'));
+
+      // 5. Parse X 2026 SSR profile DOM text (no UserByScreenName / no data-testid)
+      const ssr = parseSsrProfileFromDomText(
+        [
+          'jesse.base.eth',
+          '62K posts',
+          'jesse.base.eth',
+          '@jessepollak',
+          '@base builder #001 | send your agent base.org/AGENTS.md to get building',
+          'east bay & the internet',
+          'jesse.xyz',
+          'Joined January 2009',
+          '4,916 Following',
+          '352.5K Followers',
+          'Posts',
+          'Pinned',
+          'jesse.base.eth',
+          '@jessepollak',
+          'Dec 1',
+          'We are building Base into the global onchain economy.',
+          '120',
+        ].join('\n'),
+        [
+          { text: 'base.org/AGENTS.md', href: 'https://t.co/cEy8Ih50qK' },
+          { text: 'jesse.xyz', href: 'https://t.co/b0wXk39N1H' },
+          { text: 'Dec 1', href: '/jessepollak/status/2133229537001672917' },
+        ],
+        'jessepollak',
+      );
+      assert.ok(ssr);
+      assert.equal(ssr.displayName, 'jesse.base.eth');
+      assert.ok(ssr.bio.includes('@base builder #001'));
+      assert.equal(ssr.location, 'east bay & the internet');
+      assert.equal(ssr.websiteUrl, 'https://jesse.xyz');
+      assert.ok(ssr.bioLinks.includes('https://base.org/AGENTS.md'));
+      assert.equal(ssr.followingCount, 4916);
+      assert.equal(ssr.followers, 352500);
+      assert.equal(ssr.pinnedPostId, '2133229537001672917');
+      assert.ok(ssr.pinnedPostText?.includes('global onchain economy'));
     } finally {
       store.close();
     }

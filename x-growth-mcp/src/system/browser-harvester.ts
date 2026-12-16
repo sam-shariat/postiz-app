@@ -1448,6 +1448,173 @@ export interface ExtractedXProfile {
   verified: boolean;
   joinedAt: string | null;
   pinnedPostId: string | null;
+  pinnedPostText?: string | null;
+  pinnedPostUrl?: string | null;
+}
+
+function parseCompactCount(raw: string): number {
+  const m = raw.replace(/,/g, '').trim().match(/^(\d+(?:\.\d+)?)\s*([KMB])?$/i);
+  if (!m) return 0;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num)) return 0;
+  const suffix = (m[2] ?? '').toUpperCase();
+  if (suffix === 'K') return Math.round(num * 1_000);
+  if (suffix === 'M') return Math.round(num * 1_000_000);
+  if (suffix === 'B') return Math.round(num * 1_000_000_000);
+  return Math.round(num);
+}
+
+/**
+ * Pure parser for X's 2026 SSR profile DOM text & links (when X renders the profile
+ * directly in HTML without firing UserByScreenName or setting data-testid attributes).
+ */
+export function parseSsrProfileFromDomText(
+  bodyText: string,
+  links: Array<{ text: string; href: string }>,
+  fallbackHandle: string,
+): ExtractedXProfile | null {
+  const cleanHandle = cleanXHandle(fallbackHandle).toLowerCase();
+  const lines = bodyText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Locate the profile header occurrence of @<handle> (followed shortly by Following/Followers or Joined)
+  let handleIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.toLowerCase() !== `@${cleanHandle}`) continue;
+    const windowText = lines.slice(i + 1, i + 12).join('\n');
+    if (/\b(?:Following|Followers|Joined\s+[A-Z][a-z]+\s+\d{4})\b/.test(windowText)) {
+      handleIdx = i;
+      break;
+    }
+  }
+  if (handleIdx === -1) return null;
+
+  const displayName =
+    handleIdx > 0 && !/posts$/i.test(lines[handleIdx - 1]!)
+      ? lines[handleIdx - 1]!
+      : '';
+
+  // Scan the header block after @<handle> until the tabs ("Posts" / "Replies" / "Message" / "Follow")
+  const stopPattern = /^(?:Posts|Replies|Highlights|Articles|Media|Likes|Message|Follow|Following|Followed by\b|Subscribe|More)$/i;
+  let followers = 0;
+  let followingCount = 0;
+  let joinedAt: string | null = null;
+  let websiteUrl: string | null = null;
+  const headerLines: string[] = [];
+
+  for (let i = handleIdx + 1; i < Math.min(lines.length, handleIdx + 18); i++) {
+    const line = lines[i]!;
+    const folg = line.match(/^([\d.,]+\s*[KMB]?)\s+Following$/i);
+    if (folg) {
+      followingCount = parseCompactCount(folg[1]!);
+      continue;
+    }
+    const folw = line.match(/^([\d.,]+\s*[KMB]?)\s+Followers?$/i);
+    if (folw) {
+      followers = parseCompactCount(folw[1]!);
+      continue;
+    }
+    const joined = line.match(/^Joined\s+([A-Z][a-z]+\s+\d{4})$/);
+    if (joined) {
+      joinedAt = joined[1]!;
+      continue;
+    }
+    if (/^Born\s+/i.test(line)) continue;
+    if (stopPattern.test(line)) break;
+    headerLines.push(line);
+  }
+
+  // Collect external t.co link display texts so we can tell bio links from the profile website link
+  const tcoLinkTexts = new Set(
+    links
+      .filter((l) => /^https?:\/\/t\.co\//i.test(l.href) && l.text)
+      .map((l) => l.text.trim()),
+  );
+
+  const isBareDomainLine = (s: string) =>
+    /^(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(s) && !s.includes(' ');
+
+  const remainingTextLines: string[] = [];
+  for (const line of headerLines) {
+    if (!websiteUrl && (isBareDomainLine(line) || tcoLinkTexts.has(line))) {
+      websiteUrl = normalizePublicWebsiteUrl(line);
+    } else {
+      remainingTextLines.push(line);
+    }
+  }
+
+  let bio = '';
+  let location: string | null = null;
+  if (remainingTextLines.length === 1) {
+    bio = remainingTextLines[0]!;
+  } else if (remainingTextLines.length >= 2) {
+    // Last short line before Joined/website is typically Location (e.g. "east bay & the internet")
+    const last = remainingTextLines[remainingTextLines.length - 1]!;
+    if (last.length <= 55 && !last.includes('@') && !/[.!?]$/.test(last)) {
+      location = last;
+      bio = remainingTextLines.slice(0, -1).join(' ');
+    } else {
+      bio = remainingTextLines.join(' ');
+    }
+  }
+
+  // Extract bio links (either explicit URLs or t.co link display texts present inside bio)
+  const bioLinksSet = new Set<string>(extractExternalUrlsFromTweet(bio));
+  for (const txt of tcoLinkTexts) {
+    if (bio.includes(txt) && isBareDomainLine(txt)) {
+      const norm = normalizePublicWebsiteUrl(txt);
+      if (norm && norm !== websiteUrl) bioLinksSet.add(norm);
+    }
+  }
+
+  // Detect Pinned post in the timeline section below the header
+  let pinnedPostId: string | null = null;
+  let pinnedPostText: string | null = null;
+  let pinnedPostUrl: string | null = null;
+  const pinnedIdx = lines.findIndex((l, idx) => idx > handleIdx && /^Pinned$/i.test(l));
+  if (pinnedIdx !== -1 && pinnedIdx < handleIdx + 40) {
+    // Collect lines after author's @handle + timestamp until next post/metric block
+    const postLines: string[] = [];
+    for (let j = pinnedIdx + 1; j < Math.min(lines.length, pinnedIdx + 16); j++) {
+      const l = lines[j]!;
+      if (l.toLowerCase() === `@${cleanHandle}` || l === displayName) continue;
+      if (/^(?:\d+[smhd]|[A-Z][a-z]{2}\s+\d{1,2}(?:,\s*\d{4})?)$/.test(l)) continue;
+      if (/^\d+(?:\.\d+)?[KMB]?$/.test(l) && postLines.length > 0) break;
+      if (l.startsWith('@') && postLines.length > 0) break;
+      postLines.push(l);
+    }
+    if (postLines.length > 0) {
+      pinnedPostText = postLines.join(' ').slice(0, 500);
+      const firstStatusLink = links.find(
+        (l) => new RegExp(`^/${cleanHandle}/status/(\\d+)$`, 'i').test(l.href),
+      );
+      if (firstStatusLink) {
+        const m = firstStatusLink.href.match(/\/status\/(\d+)/);
+        if (m?.[1]) {
+          pinnedPostId = m[1];
+          pinnedPostUrl = `https://x.com/${cleanHandle}/status/${m[1]}`;
+        }
+      }
+    }
+  }
+
+  return {
+    handle: cleanHandle,
+    displayName,
+    bio,
+    websiteUrl,
+    bioLinks: [...bioLinksSet].slice(0, 6),
+    location,
+    followers,
+    followingCount,
+    verified: false,
+    joinedAt,
+    pinnedPostId,
+    pinnedPostText,
+    pinnedPostUrl,
+  };
 }
 
 /**
@@ -1645,7 +1812,7 @@ export async function enrichAuthorProfileViaBrowser(params: {
         new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
       ]);
 
-      // SSR DOM fallback for bio, link, location, displayName, and pinned tweet
+      // SSR DOM extraction (primary on X 2026 SSR profiles where UserByScreenName is not fired)
       const domData = await page
         .evaluate(() => {
           const getText = (sel: string) =>
@@ -1660,7 +1827,6 @@ export async function enrichAuthorProfileViaBrowser(params: {
           const urlText = (urlEl?.textContent ?? '').trim();
           const urlHref = urlEl?.getAttribute('href') ?? '';
 
-          // Detect pinned tweet from first article if labeled "Pinned"
           let pinnedText = '';
           let pinnedHref = '';
           const articles = Array.from(document.querySelectorAll('article'));
@@ -1676,7 +1842,16 @@ export async function enrichAuthorProfileViaBrowser(params: {
             }
           }
 
-          return { displayName, bio, location, urlText, urlHref, pinnedText, pinnedHref };
+          const bodyText = (document.body?.innerText || '').slice(0, 6000);
+          const links = Array.from(document.querySelectorAll('a[href]'))
+            .map((a) => ({
+              text: (a.textContent || '').trim().slice(0, 120),
+              href: a.getAttribute('href') || '',
+            }))
+            .filter((x) => x.href && (x.href.includes('t.co') || x.href.includes('/status/')))
+            .slice(0, 40);
+
+          return { displayName, bio, location, urlText, urlHref, pinnedText, pinnedHref, bodyText, links };
         })
         .catch(() => null);
 
@@ -1688,26 +1863,27 @@ export async function enrichAuthorProfileViaBrowser(params: {
 
   const gql = scraped.extractedProfile as ExtractedXProfile | null;
   const dom = scraped.domData;
+  const ssr = dom?.bodyText ? parseSsrProfileFromDomText(dom.bodyText, dom.links ?? [], cleanHandle) : null;
 
-  const displayName = gql?.displayName || dom?.displayName || existing?.displayName || '';
-  const bio = gql?.bio || dom?.bio || existing?.bio || '';
-  const location = gql?.location || dom?.location || existing?.location || null;
+  const displayName = gql?.displayName || ssr?.displayName || dom?.displayName || existing?.displayName || '';
+  const bio = gql?.bio || ssr?.bio || dom?.bio || existing?.bio || '';
+  const location = gql?.location || ssr?.location || dom?.location || existing?.location || null;
 
-  let websiteUrl = gql?.websiteUrl ?? null;
+  let websiteUrl = gql?.websiteUrl ?? ssr?.websiteUrl ?? null;
   if (!websiteUrl && dom?.urlText && !dom.urlText.startsWith('http://t.co') && !dom.urlText.startsWith('https://t.co')) {
     websiteUrl = normalizePublicWebsiteUrl(dom.urlText);
   }
 
   const bioLinks = Array.from(
-    new Set([...(gql?.bioLinks ?? []), ...extractExternalUrlsFromTweet(bio)]),
+    new Set([...(gql?.bioLinks ?? []), ...(ssr?.bioLinks ?? []), ...extractExternalUrlsFromTweet(bio)]),
   ).filter((u) => !/^https?:\/\/t\.co\//i.test(u));
 
-  // Resolve pinned post text + URL from GraphQL captured tweets or DOM fallback
-  let pinnedPostId = gql?.pinnedPostId ?? null;
-  let pinnedPostText: string | null = null;
-  let pinnedPostUrl: string | null = null;
+  // Resolve pinned post text + URL from GraphQL captured tweets, SSR DOM, or article fallback
+  let pinnedPostId = gql?.pinnedPostId ?? ssr?.pinnedPostId ?? null;
+  let pinnedPostText: string | null = ssr?.pinnedPostText ?? null;
+  let pinnedPostUrl: string | null = ssr?.pinnedPostUrl ?? null;
 
-  if (pinnedPostId) {
+  if (pinnedPostId && !pinnedPostText) {
     const matched = scraped.capturedTweets.get(pinnedPostId);
     if (matched) {
       pinnedPostText = matched.text.slice(0, 500);
@@ -1743,14 +1919,14 @@ export async function enrichAuthorProfileViaBrowser(params: {
   const saved = params.store.upsertPerson({
     handle: cleanHandle,
     displayName: displayName || undefined,
-    followers: gql?.followers,
-    followingCount: gql?.followingCount,
+    followers: gql?.followers || ssr?.followers,
+    followingCount: gql?.followingCount || ssr?.followingCount,
     verified: gql?.verified,
     bio,
     websiteUrl: websiteUrl ?? existing?.websiteUrl ?? null,
     bioLinks: bioLinks.length > 0 ? bioLinks : existing?.bioLinks,
     location,
-    joinedAt: gql?.joinedAt ?? existing?.joinedAt ?? null,
+    joinedAt: gql?.joinedAt ?? ssr?.joinedAt ?? existing?.joinedAt ?? null,
     pinnedPostId: pinnedPostId ?? existing?.pinnedPostId ?? null,
     pinnedPostText: pinnedPostText ?? existing?.pinnedPostText ?? null,
     pinnedPostUrl: pinnedPostUrl ?? existing?.pinnedPostUrl ?? null,

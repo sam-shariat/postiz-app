@@ -80,8 +80,8 @@ export function resolveVertexConfig(): VertexConfig {
   ).trim();
   const location = (process.env.VERTEX_LOCATION || 'us-central1').trim();
   const embeddingModel = (process.env.VERTEX_EMBEDDING_MODEL || 'text-embedding-005').trim();
-  const draftModel = (process.env.VERTEX_DRAFT_MODEL || 'gemini-2.5-pro').trim();
-  const fastModel = (process.env.VERTEX_FAST_MODEL || 'gemini-2.5-flash').trim();
+  const draftModel = (process.env.VERTEX_DRAFT_MODEL || 'gemini-3.1-pro-preview').trim();
+  const fastModel = (process.env.VERTEX_FAST_MODEL || 'gemini-3-flash-preview').trim();
 
   return {
     enabled: Boolean(projectId && creds),
@@ -252,12 +252,21 @@ export async function callVertexGeminiJson<T>(params: {
   const fetchFn = params.fetchImpl ?? fetch;
   const token = await getVertexAccessToken(cfg.credentials, fetchFn);
   const modelsToTry = Array.from(
-    new Set([params.model || cfg.draftModel, cfg.fastModel, 'gemini-2.5-flash'].filter(Boolean)),
+    new Set([params.model || cfg.draftModel, cfg.fastModel, 'gemini-3-flash-preview'].filter(Boolean)),
   );
 
   let lastError = 'Unknown Vertex Gemini error';
   for (const model of modelsToTry) {
-    const endpoint = `https://${cfg.location}-aiplatform.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/locations/${encodeURIComponent(cfg.location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+    // Gemini 3.x models on Vertex AI serve on the `global` endpoint (`aiplatform.googleapis.com`),
+    // while embeddings (`text-embedding-005`) stay on regional `cfg.location` (`us-central1`).
+    const modelLocation = /^gemini-3/i.test(model)
+      ? (process.env.VERTEX_LLM_LOCATION || 'global').trim()
+      : cfg.location;
+    const apiHost =
+      modelLocation === 'global'
+        ? 'aiplatform.googleapis.com'
+        : `${modelLocation}-aiplatform.googleapis.com`;
+    const endpoint = `https://${apiHost}/v1/projects/${encodeURIComponent(cfg.projectId)}/locations/${encodeURIComponent(modelLocation)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
     let res: Response;
     try {
       res = await fetchFn(endpoint, {
@@ -266,7 +275,7 @@ export async function callVertexGeminiJson<T>(params: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(60_000),
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
           generationConfig: {
@@ -290,9 +299,11 @@ export async function callVertexGeminiJson<T>(params: {
     }
 
     const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
     };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const nonThoughtText = [...parts].reverse().find((p) => !p.thought && typeof p.text === 'string' && p.text.trim())?.text?.trim();
+    const rawText = nonThoughtText ?? parts.find((p) => typeof p.text === 'string' && p.text.trim())?.text?.trim();
     if (!rawText) {
       lastError = `Vertex ${model} returned empty content.`;
       continue;

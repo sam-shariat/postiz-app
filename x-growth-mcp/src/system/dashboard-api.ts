@@ -25,7 +25,10 @@ import type {
 } from './db.js';
 import {
   attemptXBrowserCredentialLogin,
+  fetchThreadPeerRepliesViaBrowser,
+  getBrowserLikeSafetyStatus,
   getXBrowserSessionStatus,
+  likePostViaBrowser,
   saveXBrowserSession,
   verifyXBrowserSession,
 } from './browser-harvester.js';
@@ -362,7 +365,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     ok: true,
     server: {
       version: MCP_SERVER_VERSION,
-      tools: 32,
+      tools: 33,
       generatedAt: now.toISOString(),
       notificationsPaused: store.isNotificationsPaused(),
       autoDispatchEnabled: isAutoDispatchEnabled(),
@@ -467,6 +470,10 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     },
     weeklyDigest: buildWeeklySelfTuningDigest(store),
     scheduler: null as SchedulerTelemetrySnapshot | null,
+    threadPeerRepliesByPostId: store.listThreadPeerRepliesMap(
+      [...inbound, ...outbound].map((c) => c.sourcePostId),
+    ),
+    browserLikeSafety: getBrowserLikeSafetyStatus(store, 'samywalters', now),
   };
 }
 
@@ -603,6 +610,12 @@ export async function handleDashboardApiRequest(params: {
 
     if (pathname === '/api/dashboard/browser/ingest-status' && method === 'GET') {
       sendJson(res, 200, { ok: true, job: LATEST_BROWSER_HARVEST_JOB });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/like-status' && method === 'GET') {
+      const handle = parsedUrl.searchParams.get('handle')?.trim() || 'samywalters';
+      sendJson(res, 200, { ok: true, safety: getBrowserLikeSafetyStatus(store, handle, deps.now?.() ?? new Date()) });
       return true;
     }
 
@@ -799,6 +812,19 @@ export async function handleDashboardApiRequest(params: {
       }
       const person = store.getPerson(conv.authorHandle);
       const turns = store.listConversationTurns({ conversationId: conv.id, limit: 10 });
+      let threadPeerReplies = store.getThreadPeerReplies(conv.sourcePostId, 24);
+      if (body.scanThread === true || body.forceRescan === true) {
+        const scan = await fetchThreadPeerRepliesViaBrowser({
+          store,
+          postUrl: conv.originalPostUrl,
+          postId: conv.sourcePostId,
+          authorHandle: conv.authorHandle,
+          focalPostText: conv.originalPostText,
+          sessionHandle: account.handle,
+          forceRescan: body.forceRescan === true,
+        });
+        if (scan.record) threadPeerReplies = scan.record;
+      }
       const options = await generateThreeReplyOptions({
         tweet: {
           id: conv.sourcePostId,
@@ -827,6 +853,7 @@ export async function handleDashboardApiRequest(params: {
         inboundCategory: conv.inboundCategory,
         threadHistory: turns,
         person,
+        threadPeerReplies,
         store,
         geminiApiKey: deps.getGeminiApiKey?.() ?? '',
         geminiJson: deps.geminiJson,
@@ -838,7 +865,37 @@ export async function handleDashboardApiRequest(params: {
         alternativeSuggestions: options,
         status: 'pending',
       });
-      sendJson(res, 200, { ok: true, suggestion: sug });
+      sendJson(res, 200, { ok: true, suggestion: sug, threadPeerReplies });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/browser/like-post') {
+      const conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+      let accountHandle = cleanXHandle(String(body.accountHandle ?? 'samywalters')) || 'samywalters';
+      let tweetId = typeof body.tweetId === 'string' ? body.tweetId.trim() : '';
+      let postUrl = typeof body.postUrl === 'string' ? body.postUrl.trim() : '';
+      if (conversationId) {
+        const conv = store.getConversation(conversationId);
+        if (conv) {
+          const acct = store.getAccountById(conv.socialAccountId);
+          if (acct) accountHandle = acct.handle;
+          tweetId = tweetId || conv.sourcePostId;
+          postUrl = postUrl || conv.originalPostUrl;
+        }
+      }
+      if (!tweetId || !postUrl) {
+        sendJson(res, 400, { ok: false, error: 'conversationId or tweetId + postUrl required.' });
+        return true;
+      }
+      const resLike = await likePostViaBrowser({
+        store,
+        accountHandle,
+        tweetId,
+        postUrl,
+        conversationId: conversationId || null,
+        now: deps.now?.() ?? new Date(),
+      });
+      sendJson(res, resLike.disabled ? 403 : resLike.ok ? 200 : 429, resLike);
       return true;
     }
 

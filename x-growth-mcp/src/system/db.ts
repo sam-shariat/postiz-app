@@ -503,14 +503,61 @@ const VERIFIED_SETOVA_PRODUCT_FACTS = [
   'Never fabricate user counts, volume, TVL, APY, returns, or unshipped features.',
 ];
 
+export interface PeerReplySample {
+  id: string;
+  authorHandle: string;
+  text: string;
+  likes: number;
+  replies: number;
+  wordCount: number;
+  humanityScore: number;
+  authorEngaged: boolean;
+}
+
+export interface ThreadVibeSummary {
+  medianWords: number;
+  lowercasePct: number;
+  questionPct: number;
+  avgLikes: number;
+  dominantTone: string;
+}
+
+export interface ThreadPeerRepliesRecord {
+  sourcePostId: string;
+  postUrl: string;
+  authorHandle: string;
+  scannedCount: number;
+  peerReplies: PeerReplySample[];
+  vibeSummary: ThreadVibeSummary;
+  fetchedAt: string;
+}
+
+export type BrowserLikeStatus =
+  | 'disabled_blocked'
+  | 'liked'
+  | 'already_liked'
+  | 'rate_limited'
+  | 'failed';
+
+export interface BrowserLikeRecord {
+  id: string;
+  accountHandle: string;
+  conversationId: string | null;
+  tweetId: string;
+  postUrl: string;
+  status: BrowserLikeStatus;
+  error: string | null;
+  createdAt: string;
+}
+
 export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
-  role: 'Web3 & AI builder (@samywalters) — shipping consumer crypto apps, AI agent workflows, and developer tools in public. Talks like a sharp engineer on X, never like a brand rep.',
+  role: 'Web3 & AI builder (@samywalters) — shipping consumer crypto apps, AI agent workflows, and developer tools in public. Optimistic, curious, and technically grounded on X, never cynical or preachy.',
   tone: [
-    'short, punchy, and casual like a real builder on X',
-    'direct and specific (1 crisp thought, never a 2-sentence essay)',
-    'opinionated when backed by real shipping experience',
-    'lowercase starts and natural contractions',
-    'zero corporate marketing or unsolicited product pitching',
+    'optimistic, energized, and curious about what builders are shipping',
+    'technically grounded (real architecture, infra, UX, and protocol mechanics) without sounding cynical or critical',
+    'short, punchy, and casual like a real builder on X (1 crisp thought, never a 2-sentence essay)',
+    'constructive and supportive by default — celebrate clever engineering through specificity, never empty praise',
+    'lowercase starts and natural contractions; zero corporate marketing or unsolicited pitching',
   ],
   preferredTopics: [
     'AI agents, MCP tooling, and LLM reliability in production',
@@ -520,6 +567,7 @@ export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
     'open-source tools, API design, and real engineering tradeoffs',
   ],
   topicsToAvoid: [
+    'cynical nitpicking, contrarian hot-takes for shock value, or dunking on builders',
     'unsolicited pitching of Setova or any own product in replies',
     'generic hype or wagmi/lfg bro-slang',
     'speculative price calls or financial advice',
@@ -1102,6 +1150,30 @@ export class GrowthStore {
 
       CREATE INDEX IF NOT EXISTS idx_acct_posts_handle_phoenix ON account_posts(account_handle, post_type, phoenix_score DESC);
       CREATE INDEX IF NOT EXISTS idx_acct_posts_handle_posted ON account_posts(account_handle, posted_at DESC);
+
+      CREATE TABLE IF NOT EXISTS thread_peer_replies (
+        source_post_id TEXT PRIMARY KEY,
+        post_url TEXT NOT NULL,
+        author_handle TEXT NOT NULL,
+        scanned_count INTEGER NOT NULL DEFAULT 0,
+        peer_replies_json TEXT NOT NULL DEFAULT '[]',
+        vibe_summary_json TEXT NOT NULL DEFAULT '{}',
+        fetched_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS browser_likes (
+        id TEXT PRIMARY KEY,
+        account_handle TEXT NOT NULL,
+        conversation_id TEXT,
+        tweet_id TEXT NOT NULL,
+        post_url TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(account_handle, tweet_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_browser_likes_acct_created ON browser_likes(account_handle, status, created_at DESC);
     `);
 
     // Safe additive column migrations for existing SQLite volumes
@@ -1170,6 +1242,23 @@ export class GrowthStore {
         },
       });
       this.setSetting('personal_voice_v2_migrated', '1');
+    } else if (this.getSetting('personal_voice_v3_optimistic_migrated') !== '1') {
+      // Shift @samywalters personal default toward optimistic, less critical, still-technical builder voice
+      this.upsertAccount({
+        handle: 'samywalters',
+        voiceProfile: {
+          ...existingPersonal.voiceProfile,
+          role: DEFAULT_PERSONAL_VOICE.role,
+          tone: [...DEFAULT_PERSONAL_VOICE.tone],
+          topicsToAvoid: Array.from(
+            new Set([
+              ...DEFAULT_PERSONAL_VOICE.topicsToAvoid,
+              ...existingPersonal.voiceProfile.topicsToAvoid,
+            ]),
+          ),
+        },
+      });
+      this.setSetting('personal_voice_v3_optimistic_migrated', '1');
     }
     if (!byHandle.has('setova_xyz')) {
       this.upsertAccount({
@@ -3815,6 +3904,207 @@ export class GrowthStore {
       oldestPostedAt: r.oldest_posted_at ? String(r.oldest_posted_at) : null,
       latestPostedAt: r.latest_posted_at ? String(r.latest_posted_at) : null,
     }));
+  }
+
+  // ---- Thread Peer Replies Cache (Browser Vibe Analysis) ----
+
+  getThreadPeerReplies(sourcePostId: string, maxAgeHours = 12): ThreadPeerRepliesRecord | null {
+    const cleanId = sourcePostId.trim();
+    if (!cleanId) return null;
+    const row = this.db
+      .prepare('SELECT * FROM thread_peer_replies WHERE source_post_id = ?')
+      .get(cleanId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const fetchedAt = String(row.fetched_at ?? '');
+    if (maxAgeHours > 0) {
+      const ms = Date.parse(fetchedAt);
+      if (Number.isFinite(ms) && Date.now() - ms > maxAgeHours * 3_600_000) {
+        return null;
+      }
+    }
+    return {
+      sourcePostId: String(row.source_post_id),
+      postUrl: String(row.post_url ?? ''),
+      authorHandle: String(row.author_handle ?? ''),
+      scannedCount: Number(row.scanned_count) || 0,
+      peerReplies: safeJsonParse<PeerReplySample[]>(row.peer_replies_json as string | null, []),
+      vibeSummary: safeJsonParse<ThreadVibeSummary>(row.vibe_summary_json as string | null, {
+        medianWords: 12,
+        lowercasePct: 50,
+        questionPct: 25,
+        avgLikes: 0,
+        dominantTone: 'casual technical',
+      }),
+      fetchedAt,
+    };
+  }
+
+  upsertThreadPeerReplies(input: {
+    sourcePostId: string;
+    postUrl: string;
+    authorHandle: string;
+    scannedCount: number;
+    peerReplies: PeerReplySample[];
+    vibeSummary: ThreadVibeSummary;
+    fetchedAt?: string;
+  }): ThreadPeerRepliesRecord {
+    const fetchedAt = input.fetchedAt ?? nowIso();
+    const author = cleanXHandle(input.authorHandle);
+    this.db
+      .prepare(
+        `INSERT INTO thread_peer_replies
+          (source_post_id, post_url, author_handle, scanned_count, peer_replies_json, vibe_summary_json, fetched_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(source_post_id) DO UPDATE SET
+          post_url = excluded.post_url,
+          author_handle = excluded.author_handle,
+          scanned_count = excluded.scanned_count,
+          peer_replies_json = excluded.peer_replies_json,
+          vibe_summary_json = excluded.vibe_summary_json,
+          fetched_at = excluded.fetched_at`,
+      )
+      .run(
+        input.sourcePostId.trim(),
+        input.postUrl,
+        author,
+        Math.max(0, Math.round(input.scannedCount)),
+        JSON.stringify(input.peerReplies),
+        JSON.stringify(input.vibeSummary),
+        fetchedAt,
+      );
+    return {
+      sourcePostId: input.sourcePostId.trim(),
+      postUrl: input.postUrl,
+      authorHandle: author,
+      scannedCount: Math.max(0, Math.round(input.scannedCount)),
+      peerReplies: input.peerReplies,
+      vibeSummary: input.vibeSummary,
+      fetchedAt,
+    };
+  }
+
+  listThreadPeerRepliesMap(sourcePostIds: string[]): Record<string, ThreadPeerRepliesRecord> {
+    const out: Record<string, ThreadPeerRepliesRecord> = {};
+    const ids = Array.from(new Set(sourcePostIds.map((s) => s.trim()).filter(Boolean)));
+    if (ids.length === 0) return out;
+    const placeholders = ids.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(`SELECT * FROM thread_peer_replies WHERE source_post_id IN (${placeholders})`)
+      .all(...ids) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const sid = String(row.source_post_id);
+      out[sid] = {
+        sourcePostId: sid,
+        postUrl: String(row.post_url ?? ''),
+        authorHandle: String(row.author_handle ?? ''),
+        scannedCount: Number(row.scanned_count) || 0,
+        peerReplies: safeJsonParse<PeerReplySample[]>(row.peer_replies_json as string | null, []),
+        vibeSummary: safeJsonParse<ThreadVibeSummary>(row.vibe_summary_json as string | null, {
+          medianWords: 12,
+          lowercasePct: 50,
+          questionPct: 25,
+          avgLikes: 0,
+          dominantTone: 'casual technical',
+        }),
+        fetchedAt: String(row.fetched_at ?? ''),
+      };
+    }
+    return out;
+  }
+
+  // ---- Browser Likes Audit Log & Safety Lock ----
+
+  isBrowserLikeSettingEnabled(): boolean {
+    return this.getSetting('browser_like_enabled') === '1';
+  }
+
+  setBrowserLikeSettingEnabled(enabled: boolean): void {
+    this.setSetting('browser_like_enabled', enabled ? '1' : '0');
+  }
+
+  getBrowserLike(accountHandle: string, tweetId: string): BrowserLikeRecord | null {
+    const clean = cleanXHandle(accountHandle).toLowerCase();
+    const row = this.db
+      .prepare('SELECT * FROM browser_likes WHERE account_handle = ? AND tweet_id = ?')
+      .get(clean, tweetId.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      accountHandle: String(row.account_handle),
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      tweetId: String(row.tweet_id),
+      postUrl: String(row.post_url),
+      status: String(row.status) as BrowserLikeStatus,
+      error: row.error ? String(row.error) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  recordBrowserLike(input: {
+    accountHandle: string;
+    conversationId?: string | null;
+    tweetId: string;
+    postUrl: string;
+    status: BrowserLikeStatus;
+    error?: string | null;
+    createdAt?: string;
+  }): BrowserLikeRecord {
+    const clean = cleanXHandle(input.accountHandle).toLowerCase();
+    const id = `blike_${crypto.randomBytes(8).toString('hex')}`;
+    const ts = input.createdAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO browser_likes (id, account_handle, conversation_id, tweet_id, post_url, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_handle, tweet_id) DO UPDATE SET
+           conversation_id = COALESCE(excluded.conversation_id, browser_likes.conversation_id),
+           status = excluded.status,
+           error = excluded.error,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        id,
+        clean,
+        input.conversationId ?? null,
+        input.tweetId.trim(),
+        input.postUrl,
+        input.status,
+        input.error ?? null,
+        ts,
+      );
+    return this.getBrowserLike(clean, input.tweetId)!;
+  }
+
+  listBrowserLikes(options?: { accountHandle?: string; limit?: number }): BrowserLikeRecord[] {
+    const limit = Math.min(200, Math.max(1, options?.limit ?? 40));
+    const rows = options?.accountHandle
+      ? (this.db
+          .prepare('SELECT * FROM browser_likes WHERE account_handle = ? ORDER BY created_at DESC LIMIT ?')
+          .all(cleanXHandle(options.accountHandle).toLowerCase(), limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM browser_likes ORDER BY created_at DESC LIMIT ?')
+          .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((row) => ({
+      id: String(row.id),
+      accountHandle: String(row.account_handle),
+      conversationId: row.conversation_id ? String(row.conversation_id) : null,
+      tweetId: String(row.tweet_id),
+      postUrl: String(row.post_url),
+      status: String(row.status) as BrowserLikeStatus,
+      error: row.error ? String(row.error) : null,
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  countBrowserLikesSince(accountHandle: string, sinceIso: string): number {
+    const clean = cleanXHandle(accountHandle).toLowerCase();
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM browser_likes
+         WHERE account_handle = ? AND status = 'liked' AND created_at >= ?`,
+      )
+      .get(clean, sinceIso) as { c?: number } | undefined;
+    return Number(row?.c) || 0;
   }
 }
 

@@ -833,7 +833,17 @@ function renderConversationsTab(kind) {
       ? '<span class="pill purple">QUOTE TWEET</span>'
       : '<span class="pill blue">REPLY</span>';
 
-    const styleLabels = { insightful: 'Insightful', opinionated: 'Contrarian', conversational: 'Question' };
+    const styleLabels = { insightful: 'Technical', opinionated: 'Builder Take', conversational: 'Question' };
+    const peerRec = STATE.threadPeerRepliesByPostId ? STATE.threadPeerRepliesByPostId[c.sourcePostId] : null;
+    const likeSafe = STATE.browserLikeSafety || { fullyEnabled: false, lockedReason: 'Disabled by default (Safety Lock)' };
+    const peerVibeHtml = peerRec && peerRec.peerReplies && peerRec.peerReplies.length
+      ? \`<details style="margin-top:7px;">
+          <summary class="muted" style="cursor:pointer;font-size:11.5px;">Thread Vibe: <strong>\${peerRec.peerReplies.length} human replies</strong> (~\${(peerRec.vibeSummary && peerRec.vibeSummary.medianWords) || 12}w · \${esc((peerRec.vibeSummary && peerRec.vibeSummary.dominantTone) || 'casual')})</summary>
+          <div style="margin-top:6px;display:grid;gap:4px;">
+            \${peerRec.peerReplies.slice(0, 4).map((p) => '<div class="subcard" style="padding:6px 9px;font-size:12px;"><strong>@' + esc(p.authorHandle) + '</strong> <span class="muted">(' + (p.likes || 0) + '♥' + (p.authorEngaged ? ' · Author Replied' : '') + ')</span>: "' + esc(p.text.slice(0, 140)) + '"</div>').join('')}
+          </div>
+        </details>\`
+      : '';
     const variantBtns = opts.map((o, idx) => {
       const grox = typeof o.groxScore === 'number' ? ' · ' + o.groxScore + '/3' : '';
       return \`<button class="var-btn \${draft.variantIdx === idx ? 'active' : ''}" onclick="selectVariant('\${esc(c.id)}', \${idx})">\${esc(styleLabels[o.style] || o.style)}\${esc(grox)}</button>\`;
@@ -863,6 +873,7 @@ function renderConversationsTab(kind) {
           <div class="post-text \${isLongPost && !isExpanded ? 'clamped' : ''}">\${esc(c.originalPostText)}</div>
           \${isLongPost ? '<button class="expand-link" onclick="togglePostExpand(\\'' + esc(c.id) + '\\')">' + (isExpanded ? 'Show less ▲' : 'Show full post (' + c.originalPostText.length + ' chars) ▼') + '</button>' : ''}
           \${c.whyRelevant ? '<div class="why-line">' + esc(c.whyRelevant) + '</div>' : ''}
+          \${peerVibeHtml}
         </div>
 
         <div class="reply-zone">
@@ -870,7 +881,8 @@ function renderConversationsTab(kind) {
             <div class="row">\${variantBtns}</div>
             <div class="row">
               <span class="char-counter \${chars > maxReply ? 'over' : ''}" id="cc-\${esc(c.id)}">\${chars}/\${maxReply} chars</span>
-              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}')">↻ Regenerate</button>
+              <button class="xs ghost" id="regen-scan-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', true)" title="Scan live human replies in this thread via VM Chromium and regenerate">Scan Thread + Regen</button>
+              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', false)">↻ Regenerate</button>
             </div>
           </div>
           <textarea id="ta-\${esc(c.id)}" oninput="onDraftEdit('\${esc(c.id)}', this.value, \${maxReply})">\${esc(draft.text)}</textarea>
@@ -882,6 +894,7 @@ function renderConversationsTab(kind) {
               <button class="sm" onclick="updateConv('\${esc(c.id)}', 'published')">Mark Published</button>
             </div>
             <div class="row">
+              <button class="sm ghost" onclick="likeConvViaBrowser('\${esc(c.id)}')" title="\${esc(likeSafe.fullyEnabled ? 'Like post via VM browser' : (likeSafe.lockedReason || 'Disabled by default (Safety Lock)'))}" style="\${likeSafe.fullyEnabled ? '' : 'opacity:.6;'}">\${likeSafe.fullyEnabled ? '♡ Like' : '♡ Like (Locked)'}</button>
               <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Bookmark</button>
               <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">Thread</button>
               <button class="sm danger" onclick="toggleSkipDrawer('\${esc(c.id)}')">Skip ▾</button>
@@ -943,20 +956,34 @@ function onDraftEdit(convId, val, maxChars = 165) {
   }
 }
 
-async function regenerateReplies(convId) {
-  const btn = document.getElementById('regen-' + convId);
-  if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
+async function regenerateReplies(convId, scanThread) {
+  const btn = document.getElementById(scanThread ? 'regen-scan-' + convId : 'regen-' + convId);
+  if (btn) { btn.disabled = true; btn.textContent = scanThread ? 'Scanning thread...' : 'Generating...'; }
   try {
     const res = await api('/api/dashboard/conversations/regenerate', {
       method: 'POST',
-      body: JSON.stringify({ conversationId: convId }),
+      body: JSON.stringify({ conversationId: convId, scanThread: !!scanThread, forceRescan: !!scanThread }),
     });
     DRAFT_STATE[convId] = { variantIdx: 0, text: res.suggestion.suggestedText };
-    toast('Regenerated 3 X-native Web3/AI builder replies');
+    const peerCnt = (res.threadPeerReplies && res.threadPeerReplies.peerReplies && res.threadPeerReplies.peerReplies.length) || 0;
+    toast(scanThread ? ('Scanned ' + peerCnt + ' human peer replies & regenerated') : 'Regenerated 3 optimistic technical replies');
     await loadState();
   } catch (err) {
     toast(err.message, 'err');
-    if (btn) { btn.disabled = false; btn.textContent = '↻ Regenerate'; }
+    if (btn) { btn.disabled = false; btn.textContent = scanThread ? 'Scan Thread + Regen' : '↻ Regenerate'; }
+  }
+}
+
+async function likeConvViaBrowser(convId) {
+  try {
+    const res = await api('/api/dashboard/browser/like-post', {
+      method: 'POST',
+      body: JSON.stringify({ conversationId: convId }),
+    });
+    toast(res.message || 'Liked via VM browser');
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
   }
 }
 
@@ -2946,6 +2973,21 @@ function renderDispatchOptimizerTab() {
       </div>
       <div class="grid2" style="margin-top:12px;">\${capCards}</div>
       \${dispRows}
+    </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="row between">
+        <div>
+          <strong style="font-size:15px;">VM Browser Like Engine (Safety Lock)</strong>
+          <div class="muted">\${esc((STATE.browserLikeSafety && STATE.browserLikeSafety.lockedReason) || 'Active within hourly/daily safety caps.')}</div>
+        </div>
+        <span class="pill \${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ok' : 'warn'}">\${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ENABLED' : 'LOCKED OFF (DEFAULT)'}</span>
+      </div>
+      <div class="row" style="gap:8px;margin-top:8px;">
+        <span class="pill">1h: \${(STATE.browserLikeSafety && STATE.browserLikeSafety.likesLastHour) || 0}/\${(STATE.browserLikeSafety && STATE.browserLikeSafety.maxLikesPerHour) || 3}</span>
+        <span class="pill">24h: \${(STATE.browserLikeSafety && STATE.browserLikeSafety.likesLast24h) || 0}/\${(STATE.browserLikeSafety && STATE.browserLikeSafety.maxLikesPerDay) || 15}</span>
+        <span class="muted">Requires both <code>X_BROWSER_LIKE_ENABLED=1</code> and workspace opt-in.</span>
+      </div>
     </div>
 
     <div class="card" style="margin-top:16px;">

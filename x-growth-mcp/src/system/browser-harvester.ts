@@ -1,6 +1,41 @@
 import fs from 'node:fs';
 import { cleanXHandle, type XTweet } from '../apify.js';
-import type { GrowthStore } from './db.js';
+import type { BrowserLikeRecord, GrowthStore, ThreadPeerRepliesRecord } from './db.js';
+import { analyzeThreadPeerReplies } from './thread-context.js';
+
+// Single-flight mutex so timeline harvests, thread peer scans, and browser likes never run overlapping Chromium processes
+let BROWSER_MUTEX_CHAIN: Promise<void> = Promise.resolve();
+let LAST_BROWSER_LIKE_MS = 0;
+
+export async function withBrowserLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = BROWSER_MUTEX_CHAIN;
+  let release!: () => void;
+  BROWSER_MUTEX_CHAIN = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+export function resolveAuthenticatedBrowserSession(
+  store: GrowthStore,
+  preferredHandle?: string,
+): { sessionOwnerHandle: string; session: StoredBrowserSession } | null {
+  if (preferredHandle) {
+    const cleanPref = cleanXHandle(preferredHandle).toLowerCase();
+    const pref = getXBrowserSession(store, cleanPref);
+    if (pref) return { sessionOwnerHandle: cleanPref, session: pref };
+  }
+  for (const acct of store.listAccounts()) {
+    const candidate = getXBrowserSession(store, acct.handle);
+    if (candidate) return { sessionOwnerHandle: acct.handle.toLowerCase(), session: candidate };
+  }
+  return null;
+}
 
 export interface StoredXCookie {
   name: string;
@@ -627,6 +662,7 @@ export async function harvestAccountTimelineViaBrowser(params: {
   const maxSteps = Math.min(120, Math.max(10, Math.round(params.maxScrollStepsPerTab ?? 80)));
   const includeReplies = params.includeReplies !== false;
 
+  return withBrowserLock(async () => {
   const { browser, context } = await launchXBrowserContext(session.cookies);
   const collected = new Map<string, XTweet>();
   const pendingParses: Array<Promise<void>> = [];
@@ -848,4 +884,411 @@ export async function harvestAccountTimelineViaBrowser(params: {
   } finally {
     await browser.close();
   }
+  });
+}
+
+/**
+ * Opens a tweet's status page in VM Chromium, intercepts `TweetDetail` GraphQL payloads,
+ * ranks the 3-5 most natural human peer replies (filtering spam/bots/AI essays),
+ * and caches the result in SQLite (`thread_peer_replies`) for 12h.
+ */
+export async function fetchThreadPeerRepliesViaBrowser(params: {
+  store: GrowthStore;
+  postUrl: string;
+  postId: string;
+  authorHandle: string;
+  focalPostText: string;
+  sessionHandle?: string;
+  maxScrollSteps?: number;
+  cacheTtlHours?: number;
+  forceRescan?: boolean;
+}): Promise<{
+  ok: boolean;
+  cached: boolean;
+  record: ThreadPeerRepliesRecord | null;
+  error?: string;
+}> {
+  const cleanPostId = params.postId.trim();
+  const cleanAuthor = cleanXHandle(params.authorHandle);
+  const ttlHours = params.cacheTtlHours ?? 12;
+
+  if (!params.forceRescan) {
+    const cached = params.store.getThreadPeerReplies(cleanPostId, ttlHours);
+    if (cached) {
+      return { ok: true, cached: true, record: cached };
+    }
+  }
+
+  const resolved = resolveAuthenticatedBrowserSession(params.store, params.sessionHandle);
+  if (!resolved) {
+    return {
+      ok: false,
+      cached: false,
+      record: null,
+      error: 'No VM X browser session configured yet.',
+    };
+  }
+
+  const targetUrl =
+    params.postUrl && /^https?:\/\/(?:x|twitter)\.com\//i.test(params.postUrl)
+      ? params.postUrl
+      : `https://x.com/${cleanAuthor || 'i'}/status/${cleanPostId}`;
+  const scrollSteps = Math.min(4, Math.max(1, params.maxScrollSteps ?? 2));
+
+  try {
+    return await withBrowserLock(async () => {
+      const { browser, context } = await launchXBrowserContext(resolved.session.cookies);
+      const collected = new Map<string, XTweet>();
+      const pending: Array<Promise<void>> = [];
+
+      try {
+        const page = await context.newPage();
+        page.on('response', (res) => {
+          const url = res.url();
+          if (!/\/graphql\/[^?]*?(?:TweetDetail|ConversationTimeline|ThreadedConversation)/i.test(url)) return;
+          if (res.status() !== 200) return;
+          const job = Promise.race([
+            res.json(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
+          ])
+            .then((json: unknown) => {
+              if (!json) return;
+              // Extract ALL authors in the thread (no targetAuthorFilter) so we see peer replies + author reply-backs
+              const tweets = extractTweetsFromGraphQlPayload(json);
+              for (const t of tweets) {
+                collected.set(t.id, t);
+              }
+            })
+            .catch(() => {});
+          pending.push(job);
+        });
+
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await page.waitForTimeout(2_600);
+
+        if (/\/i\/flow\/login|\/login/i.test(page.url())) {
+          return {
+            ok: false,
+            cached: false,
+            record: null,
+            error: 'X redirected to login while scanning thread replies. Refresh auth_token/ct0 cookies.',
+          };
+        }
+
+        const drain = () =>
+          pending.length > 0
+            ? Promise.race([
+                Promise.allSettled(pending.splice(0, pending.length)),
+                new Promise<void>((r) => setTimeout(r, 6_000)),
+              ])
+            : Promise.resolve();
+
+        await drain();
+        for (let step = 0; step < scrollSteps; step++) {
+          await page.evaluate(() => window.scrollBy(0, 1400));
+          await page.waitForTimeout(1_400);
+          await drain();
+        }
+
+        const ownHandles = params.store.listAccounts().map((a) => a.handle);
+        const analysis = analyzeThreadPeerReplies({
+          rawTweets: [...collected.values()],
+          focalPostId: cleanPostId,
+          focalAuthorHandle: cleanAuthor,
+          focalPostText: params.focalPostText,
+          ownHandles,
+          maxTopPeers: 5,
+        });
+
+        const record = params.store.upsertThreadPeerReplies({
+          sourcePostId: cleanPostId,
+          postUrl: targetUrl,
+          authorHandle: cleanAuthor,
+          scannedCount: analysis.scannedCount,
+          peerReplies: analysis.peerReplies,
+          vibeSummary: analysis.vibeSummary,
+        });
+
+        console.error(
+          `[x-growth-browser] thread scan @${cleanAuthor}/${cleanPostId}: raw=${collected.size} candidates=${analysis.scannedCount} topHuman=${analysis.peerReplies.length}`,
+        );
+        return { ok: true, cached: false, record };
+      } finally {
+        await browser.close();
+      }
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      cached: false,
+      record: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+// =========================================================================
+// Safety-Locked Browser Post Liking (Strictly Disabled by Default)
+// =========================================================================
+
+export interface BrowserLikeSafetyStatus {
+  envEnabled: boolean;
+  dbEnabled: boolean;
+  notificationsPaused: boolean;
+  fullyEnabled: boolean;
+  lockedReason: string | null;
+  maxLikesPerHour: number;
+  maxLikesPerDay: number;
+  likesLastHour: number;
+  likesLast24h: number;
+  recentLikes: BrowserLikeRecord[];
+}
+
+export function isBrowserLikeEnvEnabled(): boolean {
+  return process.env.X_BROWSER_LIKE_ENABLED?.trim() === '1';
+}
+
+export function getBrowserLikeSafetyStatus(
+  store: GrowthStore,
+  accountHandle = 'samywalters',
+  now = new Date(),
+): BrowserLikeSafetyStatus {
+  const clean = cleanXHandle(accountHandle) || 'samywalters';
+  const envEnabled = isBrowserLikeEnvEnabled();
+  const dbEnabled = store.isBrowserLikeSettingEnabled();
+  const notificationsPaused = store.isNotificationsPaused();
+  const maxLikesPerHour = Math.max(1, Number(process.env.X_MAX_LIKES_PER_HOUR ?? 3) || 3);
+  const maxLikesPerDay = Math.max(1, Number(process.env.X_MAX_LIKES_PER_DAY ?? 15) || 15);
+  const likesLastHour = store.countBrowserLikesSince(clean, new Date(now.getTime() - 3_600_000).toISOString());
+  const likesLast24h = store.countBrowserLikesSince(clean, new Date(now.getTime() - 86_400_000).toISOString());
+
+  let lockedReason: string | null = null;
+  if (!envEnabled) {
+    lockedReason = 'Disabled by default (Safety Lock: X_BROWSER_LIKE_ENABLED=0).';
+  } else if (!dbEnabled) {
+    lockedReason = 'Disabled in workspace settings (browser_like_enabled=0).';
+  } else if (notificationsPaused) {
+    lockedReason = 'Paused via global /pause kill switch.';
+  }
+
+  return {
+    envEnabled,
+    dbEnabled,
+    notificationsPaused,
+    fullyEnabled: envEnabled && dbEnabled && !notificationsPaused,
+    lockedReason,
+    maxLikesPerHour,
+    maxLikesPerDay,
+    likesLastHour,
+    likesLast24h,
+    recentLikes: store.listBrowserLikes({ accountHandle: clean, limit: 15 }),
+  };
+}
+
+/**
+ * Likes a single X post via VM Chromium when BOTH env (`X_BROWSER_LIKE_ENABLED=1`)
+ * and DB setting (`browser_like_enabled=1`) are explicitly enabled.
+ * Strictly disabled by default; enforces hourly/daily caps, cooldowns, deduplication,
+ * never clicks Unlike, and trips circuit breaker on 429/login redirect/challenge.
+ */
+export async function likePostViaBrowser(params: {
+  store: GrowthStore;
+  accountHandle: string;
+  tweetId: string;
+  postUrl: string;
+  conversationId?: string | null;
+  now?: Date;
+}): Promise<{
+  ok: boolean;
+  disabled?: boolean;
+  status: BrowserLikeRecord['status'];
+  message: string;
+  record?: BrowserLikeRecord;
+}> {
+  const cleanAccount = cleanXHandle(params.accountHandle) || 'samywalters';
+  const cleanTweetId = params.tweetId.trim();
+  const now = params.now ?? new Date();
+  const safety = getBrowserLikeSafetyStatus(params.store, cleanAccount, now);
+
+  if (!safety.fullyEnabled) {
+    return {
+      ok: false,
+      disabled: true,
+      status: 'disabled_blocked',
+      message: safety.lockedReason ?? 'Browser liking is disabled by default (Safety Lock).',
+    };
+  }
+
+  // Deduplication: never re-like or accidentally unlike
+  const existing = params.store.getBrowserLike(cleanAccount, cleanTweetId);
+  if (existing && (existing.status === 'liked' || existing.status === 'already_liked')) {
+    return {
+      ok: true,
+      status: 'already_liked',
+      message: `Post ${cleanTweetId} was already liked by @${cleanAccount}.`,
+      record: existing,
+    };
+  }
+
+  // Rate limits
+  if (safety.likesLastHour >= safety.maxLikesPerHour) {
+    const rec = params.store.recordBrowserLike({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: cleanTweetId,
+      postUrl: params.postUrl,
+      status: 'rate_limited',
+      error: `Hourly like cap reached (${safety.likesLastHour}/${safety.maxLikesPerHour})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+  if (safety.likesLast24h >= safety.maxLikesPerDay) {
+    const rec = params.store.recordBrowserLike({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: cleanTweetId,
+      postUrl: params.postUrl,
+      status: 'rate_limited',
+      error: `Daily like cap reached (${safety.likesLast24h}/${safety.maxLikesPerDay})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  // Cooldown spacing (minimum 60s between browser likes)
+  const sinceLastMs = now.getTime() - LAST_BROWSER_LIKE_MS;
+  if (LAST_BROWSER_LIKE_MS > 0 && sinceLastMs < 60_000) {
+    const waitSec = Math.ceil((60_000 - sinceLastMs) / 1000);
+    return {
+      ok: false,
+      status: 'rate_limited',
+      message: `Cooldown active: wait ${waitSec}s before next browser like.`,
+    };
+  }
+
+  const resolved = resolveAuthenticatedBrowserSession(params.store, cleanAccount);
+  if (!resolved) {
+    const rec = params.store.recordBrowserLike({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: cleanTweetId,
+      postUrl: params.postUrl,
+      status: 'failed',
+      error: `No VM X browser session found for @${cleanAccount}.`,
+    });
+    return { ok: false, status: 'failed', message: rec.error!, record: rec };
+  }
+
+  return withBrowserLock(async () => {
+    const { browser, context } = await launchXBrowserContext(resolved.session.cookies);
+    try {
+      const page = await context.newPage();
+      let favoriteConfirmed = false;
+      let rateLimitHit = false;
+
+      page.on('response', (res) => {
+        const u = res.url();
+        if (/FavoriteTweet/i.test(u)) {
+          if (res.status() === 200) favoriteConfirmed = true;
+          if (res.status() === 429 || res.status() === 403) rateLimitHit = true;
+        }
+      });
+
+      await page.goto(params.postUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.waitForTimeout(2_500);
+
+      if (/\/i\/flow\/login|\/login|account\/access/i.test(page.url())) {
+        params.store.setBrowserLikeSettingEnabled(false);
+        const rec = params.store.recordBrowserLike({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          status: 'failed',
+          error: 'Circuit breaker tripped: X redirected to login/verification. Browser liking auto-disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      const alreadyLiked = await page.evaluate(() => {
+        const unlikeBtn =
+          document.querySelector('button[data-testid="unlike"]') ||
+          document.querySelector('button[aria-label*="Liked" i], button[aria-label*="Unlike" i]');
+        return Boolean(unlikeBtn);
+      });
+      if (alreadyLiked) {
+        const rec = params.store.recordBrowserLike({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          status: 'already_liked',
+        });
+        return { ok: true, status: 'already_liked', message: 'Post was already liked on X.', record: rec };
+      }
+
+      const likeBtn = page
+        .locator('button[data-testid="like"], button[aria-label*="Like" i]')
+        .first();
+      if ((await likeBtn.count()) === 0) {
+        const rec = params.store.recordBrowserLike({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          status: 'failed',
+          error: 'Could not locate Like button on X status page.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await likeBtn.hover();
+      await page.waitForTimeout(350 + Math.floor(Math.random() * 400));
+      await likeBtn.click();
+      await page.waitForTimeout(1_800);
+
+      if (rateLimitHit) {
+        params.store.setBrowserLikeSettingEnabled(false);
+        const rec = params.store.recordBrowserLike({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          status: 'failed',
+          error: 'Circuit breaker tripped: X returned 403/429 on FavoriteTweet. Browser liking auto-disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      const flippedToLiked = await page.evaluate(() => {
+        return Boolean(
+          document.querySelector('button[data-testid="unlike"]') ||
+            document.querySelector('button[aria-label*="Liked" i], button[aria-label*="Unlike" i]'),
+        );
+      });
+
+      if (!favoriteConfirmed && !flippedToLiked) {
+        const rec = params.store.recordBrowserLike({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: cleanTweetId,
+          postUrl: params.postUrl,
+          status: 'failed',
+          error: 'Clicked Like, but neither FavoriteTweet 200 nor Liked state was confirmed.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      LAST_BROWSER_LIKE_MS = Date.now();
+      const rec = params.store.recordBrowserLike({
+        accountHandle: cleanAccount,
+        conversationId: params.conversationId,
+        tweetId: cleanTweetId,
+        postUrl: params.postUrl,
+        status: 'liked',
+      });
+      return { ok: true, status: 'liked', message: `Liked post ${cleanTweetId} via VM browser.`, record: rec };
+    } finally {
+      await browser.close();
+    }
+  });
 }

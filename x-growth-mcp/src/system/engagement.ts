@@ -24,7 +24,16 @@ import type {
   ReplyOption,
   SocialAccountRecord,
   SuggestionStyle,
+  ThreadPeerRepliesRecord,
 } from './db.js';
+import {
+  fetchThreadPeerRepliesViaBrowser,
+  resolveAuthenticatedBrowserSession,
+} from './browser-harvester.js';
+import {
+  buildPeerRepliesPromptBlock,
+  checkPeerReplyEcho,
+} from './thread-context.js';
 import {
   computeCrmPriorityBoost,
   DEFAULT_MAX_THREAD_TURNS,
@@ -438,13 +447,16 @@ export function extractPostArgument(
   }
 
   const vsMatch = cleaned.match(
-    /\b([A-Za-z0-9$][A-Za-z0-9$./-]{1,20})\s+(?:vs\.?|versus|over|instead of)\s+([A-Za-z0-9$][A-Za-z0-9$./-]{1,20})\b/i,
+    /\b([A-Za-z0-9$][A-Za-z0-9$-]{1,20})\s+(?:vs\.?|versus|over|instead of)\s+([A-Za-z0-9$][A-Za-z0-9$-]{1,20})\b/i,
   );
+  const compA = vsMatch?.[1]?.replace(/\.+$/, '').trim() ?? '';
+  const compB = vsMatch?.[2]?.replace(/\.+$/, '').trim() ?? '';
   const comparison: [string, string] | null =
-    vsMatch &&
-    !GENERIC_REPLY_STOPWORDS.has(vsMatch[1]!.trim().toLowerCase()) &&
-    !GENERIC_REPLY_STOPWORDS.has(vsMatch[2]!.trim().toLowerCase())
-      ? [vsMatch[1]!.trim(), vsMatch[2]!.trim()]
+    compA &&
+    compB &&
+    !GENERIC_REPLY_STOPWORDS.has(compA.toLowerCase()) &&
+    !GENERIC_REPLY_STOPWORDS.has(compB.toLowerCase())
+      ? [compA, compB]
       : null;
 
   let stance: PostArgument['stance'] = 'claim';
@@ -705,6 +717,7 @@ export function buildReplyGenerationPrompt(params: {
   threadHistory?: ConversationTurnRecord[];
   person?: PersonRecord | null;
   linkedContext?: LinkedPageContext | null;
+  threadPeerReplies?: ThreadPeerRepliesRecord | null;
   store?: GrowthStore;
   retryFeedback?: string;
 }): string {
@@ -759,6 +772,7 @@ export function buildReplyGenerationPrompt(params: {
   const learningBlock = params.store
     ? buildLearningPromptBlock(params.store, params.account.id, params.tweet.text)
     : '';
+  const peerRepliesBlock = buildPeerRepliesPromptBlock(params.threadPeerReplies);
 
   if (customCfg?.customReplyPromptOverride?.trim()) {
     return renderDynamicTemplate(customCfg.customReplyPromptOverride.trim(), {
@@ -800,7 +814,7 @@ ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
 ${productBlock}
 
 ${corpus.promptGuidelines}
-${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${peerRepliesBlock ? `\n${peerRepliesBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
 ${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
 TARGET POST BY @${params.tweet.authorHandle}:
 "${params.tweet.text}"
@@ -813,9 +827,10 @@ EXTRACTED ARGUMENT TO RESPOND TO (do NOT reply only to the broad topic):
 ${isSupport ? '\nCRITICAL SUPPORT GUARDRAIL: This is a support request. Be helpful and concrete using ONLY verified product facts. Never fabricate features or promise unconfirmed timelines.\n' : ''}
 
 STRICT X-NATIVE HUMAN QUALITY & GROWTH ENGAGEMENT TEST (MANDATORY — must score >= 2/3):
-- GOAL: Earn genuine author reply-backs (+75 Phoenix weight), mutual follows, and builder goodwill while keeping @${params.account.handle}'s authentic builder voice.
-- CONSTRUCTIVE PEER TONE (CRITICAL): Act like a sharp, friendly fellow founder/engineer. Build on their insight, add helpful nuance, or ask a curious question. NEVER condescend, mock someone's launch ("just another app", "redundant bloat", "wild"), trash ecosystems like Base, or default to cynical "looks great until [failure]" put-downs unless the post itself explicitly asks for critical risk analysis.
-- Zero empty flattery ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats. Instead show respect through sharp specificity.
+- GOAL: Earn genuine author reply-backs (+75 Phoenix weight), mutual follows, and builder goodwill while keeping @${params.account.handle}'s authentic technical builder voice.
+- ${isPersonal ? 'OPTIMISTIC TECHNICAL BUILDER TONE (CRITICAL FOR @' + params.account.handle + '): Be optimistic, curious, energized, and technically sharp. Less critical and less opinionated — build on what is working or exciting about their engineering/product instead of poking holes, being contrarian, or lecturing. Even when discussing hard engineering constraints, frame them around what is cool to solve.' : 'CONSTRUCTIVE PEER TONE (CRITICAL): Act like a sharp, friendly fellow founder/engineer. Build on their insight, add helpful nuance, or ask a curious question.'}
+- NEVER condescend, mock someone's launch ("just another app", "redundant bloat", "wild"), trash ecosystems like Base, or default to cynical "looks great until [failure]" put-downs unless the post itself explicitly asks for critical risk analysis.
+- Zero empty flattery ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats. Instead show genuine enthusiasm through sharp technical specificity.
 - Respond directly to ONE specific detail, claim, number, or question in the target post.
 - Keep each reply short and punchy (ideally ${styleCfg.targetReplyWords.min}-${styleCfg.targetReplyWords.max} words, strictly <= ${maxReplyChars} characters, 1 sentence).
 - Sound like a real Web3/AI builder on X, NOT an AI assistant or LinkedIn commentator.
@@ -823,9 +838,9 @@ STRICT X-NATIVE HUMAN QUALITY & GROWTH ENGAGEMENT TEST (MANDATORY — must score
 ${params.retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${params.retryFeedback}\n` : ''}
 
 Generate 3 distinct X-native growth suggestions:
-1. "conversational": one genuinely curious, respectful engineer-to-engineer question tied to THIS post that makes the author want to reply back.
-2. "insightful": one constructive technical observation, helpful detail, or complementary takeaway that adds real value to their argument.
-3. "opinionated": one crisp, confident founder take or forward-looking trade-off ("even better when X", "the real unlock here is Y") — thoughtful and engaging, never snarky or dismissive.
+1. "conversational": one warm, genuinely curious engineer-to-engineer question about how they built it or what they're unlocking next.
+2. "insightful": one optimistic, concrete technical observation highlighting why a mechanism, infra choice, or UX detail works cleanly.
+3. "opinionated": ${isPersonal ? 'one upbeat, forward-looking technical builder take ("this makes X way cleaner for...", "the underrated upside here is...") — constructive and energized, NEVER critical or contrarian.' : 'one crisp, forward-looking trade-off or builder perspective — constructive and engaging, never snarky or dismissive.'}
 
 Return STRICT JSON:
 {
@@ -847,6 +862,7 @@ export async function generateThreeReplyOptions(params: {
   threadHistory?: ConversationTurnRecord[];
   person?: PersonRecord | null;
   linkedContext?: LinkedPageContext | null;
+  threadPeerReplies?: ThreadPeerRepliesRecord | null;
   store?: GrowthStore;
   geminiApiKey?: string;
   openRouterApiKey?: string;
@@ -895,6 +911,7 @@ export async function generateThreeReplyOptions(params: {
       threadHistory: priorTurns,
       person: params.person,
       linkedContext: params.linkedContext,
+      threadPeerReplies: params.threadPeerReplies,
       store: params.store,
       retryFeedback,
     });
@@ -913,6 +930,13 @@ export async function generateThreeReplyOptions(params: {
         return;
       }
       const spec = validateReplySpecificity(text, params.tweet.text, combinedParentContext);
+      const echo = checkPeerReplyEcho(text, params.threadPeerReplies?.peerReplies);
+      if (echo.isEcho) {
+        rejections.push(
+          `${style}: too similar (${Math.round(echo.maxSimilarity * 100)}%) to existing peer reply by ${echo.matchedHandle ?? 'another user'} — pick a fresh technical angle`,
+        );
+        return;
+      }
       const grade = gradeReplyGroxStyle({
         replyText: text,
         postText: params.tweet.text,
@@ -983,6 +1007,8 @@ export async function discoverOutboundOpportunities(params: {
   geminiJson?: typeof callGeminiJson;
   fetchLinkedUrls?: boolean;
   linkFetchImpl?: typeof fetch;
+  scanThreadReplies?: boolean;
+  maxThreadScans?: number;
   now?: Date;
 }): Promise<{
   account: string;
@@ -1098,6 +1124,12 @@ export async function discoverOutboundOpportunities(params: {
   const added: ConversationRecord[] = [];
   let duplicateCount = 0;
   let lowGroxSkippedCount = 0;
+  let threadScansRun = 0;
+  const maxThreadScans = Math.max(0, Math.min(15, params.maxThreadScans ?? 6));
+  const shouldScanThreads =
+    params.scanThreadReplies !== false &&
+    maxThreadScans > 0 &&
+    Boolean(resolveAuthenticatedBrowserSession(params.store, account.handle));
 
   for (const cand of scored) {
     if (added.length >= targetAdd) break;
@@ -1130,12 +1162,30 @@ export async function discoverOutboundOpportunities(params: {
         ? await fetchLinkedContext(cand.tweet.text, { fetchImpl: params.linkFetchImpl })
         : null;
 
+    let threadPeerReplies = params.store.getThreadPeerReplies(cand.tweet.id, 12);
+    if (!threadPeerReplies && shouldScanThreads && threadScansRun < maxThreadScans) {
+      if (threadScansRun > 0) {
+        await new Promise((r) => setTimeout(r, 1_500 + Math.floor(Math.random() * 1_000)));
+      }
+      const scanned = await fetchThreadPeerRepliesViaBrowser({
+        store: params.store,
+        postUrl: cand.tweet.url,
+        postId: cand.tweet.id,
+        authorHandle: cand.tweet.authorHandle,
+        focalPostText: cand.tweet.text,
+        sessionHandle: account.handle,
+      });
+      threadPeerReplies = scanned.record;
+      threadScansRun += 1;
+    }
+
     const options = await generateThreeReplyOptions({
       tweet: cand.tweet,
       account,
       topic: cand.topic,
       person: cand.person,
       linkedContext,
+      threadPeerReplies,
       store: params.store,
       geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
       geminiJson: params.geminiJson,
@@ -1439,6 +1489,8 @@ export async function scanInboundInteractions(params: {
   geminiJson?: typeof callGeminiJson;
   fetchLinkedUrls?: boolean;
   linkFetchImpl?: typeof fetch;
+  scanThreadReplies?: boolean;
+  maxThreadScans?: number;
   now?: Date;
 }): Promise<{
   scannedHandles: string[];

@@ -73,6 +73,10 @@ import {
   buildWeeklySelfTuningDigest,
   sendWeeklySelfTuningDigest,
 } from '../system/digest.js';
+import {
+  getBrowserLikeSafetyStatus,
+  likePostViaBrowser,
+} from '../system/browser-harvester.js';
 import type { GrowthTelegramBot } from '../system/telegram-bot.js';
 import { analyzeAccountFromTweets } from './profile.js';
 
@@ -666,6 +670,10 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           .boolean()
           .optional()
           .describe('Use Gemini to write argument-specific 3-style replies with anti-generic rejection gate (defaults to true when GEMINI_API_KEY is configured)'),
+        scan_thread_replies: z
+          .boolean()
+          .optional()
+          .describe('Scan existing human peer replies via VM browser to match thread vibe without echoing (defaults to true when browser session exists)'),
         notify_telegram: z.boolean().optional().describe('Send top high-priority discoveries to Telegram if bot is configured'),
       },
     },
@@ -680,6 +688,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           hoursBack: args.hours_back,
           minScore: args.min_score,
           useGemini: args.use_gemini ?? Boolean(deps.getGeminiApiKey()?.trim()),
+          scanThreadReplies: args.scan_thread_replies,
           geminiApiKey: deps.getGeminiApiKey(),
           geminiJson: deps.geminiJson,
           now: deps.now(),
@@ -2105,6 +2114,70 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             : ['- None registered']),
         ].join('\n');
         return ok(md, { telemetry });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // =========================================================================
+  // 17. Safety-Locked VM Browser Like Tool (Disabled by Default)
+  // =========================================================================
+  server.registerTool(
+    'x_browser_like_post',
+    {
+      title: 'VM Browser Post Like (Safety-Locked OFF by Default)',
+      description:
+        'Checks browser like safety lock / rate-limit usage (`action="status"`) or likes a post via VM Chromium (`action="like"`). Strictly disabled by default until both X_BROWSER_LIKE_ENABLED=1 and workspace browser_like_enabled=1 are explicitly enabled.',
+      inputSchema: {
+        action: z.enum(['status', 'like']).default('status'),
+        account_handle: z.string().optional().describe('Connected account handle (default: samywalters)'),
+        conversation_id: z.string().optional().describe('Optional conversation ID to resolve tweetId & URL'),
+        tweet_id: z.string().optional().describe('X post ID'),
+        post_url: z.string().optional().describe('X post URL'),
+      },
+    },
+    async (args) => {
+      try {
+        const handle = cleanXHandle(args.account_handle ?? 'samywalters') || 'samywalters';
+        if (args.action === 'status') {
+          const st = getBrowserLikeSafetyStatus(deps.store, handle, deps.now());
+          const md = [
+            `## Browser Like Safety Status (@${handle})`,
+            `- **State:** **${st.fullyEnabled ? 'ENABLED' : 'LOCKED OFF (Disabled by Default)'}**${st.lockedReason ? ` — ${st.lockedReason}` : ''}`,
+            `- **Caps:** ${st.likesLastHour}/${st.maxLikesPerHour} per hour · ${st.likesLast24h}/${st.maxLikesPerDay} per 24h`,
+            `- **Audit entries:** ${st.recentLikes.length}`,
+          ].join('\n');
+          return ok(md, { safety: st });
+        }
+
+        let tweetId = args.tweet_id?.trim() ?? '';
+        let postUrl = args.post_url?.trim() ?? '';
+        if (args.conversation_id) {
+          const conv = deps.store.getConversation(args.conversation_id);
+          if (conv) {
+            tweetId = tweetId || conv.sourcePostId;
+            postUrl = postUrl || conv.originalPostUrl;
+          }
+        }
+        if (!tweetId || !postUrl) {
+          return fail('Provide conversation_id or both tweet_id and post_url for action="like".');
+        }
+        const res = await likePostViaBrowser({
+          store: deps.store,
+          accountHandle: handle,
+          tweetId,
+          postUrl,
+          conversationId: args.conversation_id ?? null,
+          now: deps.now(),
+        });
+        if (!res.ok) {
+          return ok(
+            `Browser like blocked (${res.status}): ${res.message}`,
+            res as unknown as Record<string, unknown>,
+          );
+        }
+        return ok(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

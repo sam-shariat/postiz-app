@@ -55,6 +55,15 @@ import {
   syncPlaybookWatchlistToAccounts,
 } from './playbooks.js';
 import {
+  getBrowserLikeSafetyStatus,
+  likePostViaBrowser,
+} from './browser-harvester.js';
+import {
+  analyzeThreadPeerReplies,
+  buildPeerRepliesPromptBlock,
+  checkPeerReplyEcho,
+} from './thread-context.js';
+import {
   syncWatchlistFromEngagements,
   syncWatchlistFromLikes,
 } from './watchlist-sync.js';
@@ -139,6 +148,8 @@ function makeTweet(overrides: Partial<XTweet> & { id: string; text: string }): X
     isQuote: overrides.isQuote ?? false,
     quotedText: overrides.quotedText ?? null,
     quotedAuthor: overrides.quotedAuthor ?? null,
+    inReplyToHandle: overrides.inReplyToHandle ?? null,
+    inReplyToId: overrides.inReplyToId ?? null,
   };
 }
 
@@ -1542,7 +1553,7 @@ describe('Interactive Command Center Dashboard & API', () => {
         accounts: Array<{ handle: string }>;
       };
       assert.equal(state.ok, true);
-      assert.equal(state.server.tools, 32);
+      assert.equal(state.server.tools, 33);
       assert.equal(state.accounts.length, 2);
 
       // 4. Pause toggle
@@ -1722,6 +1733,16 @@ describe('Interactive Command Center Dashboard & API', () => {
         body: JSON.stringify({ jobName: 'dispatch_tick' }),
       });
       assert.equal(blockedDisp.status, 403);
+
+      // Browser Like Safety Lock must return 403 disabled by default
+      const blockedLike = await fetch(`${base}/api/dashboard/browser/like-post`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ conversationId: conv.id }),
+      });
+      assert.equal(blockedLike.status, 403);
+      const blockedLikeJson = (await blockedLike.json()) as { disabled?: boolean };
+      assert.equal(blockedLikeJson.disabled, true);
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       store.close();
@@ -3207,5 +3228,128 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
     assert.equal(samyTweets[0]?.isReply, true);
     assert.equal(samyTweets[0]?.inReplyToHandle, 'vela_exchange');
     assert.equal(samyTweets[0]?.inReplyToId, '1749370000000000000');
+  });
+
+  it('scores human peer replies, blocks echo drafts, uses optimistic technical @samywalters prompt, and locks browser liking OFF by default', async () => {
+    const store = new GrowthStore(':memory:');
+    const prevLikeEnv = process.env.X_BROWSER_LIKE_ENABLED;
+    delete process.env.X_BROWSER_LIKE_ENABLED;
+    try {
+      const samy = store.getAccountByHandle('samywalters')!;
+      assert.ok(samy.voiceProfile.tone.some((t) => t.toLowerCase().includes('optimistic')));
+
+      const focalPost = makeTweet({
+        id: '9001001',
+        authorHandle: 'jessepollak',
+        text: 'we shipped smart wallet session keys on Base so consumer apps skip seed phrases completely',
+      });
+
+      const rawThread: XTweet[] = [
+        focalPost,
+        makeTweet({
+          id: '9001002',
+          authorHandle: 'spam_bot',
+          text: 'LFG! DM me for 100x airdrop https://scam.xyz',
+          inReplyToId: '9001001',
+          inReplyToHandle: 'jessepollak',
+          likes: 50,
+        }),
+        makeTweet({
+          id: '9001003',
+          authorHandle: 'ai_slop_bot',
+          text: "It's not just wallets, it's a seamless game-changer — let's unpack how this elevates web3",
+          inReplyToId: '9001001',
+          inReplyToHandle: 'jessepollak',
+          likes: 3,
+        }),
+        makeTweet({
+          id: '9001004',
+          authorHandle: 'real_builder_1',
+          text: '@jessepollak cutting seed phrases out of session one is huge, how fast are passkey confirmations on mobile?',
+          inReplyToId: '9001001',
+          inReplyToHandle: 'jessepollak',
+          likes: 18,
+          replies: 2,
+        }),
+        makeTweet({
+          id: '9001005',
+          authorHandle: 'jessepollak',
+          text: '@real_builder_1 under 400ms on Base mainnet now!',
+          inReplyToId: '9001004',
+          inReplyToHandle: 'real_builder_1',
+          likes: 22,
+        }),
+        makeTweet({
+          id: '9001006',
+          authorHandle: 'real_builder_2',
+          text: 'session keys with spend caps make recurring onchain flows feel like normal fintech apps',
+          inReplyToId: '9001001',
+          inReplyToHandle: 'jessepollak',
+          likes: 9,
+        }),
+      ];
+
+      const analysis = analyzeThreadPeerReplies({
+        rawTweets: rawThread,
+        focalPostId: focalPost.id,
+        focalAuthorHandle: focalPost.authorHandle,
+        focalPostText: focalPost.text,
+      });
+      assert.equal(analysis.peerReplies.length, 2);
+      assert.equal(analysis.peerReplies[0]?.authorHandle, 'real_builder_1');
+      assert.equal(analysis.peerReplies[0]?.authorEngaged, true);
+
+      const savedRec = store.upsertThreadPeerReplies({
+        sourcePostId: focalPost.id,
+        postUrl: focalPost.url,
+        authorHandle: focalPost.authorHandle,
+        scannedCount: analysis.scannedCount,
+        peerReplies: analysis.peerReplies,
+        vibeSummary: analysis.vibeSummary,
+      });
+
+      const peerBlock = buildPeerRepliesPromptBlock(savedRec);
+      assert.ok(peerBlock.includes('LIVE HUMAN REPLIES IN THIS THREAD'));
+      assert.ok(peerBlock.includes('AUTHOR REPLIED'));
+
+      const prompt = buildReplyGenerationPrompt({
+        tweet: focalPost,
+        account: samy,
+        arg: extractPostArgument(focalPost.text),
+        threadPeerReplies: savedRec,
+        store,
+      });
+      assert.ok(prompt.includes('OPTIMISTIC TECHNICAL BUILDER TONE'));
+      assert.ok(prompt.includes('ANTI-ECHO RULE'));
+
+      const echoCheck = checkPeerReplyEcho(
+        'session keys with spend caps make recurring onchain flows feel just like normal fintech apps',
+        savedRec.peerReplies,
+      );
+      assert.equal(echoCheck.isEcho, true);
+
+      const freshCheck = checkPeerReplyEcho(
+        'curious if session key rotation works cleanly across multiple smart wallet devices on Base?',
+        savedRec.peerReplies,
+      );
+      assert.equal(freshCheck.isEcho, false);
+
+      // Browser Like Dual-Gate Lock must stay OFF by default
+      const safety = getBrowserLikeSafetyStatus(store, 'samywalters');
+      assert.equal(safety.fullyEnabled, false);
+      const blocked = await likePostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweetId: focalPost.id,
+        postUrl: focalPost.url,
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.disabled, true);
+      assert.equal(blocked.status, 'disabled_blocked');
+    } finally {
+      if (prevLikeEnv === undefined) delete process.env.X_BROWSER_LIKE_ENABLED;
+      else process.env.X_BROWSER_LIKE_ENABLED = prevLikeEnv;
+      store.close();
+    }
   });
 });

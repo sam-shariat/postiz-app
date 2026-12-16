@@ -364,7 +364,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
         <div class="brand">
           <span class="brand-dot"></span>
           <div>
-            <div class="brand-title">Setova Growth OS</div>
+            <div class="brand-title">Setova Social</div>
             <div class="brand-sub" id="subMeta">Loading live status...</div>
           </div>
         </div>
@@ -372,26 +372,26 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       </div>
 
       <nav class="nav-scroll" id="tabsNav" aria-label="Primary workbench sections">
-        <div class="nav-group">Daily Desk</div>
+        <div class="nav-group">Daily</div>
         <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')"><span>Overview</span></button>
-        <button class="tab-btn" data-tab="inbound" onclick="switchTab('inbound')"><span>Inbound</span><span class="tab-cnt" id="cnt-inbound">0</span></button>
-        <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')"><span>Outbound</span><span class="tab-cnt" id="cnt-outbound">0</span></button>
-        <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')"><span>Dispatch &amp; Optimizer</span><span class="tab-cnt" id="cnt-dispatch">0</span></button>
+        <button class="tab-btn" data-tab="inbound" onclick="switchTab('inbound')"><span>Replies to Me</span><span class="tab-cnt" id="cnt-inbound">0</span></button>
+        <button class="tab-btn" data-tab="outbound" onclick="switchTab('outbound')"><span>Posts to Reply To</span><span class="tab-cnt" id="cnt-outbound">0</span></button>
+        <button class="tab-btn" data-tab="dispatch" onclick="switchTab('dispatch')"><span>Scheduled Queue</span><span class="tab-cnt" id="cnt-dispatch">0</span></button>
 
-        <div class="nav-group">Studio &amp; Content</div>
+        <div class="nav-group">Create</div>
         <button class="tab-btn" data-tab="voices" onclick="switchTab('voices')"><span>Voices</span><span class="tab-cnt" id="cnt-voices">0</span></button>
         <button class="tab-btn" data-tab="campaigns" onclick="switchTab('campaigns')"><span>Campaigns</span><span class="tab-cnt" id="cnt-campaigns">0</span></button>
         <button class="tab-btn" data-tab="playbooks" onclick="switchTab('playbooks')"><span>Playbooks</span><span class="tab-cnt" id="cnt-playbooks">0</span></button>
         <button class="tab-btn" data-tab="github" onclick="switchTab('github')"><span>Projects</span><span class="tab-cnt" id="cnt-github">0</span></button>
 
-        <div class="nav-group">Intelligence &amp; System</div>
-        <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')"><span>CRM</span><span class="tab-cnt" id="cnt-crm">0</span></button>
-        <button class="tab-btn" data-tab="learning" onclick="switchTab('learning')"><span>Voice &amp; Learning</span><span class="tab-cnt" id="cnt-learning">0</span></button>
-        <button class="tab-btn" data-tab="config" onclick="switchTab('config')"><span>Config &amp; Prompts</span></button>
+        <div class="nav-group">Memory &amp; Settings</div>
+        <button class="tab-btn" data-tab="crm" onclick="switchTab('crm')"><span>People</span><span class="tab-cnt" id="cnt-crm">0</span></button>
+        <button class="tab-btn" data-tab="learning" onclick="switchTab('learning')"><span>Memory &amp; Learning</span><span class="tab-cnt" id="cnt-learning">0</span></button>
+        <button class="tab-btn" data-tab="config" onclick="switchTab('config')"><span>Settings &amp; Rules</span></button>
       </nav>
 
       <div class="sidebar-foot">
-        <div class="nav-group" style="padding:0 0 4px;">Voice Studios</div>
+        <div class="nav-group" style="padding:0 0 4px;">Voice Profiles</div>
         <div id="sidebarVoices"></div>
       </div>
     </aside>
@@ -405,10 +405,10 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
           </div>
 
           <div class="actions">
-            <button class="sm jade" id="btnScanInbound" onclick="runScanInbound()">Scan Inbound</button>
-            <button class="sm jade" id="btnDiscoverOutbound" onclick="runDiscoverOutbound()">Discover Outbound</button>
-            <button class="sm" id="btnSyncPostiz" onclick="runSyncPostiz()">Sync Postiz</button>
-            <button class="sm" id="btnPauseToggle" onclick="togglePause()">Pause All</button>
+            <button class="sm jade" id="btnScanInbound" onclick="runScanInbound()">Check Replies</button>
+            <button class="sm jade" id="btnDiscoverOutbound" onclick="runDiscoverOutbound()">Find Posts</button>
+            <button class="sm" id="btnSyncPostiz" onclick="runSyncPostiz()">Sync Accounts</button>
+            <button class="sm" id="btnPauseToggle" onclick="togglePause()">Pause Sending</button>
             <button class="sm ghost" onclick="loadState(true)">Refresh</button>
             <a class="btn sm ghost" id="postizLink" href="https://postiz.ai-cdn.xyz" target="_blank" rel="noreferrer">Postiz ↗</a>
             <button class="sm ghost" onclick="logout()">Sign Out</button>
@@ -417,7 +417,7 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
       </header>
 
       <main class="wrap" id="appRoot">
-        <div class="empty">Loading Command Center...</div>
+        <div class="empty">Loading your workspace...</div>
       </main>
     </div>
   </div>
@@ -546,15 +546,15 @@ function renderRegenConfigDrawer(surface, id, submitFnName, quickFnCall) {
   const btnId = 'regen-go-' + esc(surface) + '-' + esc(id);
   return '<div class="subcard" style="margin-top:10px;border-color:rgba(96,165,250,.45);background:rgba(15,23,42,.55);">'
     + '<div class="row between" style="margin-bottom:7px;">'
-    + '<strong style="font-size:12.2px;color:#93C5FD;">Regenerate Direction (Priority Override · Saved to Learning)</strong>'
+    + '<strong style="font-size:12.2px;color:#93C5FD;">How should we rewrite this? (Saved to your style)</strong>'
     + '<button type="button" class="xs ghost" onclick="toggleRegenDrawer(\\'' + esc(key) + '\\')">Close</button>'
     + '</div>'
     + '<div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;">' + pillsHtml + '</div>'
     + scanHtml
     + '<div class="row" style="gap:8px;">'
-    + '<input type="text" id="regennote-' + esc(key) + '" value="' + esc(noteVal) + '" oninput="setRegenCustomNote(\\'' + esc(key) + '\\', this.value)" placeholder="Priority custom note (overrides other rules, e.g. focus on Base latency, keep under 110 chars)" style="flex:1;min-width:220px;" />'
-    + '<button type="button" class="sm primary" id="' + btnId + '" onclick="' + submitFnName + '(\\'' + esc(id) + '\\', false)">Regenerate with Direction</button>'
-    + '<button type="button" class="sm ghost" onclick="' + quickFnCall + '">Quick Regen</button>'
+    + '<input type="text" id="regennote-' + esc(key) + '" value="' + esc(noteVal) + '" oninput="setRegenCustomNote(\\'' + esc(key) + '\\', this.value)" placeholder="Add a custom note (e.g. focus on Base speed, keep under 110 chars)" style="flex:1;min-width:220px;" />'
+    + '<button type="button" class="sm primary" id="' + btnId + '" onclick="' + submitFnName + '(\\'' + esc(id) + '\\', false)">Rewrite with Note</button>'
+    + '<button type="button" class="sm ghost" onclick="' + quickFnCall + '">Quick Rewrite</button>'
     + '</div>'
     + '</div>';
 }
@@ -750,23 +750,23 @@ function renderOverview() {
             <div class="muted">\${a.campaignPosts.total} posts</div>
           </div>
           <div class="subcard">
-            <div class="kpi-label">Outbound</div>
+            <div class="kpi-label">Posts to Reply To</div>
             <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.outboundQueue.pending + a.outboundQueue.saved} open</div>
             <div class="muted">\${a.outboundQueue.publishedManually} sent</div>
           </div>
           <div class="subcard">
-            <div class="kpi-label">Inbound</div>
+            <div class="kpi-label">Replies to Me</div>
             <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.inbound.pending} pending</div>
-            <div class="muted">\${a.inbound.highPriorityPending} high prio</div>
+            <div class="muted">\${a.inbound.highPriorityPending} high priority</div>
           </div>
           <div class="subcard">
-            <div class="kpi-label">Phoenix</div>
+            <div class="kpi-label">Engagement Score</div>
             <div style="font-size:15.5px;font-weight:700;margin-top:3px;">\${a.metrics.phoenixQualityScore}</div>
-            <div class="muted">\${a.metrics.bookmarks} bm · \${a.metrics.replies} rep</div>
+            <div class="muted">\${a.metrics.bookmarks} saves · \${a.metrics.replies} replies</div>
           </div>
         </div>
         <div style="margin-top:12px;">
-          <div class="muted">Watchlist (\${wl.length} accounts):</div>
+          <div class="muted">Priority Accounts (\${wl.length}):</div>
           <div class="chips">\${wl.slice(0, 12).map((h) => '<span class="chip">@' + esc(h) + '</span>').join('')}\${wl.length > 12 ? '<span class="chip">+' + (wl.length - 12) + ' more</span>' : ''}</div>
         </div>
       </div>\`;
@@ -774,7 +774,7 @@ function renderOverview() {
 
   const cursorsHtml = STATE.cursors.length
     ? \`<div class="table-wrap"><table>
-        <thead><tr><th>Monitor Cursor</th><th>Last Success</th><th>Failures</th><th>Last Error</th></tr></thead>
+        <thead><tr><th>Feed</th><th>Last Checked</th><th>Errors</th><th>Details</th></tr></thead>
         <tbody>\${STATE.cursors.map((c) => \`
           <tr>
             <td class="mono">\${esc(c.cursorKey)}</td>
@@ -783,7 +783,7 @@ function renderOverview() {
             <td class="muted">\${c.lastError ? esc(c.lastError) : '—'}</td>
           </tr>\`).join('')}
         </tbody></table></div>\`
-    : '<div class="empty">No sync cursors recorded yet. Click <strong>Scan Inbound</strong> or <strong>Discover Outbound</strong> above.</div>';
+    : '<div class="empty">No sync activity yet. Click <strong>Check Replies</strong> or <strong>Find Posts</strong> above to start.</div>';
 
   const notifsHtml = STATE.notifications.length
     ? \`<div class="table-wrap"><table>
@@ -798,23 +798,23 @@ function renderOverview() {
             <td><a href="\${esc(n.originalPostUrl)}" target="_blank" rel="noreferrer">Open X ↗</a></td>
           </tr>\`).join('')}
         </tbody></table></div>\`
-    : '<div class="empty">No Telegram alerts sent yet. High-priority inbound replies and top outbound picks appear here automatically.</div>';
+    : '<div class="empty">No Telegram alerts yet. Important replies and top post picks will appear here automatically.</div>';
 
   return \`
     <div class="grid4">
-      <div class="card"><div class="kpi-label">Active Campaigns</div><div class="kpi-val">\${STATE.campaigns.length}</div><div class="kpi-sub">\${t.postsScheduled} scheduled · \${t.postsPublished} published · \${STATE.campaignPosts.length} posts</div></div>
-      <div class="card"><div class="kpi-label">Outbound Queue</div><div class="kpi-val">\${t.outboundQueuePending}</div><div class="kpi-sub">Target 3–4 sharp replies/day</div></div>
-      <div class="card"><div class="kpi-label">Inbound Inbox</div><div class="kpi-val">\${t.inboundPending}</div><div class="kpi-sub">\${t.manualRepliesSent} total replies sent</div></div>
-      <div class="card"><div class="kpi-label">CRM &amp; Style Bank</div><div class="kpi-val">\${STATE.people.length} people</div><div class="kpi-sub">\${STATE.config.replyPatterns.examples.length} X-native reply patterns</div></div>
+      <div class="card"><div class="kpi-label">Campaigns</div><div class="kpi-val">\${STATE.campaigns.length}</div><div class="kpi-sub">\${t.postsScheduled} scheduled · \${t.postsPublished} published · \${STATE.campaignPosts.length} posts</div></div>
+      <div class="card"><div class="kpi-label">Posts to Reply To</div><div class="kpi-val">\${t.outboundQueuePending}</div><div class="kpi-sub">Goal: 3–4 thoughtful replies/day</div></div>
+      <div class="card"><div class="kpi-label">Replies to Me</div><div class="kpi-val">\${t.inboundPending}</div><div class="kpi-sub">\${t.manualRepliesSent} replies sent</div></div>
+      <div class="card"><div class="kpi-label">People &amp; Examples</div><div class="kpi-val">\${STATE.people.length} people</div><div class="kpi-sub">\${STATE.config.replyPatterns.examples.length} real X reply examples</div></div>
     </div>
 
-    <div class="section-title"><span>Connected Accounts</span><button class="xs ghost" onclick="switchTab('config')">Edit Voices &amp; Prompts →</button></div>
+    <div class="section-title"><span>Connected Accounts</span><button class="xs ghost" onclick="switchTab('config')">Edit Rules &amp; Settings →</button></div>
     <div class="grid2">\${accountsHtml}</div>
 
-    <div class="section-title"><span>Scheduler &amp; Monitor Health</span></div>
+    <div class="section-title"><span>Sync Status</span></div>
     \${cursorsHtml}
 
-    <div class="section-title"><span>Recent Telegram Activity</span></div>
+    <div class="section-title"><span>Recent Telegram Alerts</span></div>
     \${notifsHtml}
   \`;
 }
@@ -923,7 +923,7 @@ function renderConversationsTab(kind) {
         <option value="reply" \${actionFilter === 'reply' ? 'selected' : ''}>Reply</option>
         <option value="quote_tweet" \${actionFilter === 'quote_tweet' ? 'selected' : ''}>Quote Tweet</option>
       </select>
-      <button class="xs ghost" onclick="purgeNonEnglishOutbound()" title="Skip any open non-English posts from queue">Clean Non-English</button>\` : ''}
+      <button class="xs ghost" onclick="purgeNonEnglishOutbound()" title="Hide non-English posts from For Review">Hide Non-English</button>\` : ''}
       <input type="text" placeholder="Search author, topic, keywords..." value="\${esc(search)}"
         oninput="FILTERS.\${isInbound ? 'inboundSearch' : 'outboundSearch'}=this.value; renderCurrentTab();" style="min-width:220px;flex:1;" />
       <span class="muted">\${filtered.length} shown</span>
@@ -931,8 +931,8 @@ function renderConversationsTab(kind) {
 
   if (!filtered.length) {
     const emptyMsg = statusFilter === 'review'
-      ? ('All caught up in For Review! Check <strong>Approved / Queued (' + cntApproved + ')</strong> or click <strong>' + (isInbound ? 'Scan Inbound' : 'Discover Outbound') + '</strong>.')
-      : ('No ' + (isInbound ? 'inbound interactions' : 'outbound opportunities') + ' in this view.');
+      ? ('All caught up! Check <strong>Approved / Scheduled (' + cntApproved + ')</strong> or click <strong>' + (isInbound ? 'Check Replies' : 'Find Posts') + '</strong>.')
+      : ('No ' + (isInbound ? 'replies' : 'posts') + ' in this view.');
     return filterBar + '<div class="empty">' + emptyMsg + '</div>';
   }
 
@@ -952,7 +952,7 @@ function renderConversationsTab(kind) {
       ? '<span class="pill purple">QUOTE TWEET</span>'
       : '<span class="pill blue">REPLY</span>';
 
-    const styleLabels = { insightful: 'Technical', opinionated: 'Builder Take', conversational: 'Question' };
+    const styleLabels = { insightful: 'Insightful', opinionated: 'Builder Take', conversational: 'Question' };
     const peerRec = STATE.threadPeerRepliesByPostId ? STATE.threadPeerRepliesByPostId[c.sourcePostId] : null;
     const likeSafe = STATE.browserLikeSafety || { fullyEnabled: false, lockedReason: 'Disabled by default (Safety Lock)' };
     const peerVibeHtml = peerRec && peerRec.peerReplies && peerRec.peerReplies.length
@@ -998,9 +998,9 @@ function renderConversationsTab(kind) {
             \${disp && disp.status === 'needs_manual_post' ? '<span class="pill warn">NEEDS MANUAL</span>' : ''}
           </div>
           <div class="row">
-            <span class="mono" style="color:var(--jade);">Score \${Math.round(c.relevanceScore)}</span>
+            <span class="mono" style="color:var(--jade);">\${Math.round(c.relevanceScore)}% match</span>
             <span class="muted">\${esc(fmtRel(c.discoveredAt))}</span>
-            <a class="btn xs ghost" href="\${esc(c.originalPostUrl)}" target="_blank" rel="noreferrer">Open X ↗</a>
+            <a class="btn xs ghost" href="\${esc(c.originalPostUrl)}" target="_blank" rel="noreferrer">View on X ↗</a>
           </div>
         </div>
 
@@ -1018,8 +1018,8 @@ function renderConversationsTab(kind) {
             <div class="row">\${variantBtns}</div>
             <div class="row">
               <span class="char-counter \${chars > maxReply ? 'over' : ''}" id="cc-\${esc(c.id)}">\${chars}/\${maxReply} chars</span>
-              <button class="xs ghost" id="regen-scan-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', true, false)" title="Scan live human replies in this thread via VM Chromium and regenerate">Scan Thread + Regen</button>
-              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="toggleRegenDrawer('reply:\${esc(c.id)}')">↻ Regenerate ▾</button>
+              <button class="xs ghost" id="regen-scan-\${esc(c.id)}" onclick="regenerateReplies('\${esc(c.id)}', true, false)" title="Read other replies on this post and write a fresh response">Read Thread &amp; Rewrite</button>
+              <button class="xs ghost" id="regen-\${esc(c.id)}" onclick="toggleRegenDrawer('reply:\${esc(c.id)}')">↻ Rewrite ▾</button>
             </div>
           </div>
           <textarea id="ta-\${esc(c.id)}" oninput="onDraftEdit('\${esc(c.id)}', this.value, \${maxReply})">\${esc(draft.text)}</textarea>
@@ -1028,15 +1028,15 @@ function renderConversationsTab(kind) {
 
           <div class="row between" style="margin-top:9px;">
             <div class="row">
-              <button class="sm primary" onclick="copyDraft('\${esc(c.id)}')">Copy Reply</button>
-              <button class="sm \${isQueued ? 'ok' : 'jade'}" onclick="queueDispatch('\${esc(c.id)}', '\${esc(c.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply')}')">\${isQueued ? 'Update Queued Reply' : 'Approve &amp; Queue'}</button>
-              <button class="sm" onclick="updateConv('\${esc(c.id)}', 'published')">Mark Published</button>
+              <button class="sm primary" onclick="copyDraft('\${esc(c.id)}')">Copy</button>
+              <button class="sm \${isQueued ? 'ok' : 'jade'}" onclick="queueDispatch('\${esc(c.id)}', '\${esc(c.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply')}')">\${isQueued ? 'Update Scheduled' : 'Approve &amp; Schedule'}</button>
+              <button class="sm" onclick="updateConv('\${esc(c.id)}', 'published')">Mark Sent</button>
             </div>
             <div class="row">
-              <button class="sm ghost" onclick="likeConvViaBrowser('\${esc(c.id)}')" title="\${esc(likeSafe.fullyEnabled ? 'Like post via VM browser' : (likeSafe.lockedReason || 'Disabled by default (Safety Lock)'))}" style="\${likeSafe.fullyEnabled ? '' : 'opacity:.6;'}">\${likeSafe.fullyEnabled ? '♡ Like' : '♡ Like (Locked)'}</button>
-              <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Bookmark</button>
-              <button class="sm ghost" onclick="enrichCrmProfile('\${esc(c.authorHandle)}', true)" title="Fetch bio, website link intel, and pinned post via VM browser">\${person && person.profileFetchedAt ? '↻ Profile' : 'Enrich Profile'}</button>
-              <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">Thread</button>
+              <button class="sm ghost" onclick="likeConvViaBrowser('\${esc(c.id)}')" title="\${esc(likeSafe.fullyEnabled ? 'Like this post on X' : (likeSafe.lockedReason || 'Auto-like is turned off for safety'))}" style="\${likeSafe.fullyEnabled ? '' : 'opacity:.6;'}">\${likeSafe.fullyEnabled ? '♡ Like' : '♡ Like (Off)'}</button>
+              <button class="sm ghost" onclick="updateConv('\${esc(c.id)}', 'saved')">Save</button>
+              <button class="sm ghost" onclick="enrichCrmProfile('\${esc(c.authorHandle)}', true)" title="Load author bio, website link, and pinned post">\${person && person.profileFetchedAt ? '↻ Profile' : 'Load Profile'}</button>
+              <button class="sm ghost" onclick="openThread('\${esc(c.id)}', '\${esc(c.authorHandle)}')">History</button>
               <button class="sm danger" onclick="toggleSkipDrawer('\${esc(c.id)}')">Skip ▾</button>
             </div>
           </div>
@@ -1060,7 +1060,7 @@ function renderConversationsTab(kind) {
           \${SKIP_DRAWER_OPEN[c.id] ? \`
             <div class="subcard" style="margin-top:10px;border-color:rgba(248,113,113,.38);">
               <div class="row between" style="margin-bottom:7px;">
-                <strong style="font-size:12.2px;color:#FCA5A5;">Why skip this? (Teaches AI &amp; filters future discovery)</strong>
+                <strong style="font-size:12.2px;color:#FCA5A5;">Why skip this post? (Helps improve future picks)</strong>
                 <button class="xs ghost" onclick="toggleSkipDrawer('\${esc(c.id)}')">Cancel</button>
               </div>
               <div class="row" style="margin-bottom:8px;">
@@ -1339,7 +1339,7 @@ function renderCampaignsTab() {
   const today = new Date().toISOString().slice(0, 10);
   const newCampaignDrawer = SHOW_NEW_CAMPAIGN ? \`
     <div class="card" style="margin-bottom:14px;border-color:rgba(216,255,64,.4);">
-      <strong style="display:block;margin-bottom:10px;">Create New Campaign (Run Multiple Projects in Parallel)</strong>
+      <strong style="display:block;margin-bottom:10px;">New Campaign</strong>
       <div class="grid3">
         <label class="field"><span>Campaign Template</span>
           <select id="ncMode" style="width:100%;">
@@ -1425,7 +1425,7 @@ function renderCampaignsTab() {
     </div>\` : '';
 
   if (!campaigns.length) {
-    return controls + newCampaignDrawer + '<div class="empty">No campaigns yet. Click <strong>+ New Campaign</strong> to create one for <strong>BaseTree (basetree.app)</strong>, <strong>Setova</strong>, or any custom project.</div>';
+    return controls + newCampaignDrawer + '<div class="empty">No campaigns yet. Click <strong>+ New Campaign</strong> to plan and schedule a series of posts.</div>';
   }
 
   const listHtml = posts.length
@@ -1476,7 +1476,7 @@ function renderCampaignsTab() {
             \`}
           </div>\`;
       }).join('')
-    : '<div class="empty">No posts in this campaign yet. Click <strong>+ Add Post</strong> above or ask ChatGPT MCP to draft posts into <code>' + esc(selectedId) + '</code>.</div>';
+    : '<div class="empty">No posts in this campaign yet. Click <strong>+ Add Post</strong> above or draft one from chat.</div>';
 
   return controls + newCampaignDrawer + campMeta + composer + listHtml;
 }
@@ -1612,7 +1612,7 @@ function renderPlaybooksTab() {
 
   const newDrawer = SHOW_NEW_PLAYBOOK ? \`
     <div class="card" style="margin-bottom:14px;border-color:rgba(96,165,250,.4);">
-      <strong style="display:block;margin-bottom:10px;">Create New Dynamic Community Playbook</strong>
+      <strong style="display:block;margin-bottom:10px;">New Community Playbook</strong>
       <div class="grid3">
         <label class="field"><span>Name</span><input type="text" id="npbName" placeholder="e.g. Solana Builders or AI Agents" style="width:100%;" /></label>
         <label class="field"><span>Natural Mentions (comma-separated)</span><input type="text" id="npbMentions" placeholder="@solana, @toly" style="width:100%;" /></label>
@@ -1657,19 +1657,19 @@ function renderPlaybooksTab() {
       <div class="row between" style="margin-bottom:10px;">
         <div>
           <div class="row">
-            <strong style="font-size:16px;">Draft a \${esc(active.name)} Post Now</strong>
+            <strong style="font-size:16px;">Draft \${esc(active.name)} Posts</strong>
             <span class="pill blue">\${esc(active.mentionHandles.slice(0, 4).join(' · '))}</span>
           </div>
-          <div class="muted">Generates 3 audited posts using this playbook's dynamic voice, natural mentions (max \${active.maxMentionsPerPost}), and +15m link/BaseScan self-reply note.</div>
+          <div class="muted">Creates 3 post options in this community's style, with natural mentions (max \${active.maxMentionsPerPost}) and a follow-up link note.</div>
         </div>
-        <button class="sm jade" onclick="syncPlaybookWatchlist('\${esc(active.id)}')">Sync \${active.communityWatchlist.length} Handles → Watchlist</button>
+        <button class="sm jade" onclick="syncPlaybookWatchlist('\${esc(active.id)}')">Add \${active.communityWatchlist.length} Builders to Priority List</button>
       </div>
       <div class="row">
         <select id="pbGenAcct">
           \${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}
         </select>
-        <input type="text" id="pbGenTopic" placeholder="What are you shipping/sharing on \${esc(active.name)}? (leave blank for a fresh angle)" style="flex:1;min-width:260px;" />
-        <button class="sm ghost" onclick="toggleRegenDrawer('playbook:\${esc(active.id)}')">⚙ Direction\${(getSelectedRegenPresets('playbook:' + active.id).length || (REGEN_CUSTOM_NOTES['playbook:' + active.id] || '').trim()) ? ' (' + (getSelectedRegenPresets('playbook:' + active.id).length + ((REGEN_CUSTOM_NOTES['playbook:' + active.id] || '').trim() ? 1 : 0)) + ')' : ''} ▾</button>
+        <input type="text" id="pbGenTopic" placeholder="What are you shipping or sharing? (leave blank for a fresh idea)" style="flex:1;min-width:260px;" />
+        <button class="sm ghost" onclick="toggleRegenDrawer('playbook:\${esc(active.id)}')">⚙ Tone &amp; Note\${(getSelectedRegenPresets('playbook:' + active.id).length || (REGEN_CUSTOM_NOTES['playbook:' + active.id] || '').trim()) ? ' (' + (getSelectedRegenPresets('playbook:' + active.id).length + ((REGEN_CUSTOM_NOTES['playbook:' + active.id] || '').trim() ? 1 : 0)) + ')' : ''} ▾</button>
         <button class="sm primary" id="btnGenPb" onclick="generatePlaybookPosts('\${esc(active.id)}', true)">Draft 3 Posts</button>
       </div>
       \${renderRegenConfigDrawer('playbook', active.id, 'submitGeneratePlaybookPosts', "generatePlaybookPosts('" + esc(active.id) + "', false)")}
@@ -2037,7 +2037,7 @@ function renderVoicesTab() {
     + '<div class="grid2">'
     + '<div class="card">'
     + '<div class="row between" style="margin-bottom:8px;">'
-    + '<div><strong style="font-size:15.5px;">Weighted Voice Inspiration Mixer — ' + esc(activeAcct.handle) + '</strong><div class="muted">Blend your own corpus with inspiration voices (e.g. 50% self + 30% @jessepollak + 20% @elonmusk). Reference cadence guides delivery; facts stay 100% yours.</div></div>'
+    + '<div><strong style="font-size:15.5px;">Voice Blend — ' + esc(activeAcct.handle) + '</strong><div class="muted">Mix your own writing style with accounts you admire (e.g. 50% self + 30% @jessepollak + 20% @elonmusk). Delivery matches the blend; facts stay 100% yours.</div></div>'
     + '<span class="pill ' + (totalPct === 100 ? 'ok' : 'warn') + '">Total: ' + totalPct + '%</span>'
     + '</div>'
     + '<div style="display:flex;width:100%;border-radius:999px;overflow:hidden;background:var(--inset);border:1px solid var(--line);margin-bottom:12px;">' + stackedBar + '</div>'
@@ -2051,7 +2051,7 @@ function renderVoicesTab() {
     + '</div>'
     + '<button class="sm ghost" onclick="normalizeBlendDraft(\\'' + esc(activeAcct.rawHandle) + '\\')">Normalize 100%</button>'
     + '</div>'
-    + '<div class="section-title" style="margin-top:18px;"><span>Style Controls &amp; Cadence</span></div>'
+    + '<div class="section-title" style="margin-top:18px;"><span>Writing Style</span></div>'
     + '<div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;">'
     + '<label class="field"><span>Reply Posture</span><select id="vsPosture" style="width:100%;">'
     + '<option value="peer_builder"' + (styleCfg.replyPosture === 'peer_builder' ? ' selected' : '') + '>Peer Builder (Web3/AI)</option>'
@@ -2082,7 +2082,7 @@ function renderVoicesTab() {
     + '</div>'
 
     + '<div class="card">'
-    + '<div class="row between" style="margin-bottom:10px;"><strong style="font-size:15.5px;">Persona, Topics &amp; Guardrails — ' + esc(activeAcct.handle) + '</strong><button class="sm primary" onclick="saveVoiceProfile(\\'' + esc(activeAcct.rawHandle) + '\\')">Save Voice Studio</button></div>'
+    + '<div class="row between" style="margin-bottom:10px;"><strong style="font-size:15.5px;">Topics &amp; Boundaries — ' + esc(activeAcct.handle) + '</strong><button class="sm primary" onclick="saveVoiceProfile(\\'' + esc(activeAcct.rawHandle) + '\\')">Save Voice</button></div>'
     + '<label class="field"><span>Role / Persona</span><textarea id="vpRole" style="min-height:54px;">' + esc(vp.role || '') + '</textarea></label>'
     + '<label class="field"><span>Audience Profile</span><input type="text" id="vpAudience" value="' + esc(vp.audienceProfile || '') + '" style="width:100%;" /></label>'
     + '<label class="field"><span>Tone Rules (one per line)</span><textarea id="vpTone" style="min-height:68px;">' + esc((vp.tone || []).join('\\n')) + '</textarea></label>'
@@ -2174,7 +2174,7 @@ function renderGitHubTab() {
                   <span class="pill \${ev.accountHandle === 'samywalters' ? 'lime' : 'ok'}">Build-in-Public Draft · @\${esc(ev.accountHandle)}</span>
                   <div class="row">
                     <span class="char-counter \${text.length > 280 ? 'over' : ''}" id="ghcc-\${esc(ev.id)}">\${text.length}/280</span>
-                    <button class="xs ghost" onclick="toggleRegenDrawer('github:\${esc(ev.id)}')">↻ Regenerate ▾</button>
+                    <button class="xs ghost" onclick="toggleRegenDrawer('github:\${esc(ev.id)}')">↻ Rewrite ▾</button>
                   </div>
                 </div>
                 <textarea id="ghta-\${esc(ev.id)}" oninput="const c=document.getElementById('ghcc-\${esc(ev.id)}'); if(c){c.textContent=this.value.length+'/280'; c.className='char-counter'+(this.value.length>280?' over':'');}">\${esc(text)}</textarea>
@@ -2194,20 +2194,20 @@ function renderGitHubTab() {
               </div>
             \` : \`
               <div class="row" style="margin-top:8px;">
-                <button class="sm jade" onclick="toggleRegenDrawer('github:\${esc(ev.id)}')">Generate Post ▾</button>
+                <button class="sm jade" onclick="toggleRegenDrawer('github:\${esc(ev.id)}')">Draft Post ▾</button>
               </div>
               \${renderRegenConfigDrawer('github', ev.id, 'submitGenerateGitHubPost', "generateGitHubPost('" + esc(ev.id) + "', false)")}
             \`}
           </div>\`;
       }).join('')
-    : '<div class="empty">No project pushes detected yet. Connect a GitHub repo above and click <strong>Scan All Projects Now</strong> (or add the webhook URL on GitHub for instant real-time posts).</div>';
+    : '<div class="empty">No project updates detected yet. Connect a repo above and click <strong>Check for New Updates</strong> to draft your first build-in-public post.</div>';
 
   return \`
-    <div class="section-title"><span>Projects (GitHub Connections &amp; Build-in-Public)</span></div>
+    <div class="section-title"><span>Projects &amp; Shipped Updates</span></div>
     <div class="grid2">
       <div class="card">
         <div class="row between" style="margin-bottom:8px;">
-          <strong style="font-size:15px;">1. GitHub Connection (Webhook + 30m Auto-Poll)</strong>
+          <strong style="font-size:15px;">1. Connect GitHub (Auto-drafts posts when you ship)</strong>
           <div class="row">
             <span class="pill \${gh.tokenConfigured ? 'ok' : 'warn'}">\${gh.tokenConfigured ? 'PAT Set (Private OK)' : 'Public Repos Only'}</span>
             <span class="pill \${gh.webhookSecretConfigured ? 'ok' : ''}">\${gh.webhookSecretConfigured ? 'Webhook Secret Set' : 'Secret Optional'}</span>
@@ -2229,7 +2229,7 @@ function renderGitHubTab() {
       </div>
 
       <div class="card">
-        <strong style="display:block;font-size:15px;margin-bottom:10px;">2. Add a Project (via GitHub Repo)</strong>
+        <strong style="display:block;font-size:15px;margin-bottom:10px;">2. Track a Repository</strong>
         <div class="row" style="margin-bottom:8px;">
           <input type="text" id="ghRepoInput" placeholder="owner/repo (e.g. sam-shariat/postiz-app)" style="flex:2;min-width:210px;" />
           <input type="text" id="ghBranchInput" value="main" placeholder="Branch" style="width:100px;" />
@@ -2258,7 +2258,7 @@ function renderGitHubTab() {
 
     <div class="section-title">
       <span>Connected Projects (\${gh.repos.length})</span>
-      <button class="sm jade" id="btnScanAllGh" onclick="scanGitHubNow()">Scan All Projects Now</button>
+      <button class="sm jade" id="btnScanAllGh" onclick="scanGitHubNow()">Check for New Updates</button>
     </div>
     \${repoRows}
 
@@ -2412,8 +2412,8 @@ function renderCrmTab() {
     <div class="card" style="margin-bottom:14px;padding:13px 16px;">
       <div class="row between">
         <div>
-          <strong>Auto-Add Accounts You Engage With to Watchlist</strong>
-          <div class="muted">Threshold <strong>&gt;= 2</strong> likes/interactions auto-adds them to your watchlist + CRM <code>warm</code>. Replies/Quotes sync is <strong>$0</strong> (Apify); Liked-Posts sync uses official X API v2 (~$0.005/like, needs X user token in Config).</div>
+          <strong>Auto-Track People You Engage With</strong>
+          <div class="muted">Anyone you reply to or like 2+ times is automatically added to your priority list.</div>
         </div>
         <div class="row">
           <select id="wlSyncAcct">
@@ -2459,8 +2459,8 @@ function renderCrmTab() {
           <div class="row">
             <input type="text" id="note-\${esc(p.handle)}" value="\${esc(p.notes)}" placeholder="Private note..." style="width:170px;padding:4px 8px;font-size:12px;" />
             <button class="xs ghost" onclick="saveCrmNote('\${esc(p.handle)}')">Save Note</button>
-            <button class="xs ghost" onclick="enrichCrmProfile('\${esc(p.handle)}', true)" title="Fetch bio, website link intel, and pinned post via VM browser">\${p.profileFetchedAt ? '↻ Profile' : 'Enrich'}</button>
-            <button class="xs ghost" onclick="openThread('', '\${esc(p.handle)}')">Thread</button>
+            <button class="xs ghost" onclick="enrichCrmProfile('\${esc(p.handle)}', true)" title="Load bio, website link, and pinned post">\${p.profileFetchedAt ? '↻ Refresh Bio' : 'Load Bio'}</button>
+            <button class="xs ghost" onclick="openThread('', '\${esc(p.handle)}')">History</button>
           </div>
         </td>
       </tr>\`;
@@ -2469,7 +2469,7 @@ function renderCrmTab() {
   return syncPanel + bar + \`
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Account</th><th>Warmth Tier</th><th>Us / Them (Rate)</th><th>48h Cooldown</th><th>Reply Watchlist</th><th>Private Note &amp; History</th></tr></thead>
+        <thead><tr><th>Person</th><th>Relationship</th><th>Replies (Reply-back)</th><th>Status</th><th>Priority List</th><th>Notes &amp; Profile</th></tr></thead>
         <tbody>\${rows}</tbody>
       </table>
     </div>\`;
@@ -2669,15 +2669,15 @@ function renderLearningTab() {
 
   return \`
     <div class="grid4">
-      <div class="card"><div class="kpi-label">Autonomy Readiness</div><div class="kpi-val">Level \${L.autonomyLevel}/3</div><div class="kpi-sub">\${esc(L.autonomyLabel)}</div></div>
+      <div class="card"><div class="kpi-label">AI Readiness</div><div class="kpi-val">Level \${L.autonomyLevel}/3</div><div class="kpi-sub">\${esc(L.autonomyLabel)}</div></div>
       <div class="card"><div class="kpi-label">Approval Rate</div><div class="kpi-val">\${L.approvalRatePct}%</div><div class="kpi-sub">\${L.approvedOrPublishedCount} approved · \${L.skippedCount} skipped</div></div>
-      <div class="card"><div class="kpi-label">Zero-Edit Rate</div><div class="kpi-val">\${L.zeroEditRatePct}%</div><div class="kpi-sub">\${L.editedCount} edited (avg \${L.avgEditDistancePct}% diff)</div></div>
-      <div class="card"><div class="kpi-label">Auto-Muted Authors</div><div class="kpi-val">\${L.mutedAuthorsCount}</div><div class="kpi-sub">Blocked after 2 low-value skips</div></div>
+      <div class="card"><div class="kpi-label">Sent Without Edits</div><div class="kpi-val">\${L.zeroEditRatePct}%</div><div class="kpi-sub">\${L.editedCount} edited (avg \${L.avgEditDistancePct}% diff)</div></div>
+      <div class="card"><div class="kpi-label">Muted Accounts</div><div class="kpi-val">\${L.mutedAuthorsCount}</div><div class="kpi-sub">Hidden after 2 low-value skips</div></div>
     </div>
 
     <div class="card" style="margin-top:12px;padding:11px 16px;">
       <div class="row between">
-        <span class="muted"><strong>Graduation Path:</strong> \${esc(L.nextMilestoneHint)}</span>
+        <span class="muted"><strong>Next Milestone:</strong> \${esc(L.nextMilestoneHint)}</span>
         <span class="pill \${L.autonomyLevel === 3 ? 'ok' : L.autonomyLevel === 2 ? 'lime' : ''}">\${L.totalDecisions} decisions logged</span>
       </div>
     </div>
@@ -2685,10 +2685,11 @@ function renderLearningTab() {
     <div class="card" style="margin-top:12px;padding:12px 16px;">
       <div class="row between">
         <div>
-          <strong>Semantic Vector Brain (GCP Vertex AI <code>768d</code> + Postgres <code>pgvector</code>)</strong>
-          <div class="muted">Vertex AI: \${STATE.server && STATE.server.vertexEnabled ? ('ON (' + esc(STATE.server.vertexEmbeddingModel || 'text-embedding-005') + ')') : 'Not configured'} · PgVector: \${STATE.vectorDb && STATE.vectorDb.connected ? ('Connected · ' + (STATE.vectorDb.totalVectors || 0) + ' vectors (' + ((STATE.vectorDb.byKind && STATE.vectorDb.byKind.account_post) || 0) + ' posts · ' + ((STATE.vectorDb.byKind && STATE.vectorDb.byKind.preference_skip) || 0) + ' skips)') : (STATE.vectorDb && STATE.vectorDb.configured ? 'Configured' : 'Standby')}</div>
+          <strong>Voice Memory Index</strong>
+          <div class="muted">\${STATE.vectorDb && STATE.vectorDb.connected ? ((STATE.vectorDb.totalVectors || 0) + ' memories indexed (' + ((STATE.vectorDb.byKind && STATE.vectorDb.byKind.account_post) || 0) + ' posts · ' + ((STATE.vectorDb.byKind && STATE.vectorDb.byKind.preference_skip) || 0) + ' skips)') : 'Ready to index your writing history'}</div>
+          <details style="margin-top:4px;"><summary class="muted" style="cursor:pointer;font-size:11.5px;">Advanced: Vertex AI &amp; pgvector status</summary><div class="muted" style="margin-top:3px;">Vertex AI: \${STATE.server && STATE.server.vertexEnabled ? ('ON (' + esc(STATE.server.vertexEmbeddingModel || 'text-embedding-005') + ')') : 'Not configured'} · PgVector: \${STATE.vectorDb && STATE.vectorDb.connected ? 'Connected (768d)' : (STATE.vectorDb && STATE.vectorDb.configured ? 'Configured' : 'Standby')}</div></details>
         </div>
-        <button class="sm purple" onclick="syncVectorsNow()">Sync 768d Vectors (Vertex + pgvector)</button>
+        <button class="sm purple" onclick="syncVectorsNow()">Refresh Memory Index</button>
       </div>
     </div>
 
@@ -2696,19 +2697,19 @@ function renderLearningTab() {
       <div class="row between" style="margin-bottom:8px;">
         <div>
           <div class="row" style="gap:8px;">
-            <strong>GBrain Social Knowledge Graph</strong>
-            <span class="pill \${STATE.gbrain && STATE.gbrain.initialized ? 'ok' : (STATE.gbrain && STATE.gbrain.available ? 'blue' : 'warn')}">\${STATE.gbrain && STATE.gbrain.initialized ? ('ACTIVE · ' + esc(STATE.gbrain.backend)) : (STATE.gbrain && STATE.gbrain.available ? 'READY TO SYNC' : 'STANDBY')}</span>
+            <strong>Relationship Memory</strong>
+            <span class="pill \${STATE.gbrain && STATE.gbrain.initialized ? 'ok' : (STATE.gbrain && STATE.gbrain.available ? 'blue' : 'warn')}">\${STATE.gbrain && STATE.gbrain.initialized ? 'ACTIVE' : (STATE.gbrain && STATE.gbrain.available ? 'READY' : 'STANDBY')}</span>
           </div>
           <div class="muted">
-            Typed pages (<code>people/</code>, <code>projects/</code>, <code>posts/</code>, <code>preferences/</code>) + wikilinks + timelines · Model: <code>\${esc((STATE.gbrain && STATE.gbrain.embeddingModel) || 'google:gemini-embedding-001')}</code>
-            \${STATE.gbrain && STATE.gbrain.pageCount !== null ? (' · <strong>' + STATE.gbrain.pageCount + '</strong> pages · <strong>' + (STATE.gbrain.linkCount || 0) + '</strong> links') : ''}
-            \${STATE.gbrain && STATE.gbrain.lastSync ? (' · Last sync: ' + esc(fmtRel(STATE.gbrain.lastSync.syncedAt))) : ''}
+            Remembers people, linked projects, past replies &amp; style notes
+            \${STATE.gbrain && STATE.gbrain.pageCount !== null ? (' · <strong>' + STATE.gbrain.pageCount + '</strong> profiles &amp; notes · <strong>' + (STATE.gbrain.linkCount || 0) + '</strong> links') : ''}
+            \${STATE.gbrain && STATE.gbrain.lastSync ? (' · Updated ' + esc(fmtRel(STATE.gbrain.lastSync.syncedAt))) : ''}
           </div>
         </div>
-        <button class="sm jade" id="btnSyncGbrain" onclick="syncGbrainNow()">Sync GBrain Now</button>
+        <button class="sm jade" id="btnSyncGbrain" onclick="syncGbrainNow()">Sync Memory</button>
       </div>
       <div class="row" style="gap:8px;">
-        <input type="text" id="gbrainQueryIn" placeholder="Ask your Social Knowledge Graph (e.g. 'who builds on Base?' or 'jessepollak')" style="flex:1;min-width:220px;" />
+        <input type="text" id="gbrainQueryIn" placeholder="Search what you remember (e.g. 'who builds on Base?' or 'jessepollak')" style="flex:1;min-width:220px;" />
         <button class="sm primary" id="btnQueryGbrain" onclick="runGbrainQuery()">Search Memory</button>
       </div>
       \${GBRAIN_QUERY_RESULT ? '<div style="margin-top:9px;display:grid;gap:6px;">'
@@ -2721,17 +2722,17 @@ function renderLearningTab() {
     \${renderSchedulerAndDigestCards()}
 
     <div class="section-title">
-      <span>Account Post &amp; Reply Corpus (Voice Cloning + Anti-Repetition RAG)</span>
+      <span>X Post &amp; Reply History (Learns Your Voice)</span>
       <div class="row">
-        <button class="sm jade" id="btnIngestSamy" onclick="ingestCorpus('samywalters', 'own')">Ingest @samywalters ($0)</button>
-        <button class="sm jade" id="btnIngestSetova" onclick="ingestCorpus('setova_xyz', 'own')">Ingest @setova_xyz ($0)</button>
+        <button class="sm jade" id="btnIngestSamy" onclick="ingestCorpus('samywalters', 'own')">Import @samywalters</button>
+        <button class="sm jade" id="btnIngestSetova" onclick="ingestCorpus('setova_xyz', 'own')">Import @setova_xyz</button>
       </div>
     </div>
 
     <div class="card" style="margin-bottom:14px;">
       <div class="row between" style="margin-bottom:10px;">
-        <strong>Backfill Any X Account (Own or Reference Inspiration Voice)</strong>
-        <span class="muted">Pulls historical posts + replies via $0 Apify and trains quantitative Voice DNA automatically.</span>
+        <strong>Import Any X Account</strong>
+        <span class="muted">Pulls historical posts &amp; replies so the AI learns your voice and avoids repeating old takes.</span>
       </div>
       <div class="row">
         <input type="text" id="corpusHandleIn" placeholder="@handle (e.g. jessepollak or samywalters)" style="flex:1;min-width:190px;" />
@@ -2752,8 +2753,8 @@ function renderLearningTab() {
     <div class="card" style="margin-bottom:14px;">
       <div class="row between" style="margin-bottom:8px;">
         <div>
-          <strong>VM Chromium Browser Harvester (Get All 430+ Posts &amp; Replies)</strong>
-          <div class="muted">When X Search drops older replies, use the VM's headless Chromium to scroll <code>x.com/&lt;handle&gt;/with_replies</code> and intercept X GraphQL feeds directly.</div>
+          <strong>Full X History Import</strong>
+          <div class="muted">When fast import misses older replies, scroll your profile timeline directly to capture all posts.</div>
         </div>
         <div class="row">
           \${(STATE.browserSessions || []).map((bs) => '<span class="pill ' + (bs.configured ? 'ok' : 'warn') + '">' + esc(bs.handle) + ': ' + (bs.configured ? (bs.verifiedUsername ? 'Verified' : 'Cookies Saved') : 'No Session') + '</span>').join('')}
@@ -2775,13 +2776,13 @@ function renderLearningTab() {
           </div>
         </div>
         <div class="subcard">
-          <div class="kpi-label" style="margin-bottom:6px;">Harvest Full Timeline via VM Chromium</div>
-          <div class="muted" style="margin-bottom:8px;">Scrolls main timeline + <code>/with_replies</code>, captures X GraphQL feeds + auto-indexes into 768d <code>pgvector</code>.</div>
+          <div class="kpi-label" style="margin-bottom:6px;">Import Full History</div>
+          <div class="muted" style="margin-bottom:8px;">Captures posts + replies from X and indexes them into Voice Memory.</div>
           <div class="row" style="margin-bottom:8px;">
-            <input type="text" id="brHarvestHandle" value="samywalters" placeholder="@handle to harvest" style="flex:1;min-width:140px;" />
+            <input type="text" id="brHarvestHandle" value="samywalters" placeholder="@handle to import" style="flex:1;min-width:140px;" />
             <select id="brHarvestRole"><option value="own">Own Account</option><option value="reference">Reference Voice</option></select>
             <input type="number" id="brHarvestMax" value="500" min="50" max="1000" style="width:85px;" />
-            <button class="sm primary" id="btnBrHarvest" onclick="runBrowserCorpusHarvest()" \${BR_HARVEST_JOB && BR_HARVEST_JOB.status === 'running' ? 'disabled' : ''}>\${BR_HARVEST_JOB && BR_HARVEST_JOB.status === 'running' ? 'Scrolling X...' : 'Harvest via VM Browser'}</button>
+            <button class="sm primary" id="btnBrHarvest" onclick="runBrowserCorpusHarvest()" \${BR_HARVEST_JOB && BR_HARVEST_JOB.status === 'running' ? 'disabled' : ''}>\${BR_HARVEST_JOB && BR_HARVEST_JOB.status === 'running' ? 'Importing...' : 'Import Full History'}</button>
           </div>
           <div id="brProgressBox">\${renderBrowserProgressInner()}</div>
           <details>
@@ -2801,16 +2802,16 @@ function renderLearningTab() {
     <div class="grid2">\${dnaCards}</div>
 
     <div class="card" style="margin-top:14px;">
-      <strong style="display:block;margin-bottom:8px;">Check Idea Against Past Posts (Anti-Repetition Guard)</strong>
+      <strong style="display:block;margin-bottom:8px;">Check for Duplicate Ideas</strong>
       <div class="row">
         <select id="overlapHandle">\${STATE.accounts.map((a) => '<option value="' + esc(a.rawHandle) + '">' + esc(a.handle) + '</option>').join('')}</select>
-        <input type="text" id="overlapText" placeholder="Type a post idea or topic to verify we haven't tweeted it recently..." style="flex:1;min-width:240px;" />
+        <input type="text" id="overlapText" placeholder="Type a post idea to verify you haven't already posted something similar..." style="flex:1;min-width:240px;" />
         <button class="sm primary" onclick="checkCorpusOverlap()">Check Overlap</button>
       </div>
       \${overlapHtml}
     </div>
 
-    <div class="section-title"><span>Stored Historical Posts &amp; Replies (\${filteredPosts.length})</span></div>
+    <div class="section-title"><span>Saved Posts &amp; Replies (\${filteredPosts.length})</span></div>
     <div class="filters">
       <select onchange="FILTERS.corpusHandle=this.value; renderCurrentTab();">
         <option value="all" \${FILTERS.corpusHandle === 'all' ? 'selected' : ''}>All Accounts</option>
@@ -2844,8 +2845,8 @@ function renderLearningTab() {
     <div class="card" style="margin-top:14px;">
       <div class="row between" style="margin-bottom:10px;">
         <div>
-          <div class="kpi-label">Regeneration Steering &amp; Learned Directions (\${L.regenerationSteerCount || 0} logged)</div>
-          <div class="muted">Every preset or priority note you use when regenerating is stored here and automatically injected into future first drafts.</div>
+          <div class="kpi-label">Style Notes You've Taught the AI (\${L.regenerationSteerCount || 0} logged)</div>
+          <div class="muted">Every preset or custom note you use when rewriting a draft is saved here and applied automatically to future drafts.</div>
         </div>
         <div class="row">
           \${(L.steerPresetBreakdown || []).slice(0, 5).map((p) => '<span class="pill blue">' + esc(p.label) + ' ×' + p.count + '</span>').join('')}
@@ -2867,7 +2868,7 @@ function renderLearningTab() {
               \${st.customNote ? '<div style="font-size:13px;margin-top:3px;"><strong>Priority Note:</strong> "' + esc(st.customNote) + '"</div>' : ''}
               \${st.targetSnippet ? '<div class="muted" style="margin-top:3px;font-size:12px;">On: ' + esc(st.targetSnippet.slice(0, 140)) + '</div>' : ''}
             </div>\`).join('')
-        : '<div class="empty">No regeneration steering notes recorded yet. Click <strong>↻ Regenerate ▾</strong> on any reply, project push, or playbook draft to steer it and teach the system!</div>'}
+        : '<div class="empty">No rewrite notes saved yet. Click <strong>↻ Rewrite ▾</strong> on any reply, project update, or playbook draft to steer the AI.</div>'}
     </div>
   \`;
 }
@@ -3014,15 +3015,18 @@ function renderSchedulerAndDigestCards() {
     : '<div class="muted" style="margin-top:6px;">Dead-letter queue is empty (0 permanent failures).</div>';
 
   return \`
-    <div class="grid2" style="margin-top:12px;">
-      <div class="card">
-        <div class="row between" style="margin-bottom:8px;">
-          <div>
-            <strong>BullMQ Workflow Engine &amp; Dead-Letter Queue</strong>
-            <div class="muted">Retries: 3 attempts (exponential backoff 15s) · Auto-Pilot: <strong>\${sch.autoDispatchEnabled ? 'ENABLED' : 'OFF (Copilot Only)'}</strong></div>
-          </div>
-          \${engineBadge}
-        </div>
+    <div class="card" style="margin-top:12px;">
+      <details>
+        <summary style="cursor:pointer;font-weight:700;font-size:14px;">Advanced: Background Jobs, Queue Health &amp; Weekly Digest</summary>
+        <div class="grid2" style="margin-top:12px;">
+          <div class="card">
+            <div class="row between" style="margin-bottom:8px;">
+              <div>
+                <strong>Background Job Queue</strong>
+                <div class="muted">Retries: 3 attempts · Auto-Send: <strong>\${sch.autoDispatchEnabled ? 'ON' : 'OFF (Manual Approval)'}</strong></div>
+              </div>
+              \${engineBadge}
+            </div>
         <div class="row" style="gap:6px;margin-bottom:10px;flex-wrap:wrap;">
           <span class="pill">Waiting: \${counts.waiting || 0}</span>
           <span class="pill blue">Active: \${counts.active || 0}</span>
@@ -3079,12 +3083,14 @@ function renderSchedulerAndDigestCards() {
             : '<div class="muted">Publish posts/replies and run 48h collector to populate hook rankings.</div>'}
         </div>
         <div class="subcard">
-          <div class="kpi-label" style="margin-bottom:4px;">Next-Week Self-Tuning Hints</div>
+          <div class="kpi-label" style="margin-bottom:4px;">Next-Week Recommendations</div>
           \${(wd.phoenix && wd.phoenix.recommendations && wd.phoenix.recommendations.length)
             ? wd.phoenix.recommendations.slice(0, 4).map((r) => '<div class="muted" style="margin-bottom:3px;">• ' + esc(r) + '</div>').join('')
             : '<div class="muted">Digest ready.</div>'}
         </div>
       </div>
+    </div>
+      </details>
     </div>
   \`;
 }
@@ -3300,7 +3306,7 @@ function renderDispatchOptimizerTab() {
             <td>\${item.status === 'queued' ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>' : ''}</td>
           </tr>\`).join('')}
         </tbody></table></div>\`
-    : '<div class="empty" style="margin-top:12px;">Dispatch queue is empty. Click <strong>Approve &amp; Queue</strong> on any Inbound or Outbound card to queue an approved reply.</div>';
+    : '<div class="empty" style="margin-top:12px;">Nothing scheduled yet. Approve a reply in <strong>Replies to Me</strong> or <strong>Posts to Reply To</strong> to schedule it here.</div>';
 
   const hooksHtml = opt.topHooks.length
     ? opt.topHooks.map((h) => \`
@@ -3323,15 +3329,15 @@ function renderDispatchOptimizerTab() {
       <div class="row between">
         <div>
           <div class="row" style="gap:8px;margin-bottom:3px;">
-            <strong style="font-size:15.5px;">Phase C · Approved Dispatch Queue &amp; Guardrails</strong>
-            <span class="pill \${d.enabled ? 'ok' : 'warn'}">\${d.enabled ? 'AUTO-PILOT ON' : 'COPILOT MODE (DEFAULT OFF)'}</span>
+            <strong style="font-size:15.5px;">Scheduled Replies &amp; Safety Limits</strong>
+            <span class="pill \${d.enabled ? 'ok' : 'warn'}">\${d.enabled ? 'AUTO-SEND ON' : 'MANUAL APPROVAL (DEFAULT)'}</span>
           </div>
-          <div class="muted">Awake: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Jitter: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Caps: \${s.maxRepliesPerHour}/hr, \${s.maxRepliesPerDay}/day · Only sends items you explicitly approved &amp; queued.</div>
+          <div class="muted">Sending hours: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Natural delay: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Limit: \${s.maxRepliesPerHour}/hr, \${s.maxRepliesPerDay}/day · Only sends replies you explicitly approved.</div>
         </div>
         <div class="row">
-          <button class="sm \${d.enabled ? 'danger' : 'primary'}" onclick="toggleAutoPilot(\${d.enabled ? 'false' : 'true'})">\${d.enabled ? 'Turn Auto-Pilot OFF' : 'Turn Auto-Pilot ON'}</button>
-          <button class="sm jade" onclick="processDispatchNow()">Process Due Now</button>
-          <button class="sm danger" onclick="cancelDispatch()">Cancel All Queued</button>
+          <button class="sm \${d.enabled ? 'danger' : 'primary'}" onclick="toggleAutoPilot(\${d.enabled ? 'false' : 'true'})">\${d.enabled ? 'Turn Auto-Send OFF' : 'Enable Auto-Send'}</button>
+          <button class="sm jade" onclick="processDispatchNow()">Send Due Now</button>
+          <button class="sm danger" onclick="cancelDispatch()">Clear Queue</button>
         </div>
       </div>
       <div class="grid2" style="margin-top:12px;">\${capCards}</div>
@@ -3341,26 +3347,25 @@ function renderDispatchOptimizerTab() {
     <div class="card" style="margin-top:16px;">
       <div class="row between">
         <div>
-          <strong style="font-size:15px;">VM Browser Like Engine (Safety Lock)</strong>
+          <strong style="font-size:15px;">Auto-Like (Disabled for Safety)</strong>
           <div class="muted">\${esc((STATE.browserLikeSafety && STATE.browserLikeSafety.lockedReason) || 'Active within hourly/daily safety caps.')}</div>
         </div>
-        <span class="pill \${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ok' : 'warn'}">\${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ENABLED' : 'LOCKED OFF (DEFAULT)'}</span>
+        <span class="pill \${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ok' : 'warn'}">\${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ON' : 'OFF (SAFETY LOCK)'}</span>
       </div>
       <div class="row" style="gap:8px;margin-top:8px;">
         <span class="pill">1h: \${(STATE.browserLikeSafety && STATE.browserLikeSafety.likesLastHour) || 0}/\${(STATE.browserLikeSafety && STATE.browserLikeSafety.maxLikesPerHour) || 3}</span>
         <span class="pill">24h: \${(STATE.browserLikeSafety && STATE.browserLikeSafety.likesLast24h) || 0}/\${(STATE.browserLikeSafety && STATE.browserLikeSafety.maxLikesPerDay) || 15}</span>
-        <span class="muted">Requires both <code>X_BROWSER_LIKE_ENABLED=1</code> and workspace opt-in.</span>
       </div>
     </div>
 
     <div class="card" style="margin-top:16px;">
       <div class="row between">
         <div>
-          <strong style="font-size:15.5px;">Phase D · Phoenix Closed-Loop Optimizer</strong>
-          <div class="muted">Samples: <strong>\${opt.totalSamples}</strong> · Outbound reply-back rate: <strong>\${opt.overallReplyBackRatePct}%</strong></div>
+          <strong style="font-size:15.5px;">What's Working (48-Hour Results)</strong>
+          <div class="muted">Samples: <strong>\${opt.totalSamples}</strong> · Reply-back rate: <strong>\${opt.overallReplyBackRatePct}%</strong></div>
         </div>
         <div class="row">
-          <button class="sm primary" onclick="collectMetricsNow()">Collect 48h Metrics Now</button>
+          <button class="sm primary" onclick="collectMetricsNow()">Refresh 48h Results</button>
           \${STATE.accounts.map((a) => '<button class="sm jade" onclick="applyWatchlistOpt(\\'' + esc(a.rawHandle) + '\\')">Auto-Tune ' + esc(a.handle) + '</button>').join('')}
         </div>
       </div>
@@ -3508,25 +3513,25 @@ function renderConfigTab() {
 
   return \`
     <div class="card">
-      <div class="row between" style="margin-bottom:10px;">
-        <div>
-          <strong style="font-size:15.5px;">Live Compiled Prompts (Exact Text Sent to LLM)</strong>
-          <div class="muted">Active drafter: <code>\${esc(s.draftModel)}</code> · Classifier: <code>\${esc(s.classifyModel)}</code> · Gemini: \${s.geminiConfigured ? 'ON' : 'OFF'} · OpenRouter: \${s.openRouterConfigured ? 'ON' : 'OFF'}</div>
+      <details>
+        <summary style="cursor:pointer;font-weight:700;font-size:14.5px;">Advanced: Preview Full AI Prompt (Exact Text Sent to Model)</summary>
+        <div class="row between" style="margin:10px 0;">
+          <div class="muted">Active drafter: <code>\${esc(s.draftModel)}</code> · Classifier: <code>\${esc(s.classifyModel)}</code></div>
+          <div class="row">
+            <button class="xs \${previewKind === 'reply' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='reply'; renderCurrentTab();">Reply Prompt</button>
+            <button class="xs \${previewKind === 'github' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='github'; renderCurrentTab();">Project Update Prompt</button>
+            <button class="xs \${previewKind === 'playbook' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='playbook'; renderCurrentTab();">Playbook Post Prompt</button>
+            \${previewKind === 'reply' ? STATE.accounts.map((acct) => '<button class="xs ' + (previewHandle === acct.handle ? 'jade' : 'ghost') + '" onclick="FILTERS.promptPreviewHandle=\\'' + esc(acct.handle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('') : ''}
+            <button class="xs" onclick="copyLivePrompt()">Copy</button>
+          </div>
         </div>
-        <div class="row">
-          <button class="xs \${previewKind === 'reply' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='reply'; renderCurrentTab();">Reply Prompt</button>
-          <button class="xs \${previewKind === 'github' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='github'; renderCurrentTab();">Project Push Prompt</button>
-          <button class="xs \${previewKind === 'playbook' ? 'primary' : 'ghost'}" onclick="FILTERS.promptPreviewKind='playbook'; renderCurrentTab();">Playbook Post Prompt</button>
-          \${previewKind === 'reply' ? STATE.accounts.map((acct) => '<button class="xs ' + (previewHandle === acct.handle ? 'jade' : 'ghost') + '" onclick="FILTERS.promptPreviewHandle=\\'' + esc(acct.handle) + '\\'; renderCurrentTab();">' + esc(acct.handle) + '</button>').join('') : ''}
-          <button class="xs" onclick="copyLivePrompt()">Copy</button>
-        </div>
-      </div>
-      <pre class="prompt-view" id="livePromptPre">\${esc(previewText)}</pre>
+        <pre class="prompt-view" id="livePromptPre">\${esc(previewText)}</pre>
+      </details>
     </div>
 
     <div class="grid2" style="margin-top:14px;">
       <div class="card">
-        <strong style="display:block;font-size:15px;margin-bottom:10px;">Prompt Rules, Discovery Topics &amp; Ranking Weights</strong>
+        <strong style="display:block;font-size:15px;margin-bottom:10px;">Reply &amp; Post Guidelines + Discovery Topics</strong>
         <label class="field">
           <span>Reply Extra Rules (injected into every reply prompt)</span>
           <textarea id="cfgReplyRules">\${esc(pc.replyExtraRules)}</textarea>
@@ -3551,18 +3556,20 @@ function renderConfigTab() {
           <span>Outbound Discovery Topics (comma-separated)</span>
           <input type="text" id="cfgTopics" value="\${esc(cfg.outboundTopics.join(', '))}" style="width:100%;" />
         </label>
-        <div class="kpi-label" style="margin:10px 0 6px;">Outbound Candidate Ranking Weights</div>
-        <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(100px,1fr));margin-bottom:12px;">
-          <label class="field" style="margin:0;"><span>Topic</span><input type="number" step="0.05" id="rwTopic" value="\${rw.topicRelevance}" style="width:100%;" /></label>
-          <label class="field" style="margin:0;"><span>Conv</span><input type="number" step="0.05" id="rwConv" value="\${rw.conversationPotential}" style="width:100%;" /></label>
-          <label class="field" style="margin:0;"><span>Fresh</span><input type="number" step="0.05" id="rwFresh" value="\${rw.freshness}" style="width:100%;" /></label>
-          <label class="field" style="margin:0;"><span>Audience</span><input type="number" step="0.05" id="rwAud" value="\${rw.audienceRelevance}" style="width:100%;" /></label>
-          <label class="field" style="margin:0;"><span>Engage</span><input type="number" step="0.05" id="rwEng" value="\${rw.engagementPotential}" style="width:100%;" /></label>
-        </div>
-        <button class="sm primary" onclick="savePromptConfig()">Save Prompt &amp; Discovery Config</button>
+        <details style="margin-bottom:12px;">
+          <summary class="kpi-label" style="cursor:pointer;margin:10px 0 6px;">Advanced: Post Scoring Weights</summary>
+          <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(100px,1fr));margin-top:6px;">
+            <label class="field" style="margin:0;"><span>Topic</span><input type="number" step="0.05" id="rwTopic" value="\${rw.topicRelevance}" style="width:100%;" /></label>
+            <label class="field" style="margin:0;"><span>Conv</span><input type="number" step="0.05" id="rwConv" value="\${rw.conversationPotential}" style="width:100%;" /></label>
+            <label class="field" style="margin:0;"><span>Fresh</span><input type="number" step="0.05" id="rwFresh" value="\${rw.freshness}" style="width:100%;" /></label>
+            <label class="field" style="margin:0;"><span>Audience</span><input type="number" step="0.05" id="rwAud" value="\${rw.audienceRelevance}" style="width:100%;" /></label>
+            <label class="field" style="margin:0;"><span>Engage</span><input type="number" step="0.05" id="rwEng" value="\${rw.engagementPotential}" style="width:100%;" /></label>
+          </div>
+        </details>
+        <button class="sm primary" onclick="savePromptConfig()">Save Guidelines &amp; Topics</button>
 
         <hr style="border:0;border-top:1px solid var(--line);margin:16px 0;" />
-        <strong style="display:block;font-size:15px;margin-bottom:6px;">Waking Hours &amp; Dispatch Guardrails</strong>
+        <strong style="display:block;font-size:15px;margin-bottom:6px;">Sending Hours &amp; Daily Limits</strong>
         <div class="muted" style="margin-bottom:10px;">Supports overnight windows (e.g. <code>10</code> to <code>2</code> = 10:00 AM to 2:00 AM next day).</div>
         <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(120px,1fr));margin-bottom:10px;">
           <label class="field" style="margin:0;"><span>Awake Start (0–23)</span><input type="number" min="0" max="23" id="cfgAwakeStart" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.activeHoursStart) ?? 10}" style="width:100%;" /></label>
@@ -3573,7 +3580,7 @@ function renderConfigTab() {
           <label class="field" style="margin:0;"><span>Max / Hour</span><input type="number" min="1" id="cfgMaxHr" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxRepliesPerHour) ?? 4}" style="width:100%;" /></label>
           <label class="field" style="margin:0;"><span>Max / Day</span><input type="number" min="1" id="cfgMaxDay" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxRepliesPerDay) ?? 20}" style="width:100%;" /></label>
         </div>
-        <button class="sm jade" onclick="saveDispatchSafetyConfig()">Save Waking Hours &amp; Guardrails</button>
+        <button class="sm jade" onclick="saveDispatchSafetyConfig()">Save Sending Hours &amp; Limits</button>
       </div>
 
       <div class="card">

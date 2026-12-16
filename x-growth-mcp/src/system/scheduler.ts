@@ -59,6 +59,7 @@ export interface GrowthSchedulerHandle {
     jobName: WorkflowJobName,
     extra?: { accountHandle?: string; extra?: Record<string, unknown> },
   ) => Promise<{ ok: boolean; jobId: string; queued: boolean; mode: 'bullmq' | 'interval'; summary?: string }>;
+  setAutoDispatchEnabled?: (enabled: boolean) => Promise<void> | void;
   getTelemetry?: () => Promise<SchedulerTelemetrySnapshot>;
   retryDlqJob?: (dlqJobId: string) => Promise<{ ok: boolean; requeuedJobId?: string; error?: string }>;
   clearDlq?: () => Promise<number>;
@@ -223,8 +224,8 @@ export async function executeWorkflowJob(
 
   if (jobName === 'dispatch_tick') {
     // Strictly enforced Copilot boundary: never auto-publish if Auto-Dispatch is disabled
-    if (!isAutoDispatchEnabled()) {
-      return { summary: 'skipped (Copilot-only: X_AUTO_DISPATCH_APPROVED!=1)', data: { skipped: 'copilot_only' } };
+    if (!isAutoDispatchEnabled(deps.store)) {
+      return { summary: 'skipped (Copilot-only: Auto-Pilot is OFF)', data: { skipped: 'copilot_only' } };
     }
     const r = await processDueDispatches({
       store: deps.store,
@@ -367,14 +368,23 @@ export function startGrowthScheduler(
     );
   }
 
-  const dispatchSec = config.dispatchIntervalSeconds ?? (isAutoDispatchEnabled() ? 60 : 0);
-  if (dispatchSec > 0 && isAutoDispatchEnabled()) {
-    const t = setInterval(() => {
-      void runTracked('dispatch_tick', 'interval');
-    }, Math.max(15, dispatchSec) * 1_000);
-    t.unref();
-    timers.push(t);
-    console.error(`[x-growth-dispatcher] approved dispatch queue polling every ${Math.max(15, dispatchSec)}s`);
+  let dispatchTimer: NodeJS.Timeout | null = null;
+  const syncIntervalDispatchTimer = (enabled: boolean) => {
+    if (dispatchTimer) {
+      clearInterval(dispatchTimer);
+      dispatchTimer = null;
+    }
+    const sec = Math.max(15, config.dispatchIntervalSeconds ?? 60);
+    if (enabled) {
+      dispatchTimer = setInterval(() => {
+        void runTracked('dispatch_tick', 'interval');
+      }, sec * 1_000);
+      dispatchTimer.unref();
+      console.error(`[x-growth-dispatcher] approved dispatch queue polling every ${sec}s`);
+    }
+  };
+  if (isAutoDispatchEnabled(deps.store)) {
+    syncIntervalDispatchTimer(true);
   }
 
   const metricsHours = config.metricsIntervalHours ?? (Number(process.env.METRICS_COLLECT_INTERVAL_HOURS ?? 6) || 6);
@@ -392,6 +402,13 @@ export function startGrowthScheduler(
     stop: () => {
       for (const t of timers) clearInterval(t);
       timers.length = 0;
+      if (dispatchTimer) {
+        clearInterval(dispatchTimer);
+        dispatchTimer = null;
+      }
+    },
+    setAutoDispatchEnabled: (enabled: boolean) => {
+      syncIntervalDispatchTimer(enabled);
     },
     runInboundNow,
     runOutboundNow,
@@ -412,7 +429,7 @@ export function startGrowthScheduler(
       redisConnected: false,
       queueName: WORKFLOW_QUEUE_NAME,
       dlqName: DLQ_QUEUE_NAME,
-      autoDispatchEnabled: isAutoDispatchEnabled(),
+      autoDispatchEnabled: isAutoDispatchEnabled(deps.store),
       weeklyDigestCron,
       lastWeeklyDigestAt: deps.store.getSetting(LAST_WEEKLY_DIGEST_AT_KEY),
       counts: {
@@ -485,8 +502,8 @@ export async function startGrowthSchedulerWithRedis(
   const redisUrl = (config.redisUrl ?? process.env.REDIS_URL)?.trim() ?? '';
   const workspaceId = config.workspaceId?.trim() || 'default';
   const metricsHours = config.metricsIntervalHours ?? (Number(process.env.METRICS_COLLECT_INTERVAL_HOURS ?? 6) || 6);
-  const autoDispatch = isAutoDispatchEnabled();
-  const dispatchSec = config.dispatchIntervalSeconds ?? (autoDispatch ? 60 : 0);
+  const autoDispatch = isAutoDispatchEnabled(deps.store);
+  const dispatchSec = config.dispatchIntervalSeconds ?? 60;
   const weeklyDigestCron = config.weeklyDigestCron?.trim() || process.env.WEEKLY_TUNING_CRON?.trim() || '0 9 * * 0';
 
   if (!redisUrl) {
@@ -513,6 +530,7 @@ export async function startGrowthSchedulerWithRedis(
         executeJob: (jobName, payload) => executeWorkflowJob(deps, config, jobName, payload),
         getLastWeeklyDigestAt: () => deps.store.getSetting(LAST_WEEKLY_DIGEST_AT_KEY),
         getRecentRuns: () => [...runs],
+        isAutoDispatchEnabled: () => isAutoDispatchEnabled(deps.store),
         onRecordRun: (run) => persistRecentRun(deps.store, runs, run),
         onPermanentFailure: async (entry) => {
           const bot = deps.getTelegramBot();
@@ -548,6 +566,7 @@ export async function startGrowthSchedulerWithRedis(
         });
         return { ...res, mode: 'bullmq' };
       },
+      setAutoDispatchEnabled: (enabled) => engine!.setAutoDispatchEnabled(enabled),
       getTelemetry: () => engine!.getTelemetry(),
       retryDlqJob: (dlqJobId) => engine!.retryDlqJob(dlqJobId),
       clearDlq: () => engine!.clearDlq(),

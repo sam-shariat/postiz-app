@@ -3114,10 +3114,14 @@ function renderDispatchOptimizerTab() {
     <div class="card">
       <div class="row between">
         <div>
-          <strong style="font-size:15.5px;">Phase C · Approved Dispatch Queue &amp; Guardrails</strong>
-          <div class="muted">Awake: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Jitter: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Auto-dispatch: <strong>\${d.enabled ? 'ENABLED' : 'COPY-ONLY'}</strong></div>
+          <div class="row" style="gap:8px;margin-bottom:3px;">
+            <strong style="font-size:15.5px;">Phase C · Approved Dispatch Queue &amp; Guardrails</strong>
+            <span class="pill \${d.enabled ? 'ok' : 'warn'}">\${d.enabled ? 'AUTO-PILOT ON' : 'COPILOT MODE (DEFAULT OFF)'}</span>
+          </div>
+          <div class="muted">Awake: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Jitter: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Caps: \${s.maxRepliesPerHour}/hr, \${s.maxRepliesPerDay}/day · Only sends items you explicitly approved &amp; queued.</div>
         </div>
         <div class="row">
+          <button class="sm \${d.enabled ? 'danger' : 'primary'}" onclick="toggleAutoPilot(\${d.enabled ? 'false' : 'true'})">\${d.enabled ? 'Turn Auto-Pilot OFF' : 'Turn Auto-Pilot ON'}</button>
           <button class="sm jade" onclick="processDispatchNow()">Process Due Now</button>
           <button class="sm danger" onclick="cancelDispatch()">Cancel All Queued</button>
         </div>
@@ -3189,6 +3193,21 @@ function renderDispatchOptimizerTab() {
       </div>
     </div>
   \`;
+}
+
+async function toggleAutoPilot(nextEnabled) {
+  if (nextEnabled) {
+    const ok = confirm('Turn X Auto-Pilot ON?\\n\\nHuman-approved items in the Dispatch Queue will send automatically within awake hours (2-10m jitter, max 4/hr, 20/day). You can turn this OFF or use Telegram /pause anytime.');
+    if (!ok) return;
+  }
+  try {
+    const res = await api('/api/dashboard/dispatch/toggle-autopilot', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: !!nextEnabled }),
+    });
+    toast(res.enabled ? 'X Auto-Pilot turned ON (BullMQ dispatch_tick active)' : 'X Auto-Pilot turned OFF (Copilot mode)');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function processDispatchNow() {

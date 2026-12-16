@@ -126,6 +126,7 @@ export interface BullMqEngineCallbacks {
   executeJob: (jobName: WorkflowJobName, payload: WorkflowJobPayload) => Promise<{ summary: string; data: unknown }>;
   getLastWeeklyDigestAt: () => string | null;
   getRecentRuns: () => SchedulerRunRecord[];
+  isAutoDispatchEnabled?: () => boolean;
   onRecordRun: (run: SchedulerRunRecord) => void;
   onPermanentFailure?: (entry: DlqJobPayload) => Promise<void> | void;
 }
@@ -136,6 +137,7 @@ export interface BullMqEngineHandle {
     jobName: WorkflowJobName,
     extra?: { accountHandle?: string; triggeredBy?: 'manual' | 'dlq_retry'; extra?: Record<string, unknown> },
   ) => Promise<{ ok: boolean; jobId: string; queued: boolean }>;
+  setAutoDispatchEnabled: (enabled: boolean) => Promise<void>;
   getTelemetry: () => Promise<SchedulerTelemetrySnapshot>;
   retryDlqJob: (dlqJobId: string) => Promise<{ ok: boolean; requeuedJobId?: string; error?: string }>;
   clearDlq: () => Promise<number>;
@@ -372,6 +374,19 @@ export async function startBullMqEngine(
       });
       return { ok: true, jobId: String(job.id ?? ''), queued: true };
     },
+    setAutoDispatchEnabled: async (enabled: boolean) => {
+      if (enabled) {
+        const every = Math.max(15, config.dispatchIntervalSeconds || 60) * 1_000;
+        await queue.upsertJobScheduler(
+          'dispatch_tick',
+          { every },
+          { name: 'dispatch_tick', data: makePayload() },
+        );
+      } else {
+        await queue.removeJobScheduler('dispatch_tick').catch(() => {});
+      }
+      console.error(`[x-growth-bullmq] Auto-Pilot switched ${enabled ? 'ON' : 'OFF (Copilot)'}`);
+    },
     getTelemetry: async () => {
       let redisConnected = false;
       try {
@@ -394,7 +409,7 @@ export async function startBullMqEngine(
         redisConnected,
         queueName: WORKFLOW_QUEUE_NAME,
         dlqName: DLQ_QUEUE_NAME,
-        autoDispatchEnabled: config.autoDispatchEnabled,
+        autoDispatchEnabled: callbacks.isAutoDispatchEnabled ? callbacks.isAutoDispatchEnabled() : config.autoDispatchEnabled,
         weeklyDigestCron: config.weeklyDigestCron,
         lastWeeklyDigestAt: callbacks.getLastWeeklyDigestAt(),
         counts: {

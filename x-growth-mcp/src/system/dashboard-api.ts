@@ -59,6 +59,7 @@ import {
   isAutoDispatchEnabled,
   loadDispatchSafetyFromEnv,
   processDueDispatches,
+  setAutoDispatchEnabled,
 } from './dispatcher.js';
 import {
   buildReplyGenerationPrompt,
@@ -371,7 +372,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       tools: 33,
       generatedAt: now.toISOString(),
       notificationsPaused: store.isNotificationsPaused(),
-      autoDispatchEnabled: isAutoDispatchEnabled(),
+      autoDispatchEnabled: isAutoDispatchEnabled(store),
       postizUrl: postizPublicUrl,
       postizConfigured: Boolean(deps.getPostizClient?.()),
       telegramConfigured: Boolean(deps.getTelegramBot?.()),
@@ -433,7 +434,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     campaignPosts,
     people,
     dispatch: {
-      enabled: isAutoDispatchEnabled(),
+      enabled: isAutoDispatchEnabled(store),
       safety,
       items: dispatchItems,
       usageByAccount,
@@ -591,7 +592,7 @@ export async function handleDashboardApiRequest(params: {
           redisConnected: false,
           queueName: 'xgrowth-workflows',
           dlqName: 'xgrowth-dlq',
-          autoDispatchEnabled: isAutoDispatchEnabled(),
+          autoDispatchEnabled: isAutoDispatchEnabled(store),
           weeklyDigestCron: process.env.WEEKLY_TUNING_CRON?.trim() || '0 9 * * 0',
           lastWeeklyDigestAt: store.getSetting(LAST_WEEKLY_DIGEST_AT_KEY),
           counts: { waiting: 0, active: 0, delayed: 0, completed: 0, failed: 0, dlq: 0 },
@@ -1920,6 +1921,17 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/dispatch/toggle-autopilot') {
+      const enabled = body.enabled === true;
+      setAutoDispatchEnabled(store, enabled);
+      const scheduler = deps.getScheduler?.() ?? null;
+      if (scheduler?.setAutoDispatchEnabled) {
+        await scheduler.setAutoDispatchEnabled(enabled);
+      }
+      sendJson(res, 200, { ok: true, enabled });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/scheduler/run') {
       const jobName = String(body.jobName ?? '').trim() as WorkflowJobName;
       const VALID_JOBS = new Set<WorkflowJobName>([
@@ -1934,7 +1946,7 @@ export async function handleDashboardApiRequest(params: {
         sendJson(res, 400, { ok: false, error: 'Valid jobName is required.' });
         return true;
       }
-      if (jobName === 'dispatch_tick' && !isAutoDispatchEnabled()) {
+      if (jobName === 'dispatch_tick' && !isAutoDispatchEnabled(store)) {
         sendJson(res, 403, { ok: false, error: 'Auto-Dispatch is disabled (Copilot-only guard).' });
         return true;
       }

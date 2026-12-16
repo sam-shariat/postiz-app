@@ -134,7 +134,7 @@ export function buildWeeklySelfTuningDigest(
     .filter((c) => c.corpusRole === 'own')
     .reduce((sum, c) => sum + c.total, 0);
 
-  const autoDispatch = isAutoDispatchEnabled();
+  const autoDispatch = isAutoDispatchEnabled(store);
 
   const mdLines: string[] = [
     `## Weekly Self-Tuning Digest (${windowDays}d)${acct ? ` — @${acct.handle}` : ''}`,

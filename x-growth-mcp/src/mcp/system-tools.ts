@@ -1209,7 +1209,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             now: deps.now(),
           });
           return ok(
-            `Approved & queued **${queued.actionType}** (\`${queued.id}\`) for **${queued.accountHandle}**.\n- **Scheduled (with human jitter + awake hours):** \`${queued.scheduledSendAt}\`\n- **Text:** \`${queued.replyText}\`\n- **Auto-dispatch polling active:** ${isAutoDispatchEnabled() ? 'YES' : 'NO (set X_AUTO_DISPATCH_APPROVED=1 or call action="run_due")'}`,
+            `Approved & queued **${queued.actionType}** (\`${queued.id}\`) for **${queued.accountHandle}**.\n- **Scheduled (with human jitter + awake hours):** \`${queued.scheduledSendAt}\`\n- **Text:** \`${queued.replyText}\`\n- **Auto-dispatch polling active:** ${isAutoDispatchEnabled(deps.store) ? 'YES' : 'NO (toggle Auto-Pilot ON in Dashboard → Dispatch & Optimizer or call action="run_due")'}`,
             { dispatch: queued },
           );
         }
@@ -1237,7 +1237,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
 
         const items = deps.store.listDispatchQueue({ limit: 25 });
         const md = [
-          `## Human-Approved Dispatch Queue (${items.length}) · Auto-Dispatch: ${isAutoDispatchEnabled() ? 'ON' : 'OFF'}`,
+          `## Human-Approved Dispatch Queue (${items.length}) · Auto-Dispatch: ${isAutoDispatchEnabled(deps.store) ? 'ON' : 'OFF'}`,
           ...(items.length > 0
             ? items.map(
                 (d) =>
@@ -1245,7 +1245,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
               )
             : ['Dispatch queue is empty.']),
         ].join('\n');
-        return ok(md, { count: items.length, autoDispatchEnabled: isAutoDispatchEnabled(), items });
+        return ok(md, { count: items.length, autoDispatchEnabled: isAutoDispatchEnabled(deps.store), items });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

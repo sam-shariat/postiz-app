@@ -42,8 +42,24 @@ export function loadDispatchSafetyFromEnv(): DispatchSafetyConfig {
   };
 }
 
-export function isAutoDispatchEnabled(): boolean {
+export const AUTO_DISPATCH_SETTING_KEY = 'auto_dispatch_enabled';
+
+/**
+ * Resolves whether Auto-Pilot (automatic sending of human-approved queue items) is ON.
+ * Defaults to OFF (Copilot mode). In-app SQLite toggle overrides env when explicitly set.
+ */
+export function isAutoDispatchEnabled(store?: GrowthStore | null): boolean {
+  if (store) {
+    const stored = store.getSetting(AUTO_DISPATCH_SETTING_KEY);
+    if (stored === '1') return true;
+    if (stored === '0') return false;
+  }
   return process.env.X_AUTO_DISPATCH_APPROVED === '1';
+}
+
+export function setAutoDispatchEnabled(store: GrowthStore, enabled: boolean): boolean {
+  store.setSetting(AUTO_DISPATCH_SETTING_KEY, enabled ? '1' : '0');
+  return enabled;
 }
 
 /**

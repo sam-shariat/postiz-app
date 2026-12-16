@@ -443,10 +443,10 @@ let STATE = ${initialJson};
 let ACTIVE_TAB = localStorage.getItem('xgrowth_tab') || 'overview';
 const FILTERS = {
   inboundAccount: 'all',
-  inboundStatus: 'open',
+  inboundStatus: 'review',
   inboundSearch: '',
   outboundAccount: 'all',
-  outboundStatus: 'open',
+  outboundStatus: 'review',
   outboundAction: 'all',
   outboundSearch: '',
   campaignId: '',
@@ -678,8 +678,13 @@ function renderTopbar() {
     pauseBtn.className = 'sm danger';
   }
 
-  const openIn = STATE.inbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
-  const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status)).length;
+  const queuedConvIds = new Set(
+    ((STATE.dispatch && STATE.dispatch.items) || [])
+      .filter((d) => ['queued', 'sending', 'needs_manual_post'].includes(d.status))
+      .map((d) => d.conversationId),
+  );
+  const openIn = STATE.inbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status) && !queuedConvIds.has(c.id)).length;
+  const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status) && !queuedConvIds.has(c.id)).length;
   const queuedDisp = STATE.dispatch.items.filter((d) => d.status === 'queued').length;
   const ghDrafts = STATE.github ? STATE.github.events.filter((e) => e.status === 'draft_ready').length : 0;
   const pbCount = STATE.playbooks ? STATE.playbooks.filter((p) => p.enabled).length : 0;
@@ -861,10 +866,24 @@ function renderConversationsTab(kind) {
     }
   }
 
-  const filtered = rawList.filter((c) => {
+  const convMatchesBucket = (c, bucket) => {
+    const disp = dispatchByConvId[c.id] || null;
+    const isQueuedOrPending = Boolean(disp && ['queued', 'sending', 'needs_manual_post'].includes(disp.status));
+    const isPub = c.status === 'published' || Boolean(disp && disp.status === 'sent');
+    if (bucket === 'review' || bucket === 'open') {
+      return ['new', 'saved', 'remind_later'].includes(c.status) && !isQueuedOrPending && !isPub;
+    }
+    if (bucket === 'approved') {
+      return isQueuedOrPending && c.status !== 'published' && c.status !== 'skipped';
+    }
+    if (bucket === 'published') return isPub;
+    if (bucket === 'skipped') return c.status === 'skipped';
+    if (bucket === 'all') return true;
+    return c.status === bucket;
+  };
+
+  const acctScoped = rawList.filter((c) => {
     if (acctFilter !== 'all' && c.accountHandle.toLowerCase() !== acctFilter.toLowerCase()) return false;
-    if (statusFilter === 'open' && !['new', 'saved', 'remind_later'].includes(c.status)) return false;
-    if (statusFilter !== 'open' && statusFilter !== 'all' && c.status !== statusFilter) return false;
     if (!isInbound && actionFilter !== 'all' && (c.recommendedAction || 'reply') !== actionFilter) return false;
     if (search) {
       const hay = (c.authorHandle + ' ' + c.originalPostText + ' ' + (c.topic || '') + ' ' + (c.whyRelevant || '')).toLowerCase();
@@ -873,19 +892,30 @@ function renderConversationsTab(kind) {
     return true;
   });
 
-  const filterBar = \`
+  const filtered = acctScoped.filter((c) => convMatchesBucket(c, statusFilter));
+  const cntReview = acctScoped.filter((c) => convMatchesBucket(c, 'review')).length;
+  const cntApproved = acctScoped.filter((c) => convMatchesBucket(c, 'approved')).length;
+  const cntPublished = acctScoped.filter((c) => convMatchesBucket(c, 'published')).length;
+  const cntSkipped = acctScoped.filter((c) => convMatchesBucket(c, 'skipped')).length;
+  const cntAll = acctScoped.length;
+
+  const statusKey = isInbound ? 'inboundStatus' : 'outboundStatus';
+  const subTabsBar = \`
+    <div class="row" style="gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+      \${[
+        ['review', 'For Review (' + cntReview + ')'],
+        ['approved', 'Approved / Queued (' + cntApproved + ')'],
+        ['published', 'Published (' + cntPublished + ')'],
+        ['skipped', 'Skipped (' + cntSkipped + ')'],
+        ['all', 'All (' + cntAll + ')'],
+      ].map(([val, label]) => '<button class="var-btn ' + (statusFilter === val ? 'active' : '') + '" onclick="FILTERS.' + statusKey + '=\\'' + val + '\\'; renderCurrentTab();">' + label + '</button>').join('')}
+    </div>\`;
+
+  const filterBar = subTabsBar + \`
     <div class="filters">
       <select onchange="FILTERS.\${isInbound ? 'inboundAccount' : 'outboundAccount'}=this.value; renderCurrentTab();">
         <option value="all" \${acctFilter === 'all' ? 'selected' : ''}>All Accounts</option>
         \${STATE.accounts.map((a) => '<option value="' + esc(a.handle) + '" ' + (acctFilter === a.handle ? 'selected' : '') + '>' + esc(a.handle) + '</option>').join('')}
-      </select>
-      <select onchange="FILTERS.\${isInbound ? 'inboundStatus' : 'outboundStatus'}=this.value; renderCurrentTab();">
-        <option value="open" \${statusFilter === 'open' ? 'selected' : ''}>Open (New + Saved)</option>
-        <option value="new" \${statusFilter === 'new' ? 'selected' : ''}>New Only</option>
-        <option value="saved" \${statusFilter === 'saved' ? 'selected' : ''}>Saved for Later</option>
-        <option value="published" \${statusFilter === 'published' ? 'selected' : ''}>Published</option>
-        <option value="skipped" \${statusFilter === 'skipped' ? 'selected' : ''}>Skipped</option>
-        <option value="all" \${statusFilter === 'all' ? 'selected' : ''}>All Statuses</option>
       </select>
       \${!isInbound ? \`
       <select onchange="FILTERS.outboundAction=this.value; renderCurrentTab();">
@@ -900,7 +930,10 @@ function renderConversationsTab(kind) {
     </div>\`;
 
   if (!filtered.length) {
-    return filterBar + \`<div class="empty">No \${isInbound ? 'inbound interactions' : 'outbound opportunities'} match this filter. Click <strong>\${isInbound ? 'Scan Inbound' : 'Discover Outbound'}</strong> above.</div>\`;
+    const emptyMsg = statusFilter === 'review'
+      ? ('All caught up in For Review! Check <strong>Approved / Queued (' + cntApproved + ')</strong> or click <strong>' + (isInbound ? 'Scan Inbound' : 'Discover Outbound') + '</strong>.')
+      : ('No ' + (isInbound ? 'inbound interactions' : 'outbound opportunities') + ' in this view.');
+    return filterBar + '<div class="empty">' + emptyMsg + '</div>';
   }
 
   const maxReply = (STATE.config && STATE.config.promptConfig && STATE.config.promptConfig.maxReplyChars) || 165;

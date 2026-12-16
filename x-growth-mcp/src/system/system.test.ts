@@ -109,8 +109,12 @@ import {
 import { DEFAULT_RANKING_WEIGHTS, GrowthStore } from './db.js';
 import {
   approveAndQueueDispatch,
+  buildXOAuthAuthorizeUrl,
+  completeXOAuthCallback,
   computeHumanSendTime,
+  createEnvDirectReplySender,
   isHourInAwakeWindow,
+  listXOAuthAccountStatuses,
   loadDispatchSafety,
   processDueDispatches,
   saveDispatchSafety,
@@ -3861,6 +3865,84 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     } finally {
+      store.close();
+    }
+  });
+
+  it('completes 1-click X OAuth 2.0 PKCE flow and auto-refreshes expired tokens on direct reply', async () => {
+    const prevId = process.env.X_CLIENT_ID;
+    const prevSecret = process.env.X_CLIENT_SECRET;
+    process.env.X_CLIENT_ID = 'test-client-id';
+    process.env.X_CLIENT_SECRET = 'test-client-secret';
+    const store = new GrowthStore(':memory:');
+    try {
+      const { authorizeUrl, state } = buildXOAuthAuthorizeUrl({
+        accountHandle: 'samywalters',
+        callbackUrl: 'https://xgrowth.ai-cdn.xyz/api/dashboard/oauth/x/callback',
+      });
+      assert.ok(authorizeUrl.includes('offline.access'));
+      assert.ok(authorizeUrl.includes('code_challenge_method=S256'));
+
+      const calls: string[] = [];
+      const mockFetch = (async (input: string | URL, init?: RequestInit) => {
+        const u = String(input);
+        calls.push(u);
+        if (u.includes('/2/oauth2/token')) {
+          const bodyStr = String(init?.body ?? '');
+          if (bodyStr.includes('grant_type=refresh_token')) {
+            return new Response(
+              JSON.stringify({
+                access_token: 'fresh-access-tok',
+                refresh_token: 'rotated-refresh-tok',
+                expires_in: 7200,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              access_token: 'initial-access-tok',
+              refresh_token: 'initial-refresh-tok',
+              expires_in: 1, // expires immediately to force auto-refresh on send
+              scope: 'tweet.read tweet.write users.read offline.access',
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/2/users/me')) {
+          return new Response(JSON.stringify({ data: { id: '42', username: 'SamyWalters' } }), { status: 200 });
+        }
+        if (u.includes('/2/tweets')) {
+          const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+          assert.equal(auth, 'Bearer fresh-access-tok');
+          return new Response(JSON.stringify({ data: { id: '9988776655' } }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const rec = await completeXOAuthCallback({ store, code: 'auth-code-123', state, fetchImpl: mockFetch });
+      assert.equal(rec.handle, 'samywalters');
+      assert.equal(rec.refreshToken, 'initial-refresh-tok');
+
+      const statuses = listXOAuthAccountStatuses(store);
+      const samyStatus = statuses.find((s) => s.handle === '@samywalters');
+      assert.equal(samyStatus?.connected, true);
+      assert.equal(samyStatus?.hasRefreshToken, true);
+
+      // Sending a reply auto-refreshes the expired token & posts with fresh-access-tok
+      const sender = createEnvDirectReplySender(mockFetch, store)!;
+      const sent = await sender.sendReply({
+        accountHandle: 'samywalters',
+        targetPostId: '123456',
+        text: 'Nice! What is the app about?',
+      });
+      assert.equal(sent.postId, '9988776655');
+      assert.equal(calls.filter((c) => c.includes('/2/oauth2/token')).length, 2);
+    } finally {
+      if (prevId === undefined) delete process.env.X_CLIENT_ID;
+      else process.env.X_CLIENT_ID = prevId;
+      if (prevSecret === undefined) delete process.env.X_CLIENT_SECRET;
+      else process.env.X_CLIENT_SECRET = prevSecret;
       store.close();
     }
   });

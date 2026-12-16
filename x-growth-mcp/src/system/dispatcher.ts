@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { cleanXHandle } from '../apify.js';
 import type {
   DispatchActionType,
@@ -161,30 +162,361 @@ export interface DirectReplySender {
   }) => Promise<{ postId: string }>;
 }
 
+export const X_OAUTH_TOKENS_SETTING_KEY = 'x_oauth_tokens_v1';
+
+export interface XOAuthTokenRecord {
+  handle: string;
+  xUserId: string | null;
+  username: string | null;
+  accessToken: string;
+  refreshToken: string | null;
+  expiresAtMs: number;
+  scope: string;
+  connectedAt: string;
+  updatedAt: string;
+}
+
+export interface XOAuthAccountStatus {
+  handle: string;
+  connected: boolean;
+  source: 'oauth' | 'env' | 'none';
+  hasRefreshToken: boolean;
+  username: string | null;
+  expiresAt: string | null;
+  connectedAt: string | null;
+}
+
+interface PendingXOAuthPkce {
+  accountHandle: string;
+  codeVerifier: string;
+  callbackUrl: string;
+  createdAtMs: number;
+}
+
+const PENDING_X_OAUTH_PKCE = new Map<string, PendingXOAuthPkce>();
+
+export function isXOAuthAppConfigured(): boolean {
+  return Boolean(process.env.X_CLIENT_ID?.trim() && process.env.X_CLIENT_SECRET?.trim());
+}
+
+export function getStoredXOAuthTokens(store: GrowthStore): Record<string, XOAuthTokenRecord> {
+  const raw = store.getSetting(X_OAUTH_TOKENS_SETTING_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, XOAuthTokenRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredXOAuthToken(
+  store: GrowthStore,
+  handle: string,
+  record: XOAuthTokenRecord,
+): void {
+  const clean = cleanXHandle(handle).toLowerCase();
+  const map = getStoredXOAuthTokens(store);
+  map[clean] = { ...record, handle: clean };
+  store.setSetting(X_OAUTH_TOKENS_SETTING_KEY, JSON.stringify(map));
+}
+
+export function removeStoredXOAuthToken(store: GrowthStore, handle: string): boolean {
+  const clean = cleanXHandle(handle).toLowerCase();
+  const map = getStoredXOAuthTokens(store);
+  if (!map[clean]) return false;
+  delete map[clean];
+  store.setSetting(X_OAUTH_TOKENS_SETTING_KEY, JSON.stringify(map));
+  return true;
+}
+
+export function listXOAuthAccountStatuses(store: GrowthStore): XOAuthAccountStatus[] {
+  const stored = getStoredXOAuthTokens(store);
+  return store.listAccounts().map((acct) => {
+    const clean = cleanXHandle(acct.handle).toLowerCase();
+    const rec = stored[clean];
+    const envKey = `X_USER_ACCESS_TOKEN_${clean.toUpperCase()}`;
+    const hasEnv = Boolean(process.env[envKey]?.trim());
+    if (rec?.accessToken) {
+      return {
+        handle: `@${clean}`,
+        connected: true,
+        source: 'oauth',
+        hasRefreshToken: Boolean(rec.refreshToken),
+        username: rec.username ?? clean,
+        expiresAt: rec.expiresAtMs ? new Date(rec.expiresAtMs).toISOString() : null,
+        connectedAt: rec.connectedAt ?? null,
+      };
+    }
+    if (hasEnv) {
+      return {
+        handle: `@${clean}`,
+        connected: true,
+        source: 'env',
+        hasRefreshToken: false,
+        username: clean,
+        expiresAt: null,
+        connectedAt: null,
+      };
+    }
+    return {
+      handle: `@${clean}`,
+      connected: false,
+      source: 'none',
+      hasRefreshToken: false,
+      username: null,
+      expiresAt: null,
+      connectedAt: null,
+    };
+  });
+}
+
+function base64UrlSha256(input: string): string {
+  return crypto.createHash('sha256').update(input).digest('base64url');
+}
+
+function buildXBasicAuthHeader(): string {
+  const clientId = process.env.X_CLIENT_ID?.trim() ?? '';
+  const clientSecret = process.env.X_CLIENT_SECRET?.trim() ?? '';
+  if (!clientId || !clientSecret) {
+    throw new Error('X_CLIENT_ID and X_CLIENT_SECRET must be set to connect X OAuth 2.0.');
+  }
+  return `Basic ${Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64')}`;
+}
+
 /**
- * Resolves an optional official X API v2 OAuth 2.0 user Bearer token from env:
- * `X_USER_ACCESS_TOKEN_SAMYWALTERS` / `X_USER_ACCESS_TOKEN_SETOVA_XYZ`
+ * Starts a 1-click X OAuth 2.0 PKCE authorization flow with `offline.access`
+ * so the returned token refreshes automatically without ever re-clicking.
  */
-export function createEnvDirectReplySender(fetchImpl: typeof fetch = fetch): DirectReplySender | null {
+export function buildXOAuthAuthorizeUrl(params: {
+  accountHandle: string;
+  callbackUrl: string;
+}): { authorizeUrl: string; state: string } {
+  const clientId = process.env.X_CLIENT_ID?.trim();
+  if (!clientId || !process.env.X_CLIENT_SECRET?.trim()) {
+    throw new Error('X_CLIENT_ID and X_CLIENT_SECRET are not configured on this server.');
+  }
+  const cleanHandle = cleanXHandle(params.accountHandle).toLowerCase() || 'samywalters';
+  const state = crypto.randomBytes(18).toString('hex');
+  const codeVerifier = crypto.randomBytes(48).toString('base64url');
+  const codeChallenge = base64UrlSha256(codeVerifier);
+
+  // Prune expired states (>15m)
+  const cutoff = Date.now() - 15 * 60_000;
+  for (const [k, v] of PENDING_X_OAUTH_PKCE.entries()) {
+    if (v.createdAtMs < cutoff) PENDING_X_OAUTH_PKCE.delete(k);
+  }
+  PENDING_X_OAUTH_PKCE.set(state, {
+    accountHandle: cleanHandle,
+    codeVerifier,
+    callbackUrl: params.callbackUrl,
+    createdAtMs: Date.now(),
+  });
+
+  const authUrl = new URL('https://twitter.com/i/oauth2/authorize');
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('client_id', clientId);
+  authUrl.searchParams.set('redirect_uri', params.callbackUrl);
+  authUrl.searchParams.set('scope', 'tweet.read tweet.write users.read offline.access');
+  authUrl.searchParams.set('state', state);
+  authUrl.searchParams.set('code_challenge', codeChallenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
+
+  return { authorizeUrl: authUrl.toString(), state };
+}
+
+export async function completeXOAuthCallback(params: {
+  store: GrowthStore;
+  code: string;
+  state: string;
+  fetchImpl?: typeof fetch;
+}): Promise<XOAuthTokenRecord> {
+  const pending = PENDING_X_OAUTH_PKCE.get(params.state);
+  if (!pending) {
+    throw new Error('OAuth session expired or invalid state. Please click Connect again.');
+  }
+  PENDING_X_OAUTH_PKCE.delete(params.state);
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const clientId = process.env.X_CLIENT_ID?.trim() ?? '';
+  const form = new URLSearchParams({
+    code: params.code,
+    grant_type: 'authorization_code',
+    client_id: clientId,
+    redirect_uri: pending.callbackUrl,
+    code_verifier: pending.codeVerifier,
+  });
+
+  const tokenRes = await fetchFn('https://api.x.com/2/oauth2/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Authorization: buildXBasicAuthHeader(),
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const tokenText = await tokenRes.text().catch(() => '');
+  if (!tokenRes.ok) {
+    throw new Error(`X OAuth token exchange failed (${tokenRes.status}): ${tokenText.slice(0, 260)}`);
+  }
+  const tokenJson = JSON.parse(tokenText) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    scope?: string;
+  };
+  if (!tokenJson.access_token) {
+    throw new Error('X OAuth token exchange did not return an access_token.');
+  }
+
+  let xUserId: string | null = null;
+  let username: string | null = null;
+  try {
+    const meRes = await fetchFn('https://api.x.com/2/users/me', {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (meRes.ok) {
+      const meJson = (await meRes.json()) as { data?: { id?: string; username?: string } };
+      xUserId = meJson.data?.id ?? null;
+      username = meJson.data?.username ?? null;
+    }
+  } catch {
+    // Non-fatal if /2/users/me fails transiently
+  }
+
+  const now = new Date();
+  const expiresInSec = Number(tokenJson.expires_in) || 7200;
+  const targetHandle = cleanXHandle(username || pending.accountHandle).toLowerCase() || pending.accountHandle;
+  const record: XOAuthTokenRecord = {
+    handle: targetHandle,
+    xUserId,
+    username: username ?? targetHandle,
+    accessToken: tokenJson.access_token,
+    refreshToken: tokenJson.refresh_token ?? null,
+    expiresAtMs: now.getTime() + expiresInSec * 1_000,
+    scope: tokenJson.scope ?? 'tweet.read tweet.write users.read offline.access',
+    connectedAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  };
+  saveStoredXOAuthToken(params.store, targetHandle, record);
+  return record;
+}
+
+export async function refreshXOAuthTokenIfNeeded(params: {
+  store: GrowthStore;
+  accountHandle: string;
+  forceRefresh?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<string | null> {
+  const clean = cleanXHandle(params.accountHandle).toLowerCase();
+  const map = getStoredXOAuthTokens(params.store);
+  const rec = map[clean];
+  if (!rec?.accessToken) return null;
+
+  const needsRefresh = params.forceRefresh || rec.expiresAtMs - Date.now() < 120_000;
+  if (!needsRefresh) return rec.accessToken;
+  if (!rec.refreshToken) return rec.accessToken;
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const clientId = process.env.X_CLIENT_ID?.trim() ?? '';
+  if (!clientId || !process.env.X_CLIENT_SECRET?.trim()) {
+    return rec.accessToken;
+  }
+
+  const form = new URLSearchParams({
+    refresh_token: rec.refreshToken,
+    grant_type: 'refresh_token',
+    client_id: clientId,
+  });
+  const res = await fetchFn('https://api.x.com/2/oauth2/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Authorization: buildXBasicAuthHeader(),
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) {
+    if (rec.expiresAtMs > Date.now()) return rec.accessToken;
+    const errText = await res.text().catch(() => '');
+    throw new Error(`X OAuth token refresh failed (${res.status}): ${errText.slice(0, 220)}`);
+  }
+  const data = (await res.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    scope?: string;
+  };
+  if (!data.access_token) return rec.accessToken;
+
+  const updated: XOAuthTokenRecord = {
+    ...rec,
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token ?? rec.refreshToken,
+    expiresAtMs: Date.now() + (Number(data.expires_in) || 7200) * 1_000,
+    scope: data.scope ?? rec.scope,
+    updatedAt: new Date().toISOString(),
+  };
+  saveStoredXOAuthToken(params.store, clean, updated);
+  return updated.accessToken;
+}
+
+/**
+ * Resolves an official X API v2 OAuth 2.0 user Bearer token from:
+ * 1. Stored 1-click OAuth 2.0 PKCE token in SQLite (with automatic `refresh_token` rotation), OR
+ * 2. Env fallback `X_USER_ACCESS_TOKEN_SAMYWALTERS` / `X_USER_ACCESS_TOKEN_SETOVA_XYZ`
+ */
+export function createEnvDirectReplySender(
+  fetchImpl: typeof fetch = fetch,
+  store?: GrowthStore,
+): DirectReplySender | null {
   return {
     sendReply: async ({ accountHandle, targetPostId, text }) => {
-      const envKey = `X_USER_ACCESS_TOKEN_${cleanXHandle(accountHandle).toUpperCase()}`;
-      const token = process.env[envKey]?.trim();
+      const clean = cleanXHandle(accountHandle).toLowerCase();
+      const envKey = `X_USER_ACCESS_TOKEN_${clean.toUpperCase()}`;
+
+      let token = store
+        ? await refreshXOAuthTokenIfNeeded({ store, accountHandle: clean, fetchImpl }).catch(() => null)
+        : null;
+      let usedStoredOAuth = Boolean(token);
+      if (!token) {
+        token = process.env[envKey]?.trim() ?? null;
+        usedStoredOAuth = false;
+      }
       if (!token) {
         throw new Error(`MISSING_DIRECT_REPLY_TOKEN:${envKey}`);
       }
-      const res = await fetchImpl('https://api.x.com/2/tweets', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        signal: AbortSignal.timeout(20_000),
-        body: JSON.stringify({
-          text,
-          reply: { in_reply_to_tweet_id: targetPostId },
-        }),
-      });
+
+      const postTweet = async (bearer: string) =>
+        fetchImpl('https://api.x.com/2/tweets', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            'Content-Type': 'application/json',
+          },
+          signal: AbortSignal.timeout(20_000),
+          body: JSON.stringify({
+            text,
+            reply: { in_reply_to_tweet_id: targetPostId },
+          }),
+        });
+
+      let res = await postTweet(token);
+      if (res.status === 401 && store && usedStoredOAuth) {
+        const refreshed = await refreshXOAuthTokenIfNeeded({
+          store,
+          accountHandle: clean,
+          forceRefresh: true,
+          fetchImpl,
+        }).catch(() => null);
+        if (refreshed) {
+          res = await postTweet(refreshed);
+        }
+      }
+
       const bodyText = await res.text().catch(() => '');
       if (!res.ok) {
         throw new Error(`X API v2 reply failed (${res.status}): ${bodyText.slice(0, 260)}`);
@@ -340,7 +672,7 @@ export async function processDueDispatches(params: {
         });
         sentPostId = res.postId || 'postiz_quote_sent';
       } else {
-        const sender = params.directReplySender ?? createEnvDirectReplySender();
+        const sender = params.directReplySender ?? createEnvDirectReplySender(fetch, params.store);
         if (!sender) {
           params.store.updateDispatchItem(item.id, {
             status: 'needs_manual_post',

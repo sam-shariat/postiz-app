@@ -130,6 +130,9 @@ services:
       X_MAX_LIKES_PER_DAY: '${X_MAX_LIKES_PER_DAY:-15}'
       X_USER_ACCESS_TOKEN_SAMYWALTERS: '${X_USER_ACCESS_TOKEN_SAMYWALTERS:-}'
       X_USER_ACCESS_TOKEN_SETOVA_XYZ: '${X_USER_ACCESS_TOKEN_SETOVA_XYZ:-}'
+      X_CLIENT_ID: '${X_CLIENT_ID:-}'
+      X_CLIENT_SECRET: '${X_CLIENT_SECRET:-}'
+      X_GROWTH_PUBLIC_URL: '${X_GROWTH_PUBLIC_URL:-https://xgrowth.ai-cdn.xyz}'
     volumes:
       - postiz-local-xgrowth-data:/data
       - ./.secrets:/secrets:ro

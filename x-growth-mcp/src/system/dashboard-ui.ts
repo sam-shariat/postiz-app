@@ -435,8 +435,22 @@ export function renderDashboardAppHtml(initialState?: unknown): string {
   </div>
 
 <script>
-// Strip ?key=... from URL bar immediately once HttpOnly session cookie is set
-if (window.location.search.includes('key=')) {
+// Handle OAuth 2.0 redirect toast & clean URL params
+if (window.location.search.includes('oauth=')) {
+  try {
+    const qp = new URLSearchParams(window.location.search);
+    const h = qp.get('handle') || '';
+    window.history.replaceState(null, '', '/dashboard');
+    setTimeout(() => toast('Connected @' + h + ' for 1-click Auto-Reply (auto-refresh enabled)'), 250);
+  } catch {}
+} else if (window.location.search.includes('oauth_error=')) {
+  try {
+    const qp = new URLSearchParams(window.location.search);
+    const err = qp.get('oauth_error') || 'OAuth failed';
+    window.history.replaceState(null, '', '/dashboard');
+    setTimeout(() => toast('X OAuth error: ' + err, 'err'), 250);
+  } catch {}
+} else if (window.location.search.includes('key=')) {
   try { window.history.replaceState(null, '', '/dashboard'); } catch {}
 }
 let STATE = ${initialJson};
@@ -3262,6 +3276,43 @@ async function purgeNonEnglishOutbound() {
 }
 
 /* ==================== TAB 6: DISPATCH & OPTIMIZER ==================== */
+function renderXOAuthConnectCard() {
+  const xo = (STATE.dispatch && STATE.dispatch.xOAuth) || { appConfigured: false, callbackUrl: '', accounts: [] };
+  const rows = (xo.accounts || []).map((a) => {
+    const raw = a.handle.replace(/^@/, '');
+    const statusPill = a.connected
+      ? ('<span class="pill ok">' + (a.source === 'oauth' ? (a.hasRefreshToken ? 'Connected · Auto-Refresh' : 'Connected (OAuth)') : 'Connected (Env)') + '</span>')
+      : '<span class="pill warn">Not Connected</span>';
+    return '<div class="subcard row between" style="margin-top:8px;">'
+      + '<div><strong>' + esc(a.handle) + '</strong> ' + statusPill
+      + (a.expiresAt ? '<div class="muted" style="font-size:11.5px;margin-top:2px;">Token refreshes automatically · next refresh ' + esc(fmtRel(a.expiresAt)) + '</div>' : '')
+      + '</div>'
+      + '<div class="row">'
+      + (xo.appConfigured
+        ? '<a class="btn xs primary" href="/api/dashboard/oauth/x/start?handle=' + encodeURIComponent(raw) + '">' + (a.connected ? 'Reconnect' : 'Connect 1-Click') + '</a>'
+        : '<span class="muted" style="font-size:11.5px;">Set X_CLIENT_ID &amp; X_CLIENT_SECRET</span>')
+      + (a.connected && a.source === 'oauth' ? '<button class="xs danger" onclick="disconnectXOAuth(\\'' + esc(raw) + '\\')">Disconnect</button>' : '')
+      + '</div></div>';
+  }).join('');
+
+  return '<div class="subcard" style="margin-top:12px;border-color:rgba(96,165,250,.32);">'
+    + '<div class="row between" style="margin-bottom:4px;">'
+    + '<strong style="font-size:13.5px;">X Direct Reply Connection (Click Once · Auto-Refreshes)</strong>'
+    + '<span class="pill ' + (xo.appConfigured ? 'blue' : 'warn') + '">' + (xo.appConfigured ? 'App Keys Ready' : 'App Keys Missing') + '</span>'
+    + '</div>'
+    + '<div class="muted" style="margin-bottom:6px;">Needed only for automatic direct replies. Callback URI in X Developer Portal: <code>' + esc(xo.callbackUrl) + '</code> <button class="xs ghost" onclick="navigator.clipboard.writeText(\\'' + esc(xo.callbackUrl) + '\\'); toast(\\'Copied callback URL\\');">Copy</button></div>'
+    + rows
+    + '</div>';
+}
+
+async function disconnectXOAuth(handle) {
+  try {
+    await api('/api/dashboard/oauth/x/disconnect', { method: 'POST', body: JSON.stringify({ handle }) });
+    toast('Disconnected @' + handle);
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 function renderDispatchOptimizerTab() {
   const d = STATE.dispatch;
   const s = d.safety;
@@ -3341,6 +3392,7 @@ function renderDispatchOptimizerTab() {
         </div>
       </div>
       <div class="grid2" style="margin-top:12px;">\${capCards}</div>
+      \${renderXOAuthConnectCard()}
       \${dispRows}
     </div>
 

@@ -64,10 +64,15 @@ import {
 } from './learning.js';
 import {
   approveAndQueueDispatch,
+  buildXOAuthAuthorizeUrl,
+  completeXOAuthCallback,
   createEnvDirectReplySender,
   isAutoDispatchEnabled,
+  isXOAuthAppConfigured,
+  listXOAuthAccountStatuses,
   loadDispatchSafety,
   processDueDispatches,
+  removeStoredXOAuthToken,
   saveDispatchSafety,
   setAutoDispatchEnabled,
 } from './dispatcher.js';
@@ -448,6 +453,11 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
       safety,
       items: dispatchItems,
       usageByAccount,
+      xOAuth: {
+        appConfigured: isXOAuthAppConfigured(),
+        callbackUrl: `${(process.env.X_GROWTH_PUBLIC_URL || process.env.X_GROWTH_DASHBOARD_URL || 'https://xgrowth.ai-cdn.xyz').replace(/\/+$/, '')}/api/dashboard/oauth/x/callback`,
+        accounts: listXOAuthAccountStatuses(store),
+      },
     },
     optimizer,
     feedback,
@@ -580,6 +590,48 @@ export async function handleDashboardApiRequest(params: {
     return true;
   }
 
+  // OAuth 2.0 callback from X (validated via cryptographic one-time PKCE `state`)
+  if (pathname === '/api/dashboard/oauth/x/callback' && method === 'GET') {
+    const store = deps.store;
+    if (!store) {
+      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('GrowthStore unavailable.');
+      return true;
+    }
+    const errParam = parsedUrl.searchParams.get('error')?.trim();
+    const errDesc = parsedUrl.searchParams.get('error_description')?.trim();
+    const code = parsedUrl.searchParams.get('code')?.trim() ?? '';
+    const state = parsedUrl.searchParams.get('state')?.trim() ?? '';
+    if (errParam) {
+      res.writeHead(302, {
+        Location: `/dashboard?oauth_error=${encodeURIComponent(errDesc || errParam)}`,
+      });
+      res.end();
+      return true;
+    }
+    if (!code || !state) {
+      res.writeHead(302, {
+        Location: `/dashboard?oauth_error=${encodeURIComponent('Missing OAuth code or state.')}`,
+      });
+      res.end();
+      return true;
+    }
+    try {
+      const rec = await completeXOAuthCallback({ store, code, state });
+      res.writeHead(302, {
+        Location: `/dashboard?oauth=connected&handle=${encodeURIComponent(rec.handle)}`,
+      });
+      res.end();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.writeHead(302, {
+        Location: `/dashboard?oauth_error=${encodeURIComponent(msg.slice(0, 220))}`,
+      });
+      res.end();
+    }
+    return true;
+  }
+
   // Fail-closed auth check for all other /api/dashboard/* routes
   const auth = isDashboardRequestAuthorized(req, parsedUrl, configuredApiKey, allowUnauth);
   if (!auth.authorized) {
@@ -681,6 +733,20 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/oauth/x/start' && method === 'GET') {
+      const handle = cleanXHandle(parsedUrl.searchParams.get('handle') ?? 'samywalters') || 'samywalters';
+      const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() || 'https';
+      const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').trim();
+      const base =
+        process.env.X_GROWTH_PUBLIC_URL?.trim().replace(/\/+$/, '') ||
+        (host ? `${proto}://${host}` : 'https://xgrowth.ai-cdn.xyz');
+      const callbackUrl = `${base}/api/dashboard/oauth/x/callback`;
+      const { authorizeUrl } = buildXOAuthAuthorizeUrl({ accountHandle: handle, callbackUrl });
+      res.writeHead(302, { Location: authorizeUrl });
+      res.end();
+      return true;
+    }
+
     if (method !== 'POST') {
       sendJson(res, 405, { ok: false, error: 'Method not allowed.' });
       return true;
@@ -759,11 +825,22 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/oauth/x/disconnect' && method === 'POST') {
+      const handle = cleanXHandle(String(body.handle ?? '')).toLowerCase();
+      if (!handle) {
+        sendJson(res, 400, { ok: false, error: 'handle is required.' });
+        return true;
+      }
+      const removed = removeStoredXOAuthToken(store, handle);
+      sendJson(res, 200, { ok: true, removed, accounts: listXOAuthAccountStatuses(store) });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/actions/process-dispatch') {
       const result = await processDueDispatches({
         store,
         getPostizClient: deps.getPostizClient ?? (() => null),
-        directReplySender: createEnvDirectReplySender(),
+        directReplySender: createEnvDirectReplySender(fetch, store),
         now: deps.now?.() ?? new Date(),
       });
       sendJson(res, 200, { ok: true, ...result });

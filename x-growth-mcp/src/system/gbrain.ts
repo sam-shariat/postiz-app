@@ -639,8 +639,25 @@ export async function syncSinglePersonToGbrain(
 export function parseGbrainQueryOutput(stdout: string): GbrainQueryHit[] {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
+  const parsePayload = (raw: string): unknown => {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      const firstArr = raw.indexOf('[');
+      const lastArr = raw.lastIndexOf(']');
+      if (firstArr !== -1 && lastArr > firstArr) {
+        return JSON.parse(raw.slice(firstArr, lastArr + 1));
+      }
+      const firstObj = raw.indexOf('{');
+      const lastObj = raw.lastIndexOf('}');
+      if (firstObj !== -1 && lastObj > firstObj) {
+        return JSON.parse(raw.slice(firstObj, lastObj + 1));
+      }
+      throw new Error('No JSON payload in gbrain output');
+    }
+  };
   try {
-    const parsed = JSON.parse(trimmed) as unknown;
+    const parsed = parsePayload(trimmed);
     const arr = Array.isArray(parsed)
       ? parsed
       : Array.isArray((parsed as Record<string, unknown>)?.results)
@@ -692,7 +709,7 @@ export async function queryGbrainMemory(
     const limit = Math.min(10, Math.max(1, options?.limit ?? 4));
     const { stdout } = await runner(
       ['query', q, '--limit', String(limit), '--no-expand', '--json'],
-      { timeoutMs: 8_000 },
+      { timeoutMs: 15_000 },
     );
     return { ok: true, hits: parseGbrainQueryOutput(stdout) };
   } catch (err) {

@@ -1997,7 +1997,10 @@ export async function handleDashboardApiRequest(params: {
     }
 
     if (pathname === '/api/dashboard/gbrain/sync') {
-      const result = await syncStoreToGbrain(store);
+      const result = await syncStoreToGbrain(store, {
+        maxPeople: Number(body.maxPeople) || 25,
+        maxPosts: Number(body.maxPosts) || 15,
+      });
       const status = await getGbrainStatus(store);
       sendJson(res, 200, { ok: result.ok, result, status, error: result.error });
       return true;

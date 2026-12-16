@@ -3103,4 +3103,109 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
     const good = validateReplySpecificity('instant micro-gifts on Base are such a fun holiday hook, do they auto-claim into a smart wallet?', baseTweet);
     assert.equal(good.ok, true);
   });
+
+  it('extracts 2026 api.x.com GraphQL details/counts/core UserOriginalsTimeline & reply_to_user_results payloads', () => {
+    const newSchemaPayload = {
+      data: {
+        user_result_by_screen_name: {
+          result: {
+            __typename: 'User',
+            profile_user_originals_timeline: {
+              timeline: {
+                instructions: [
+                  {
+                    __typename: 'TimelineAddEntries',
+                    entries: [
+                      {
+                        content: {
+                          itemContent: {
+                            tweet_results: {
+                              result: {
+                                __typename: 'Tweet',
+                                rest_id: '2131101463665607073',
+                                core: {
+                                  user_results: {
+                                    result: {
+                                      core: { name: 'jesse.base.eth', screen_name: 'jessepollak' },
+                                      relationship_counts: { followers: 352535 },
+                                    },
+                                  },
+                                },
+                                counts: {
+                                  bookmark_count: 20,
+                                  favorite_count: 389,
+                                  quote_count: 7,
+                                  reply_count: 84,
+                                  retweet_count: 41,
+                                },
+                                details: {
+                                  created_at_ms: 1796929157000,
+                                  full_text: "i'm going to start writing again on Base",
+                                },
+                                views: { count: '29561' },
+                                legacy: { conversation_id_str: '2131101463665607073' },
+                              },
+                            },
+                          },
+                        },
+                      },
+                      {
+                        content: {
+                          itemContent: {
+                            tweet_results: {
+                              result: {
+                                __typename: 'Tweet',
+                                rest_id: '1749377375685546222',
+                                core: {
+                                  user_results: {
+                                    result: {
+                                      core: { name: 'Sam', screen_name: 'SamyWalters' },
+                                      relationship_counts: { followers: 1850 },
+                                    },
+                                  },
+                                },
+                                reply_to_user_results: {
+                                  result: { core: { screen_name: 'vela_exchange' } },
+                                },
+                                reply_to_results: {
+                                  result: { rest_id: '1749370000000000000' },
+                                },
+                                counts: { bookmark_count: 2, favorite_count: 5, quote_count: 0, reply_count: 1, retweet_count: 0 },
+                                details: {
+                                  created_at_ms: 1705919042000,
+                                  full_text: '@vela_exchange clean wallet telemetry on Base',
+                                },
+                                views: { count: '410' },
+                                legacy: { conversation_id_str: '1746956128892928299' },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const jesseTweets = extractTweetsFromGraphQlPayload(newSchemaPayload, { targetAuthorFilter: 'jessepollak' });
+    assert.equal(jesseTweets.length, 1);
+    assert.equal(jesseTweets[0]?.id, '2131101463665607073');
+    assert.equal(jesseTweets[0]?.createdAtMs, 1796929157000);
+    assert.equal(jesseTweets[0]?.likes, 389);
+    assert.equal(jesseTweets[0]?.bookmarks, 20);
+    assert.equal(jesseTweets[0]?.views, 29561);
+    assert.equal(jesseTweets[0]?.authorFollowers, 352535);
+    assert.equal(jesseTweets[0]?.isReply, false);
+
+    const samyTweets = extractTweetsFromGraphQlPayload(newSchemaPayload, { targetAuthorFilter: 'samywalters' });
+    assert.equal(samyTweets.length, 1);
+    assert.equal(samyTweets[0]?.isReply, true);
+    assert.equal(samyTweets[0]?.inReplyToHandle, 'vela_exchange');
+    assert.equal(samyTweets[0]?.inReplyToId, '1749370000000000000');
+  });
 });

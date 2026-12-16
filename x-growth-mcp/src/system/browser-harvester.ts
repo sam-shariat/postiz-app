@@ -202,8 +202,9 @@ export function getXBrowserSessionStatus(store: GrowthStore, handle: string): Br
 }
 
 /**
- * Recursively extracts structured XTweet objects from X Web App GraphQL payloads
- * (`UserTweets`, `UserTweetsAndReplies`, `TweetDetail`, `HomeTimeline`).
+ * Recursively extracts structured XTweet objects from both legacy X GraphQL payloads
+ * (`x.com/i/api/graphql/*`) and the 2026 `api.x.com/graphql/*` (`UserOriginalsTimeline`,
+ * `UserRepliesTimeline`, `details`/`counts`/`core`) schema.
  */
 export function extractTweetsFromGraphQlPayload(
   payload: unknown,
@@ -223,23 +224,32 @@ export function extractTweetsFromGraphQlPayload(
         : obj;
 
     const legacy = tweetObj.legacy as Record<string, unknown> | undefined;
+    const details = tweetObj.details as Record<string, unknown> | undefined;
+    const counts = tweetObj.counts as Record<string, unknown> | undefined;
     const restId = String(tweetObj.rest_id ?? legacy?.id_str ?? '').trim();
-    if (!/^\d{10,25}$/.test(restId) || !legacy) return;
+    if (!/^\d{10,25}$/.test(restId) || (!legacy && !details)) return;
 
-    // Extract author from core.user_results.result
+    // Extract author from core.user_results.result (supports both legacy and 2026 user.core + relationship_counts)
     const core = tweetObj.core as Record<string, unknown> | undefined;
     const userRes = (core?.user_results as Record<string, unknown> | undefined)?.result as
       | Record<string, unknown>
       | undefined;
     const userLegacy = userRes?.legacy as Record<string, unknown> | undefined;
     const userCore = userRes?.core as Record<string, unknown> | undefined;
+    const userRelCounts = userRes?.relationship_counts as Record<string, unknown> | undefined;
     const authorHandle = cleanXHandle(
-      String(userLegacy?.screen_name ?? userCore?.screen_name ?? ''),
+      String(userCore?.screen_name ?? userLegacy?.screen_name ?? ''),
     );
-    const authorName = String(userLegacy?.name ?? userCore?.name ?? authorHandle).trim();
+    const authorName = String(userCore?.name ?? userLegacy?.name ?? authorHandle).trim();
     if (!authorHandle) return;
 
-    const isRetweet = Boolean(legacy.retweeted_status_result || String(legacy.full_text ?? '').startsWith('RT @'));
+    const fullTextCandidate = String(details?.full_text ?? legacy?.full_text ?? '').trim();
+    const isRetweet = Boolean(
+      tweetObj.retweeted_status_result ||
+        tweetObj.repost_results ||
+        legacy?.retweeted_status_result ||
+        fullTextCandidate.startsWith('RT @'),
+    );
     if (isRetweet) return;
 
     if (targetLower && authorHandle.toLowerCase() !== targetLower) {
@@ -252,52 +262,84 @@ export function extractTweetsFromGraphQlPayload(
       ((noteTweet?.note_tweet_results as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined)
         ?.text ?? '',
     ).trim();
-    const rawText = (noteText || String(legacy.full_text ?? '')).trim();
+    const rawText = (noteText || fullTextCandidate).trim();
     if (!rawText) return;
 
-    const createdAt = String(legacy.created_at ?? '');
-    const createdAtMs = Date.parse(createdAt);
-    const viewsObj = tweetObj.views as Record<string, unknown> | undefined;
-    const inReplyToHandle = legacy.in_reply_to_screen_name
-      ? cleanXHandle(String(legacy.in_reply_to_screen_name))
-      : null;
-    const inReplyToId = legacy.in_reply_to_status_id_str
-      ? String(legacy.in_reply_to_status_id_str).trim()
-      : null;
+    const detailsCreatedMs = Number(details?.created_at_ms ?? 0);
+    const legacyCreatedAt = String(legacy?.created_at ?? '').trim();
+    const parsedLegacyMs = legacyCreatedAt ? Date.parse(legacyCreatedAt) : NaN;
+    const createdAtMs =
+      Number.isFinite(detailsCreatedMs) && detailsCreatedMs > 0
+        ? detailsCreatedMs
+        : Number.isFinite(parsedLegacyMs)
+          ? parsedLegacyMs
+          : 0;
+    const createdAt =
+      legacyCreatedAt || (createdAtMs > 0 ? new Date(createdAtMs).toUTCString() : '');
 
-    const quotedResult = (tweetObj.quoted_status_result as Record<string, unknown> | undefined)?.result as
+    const viewsObj = tweetObj.views as Record<string, unknown> | undefined;
+    const replyUserObj = (
+      (tweetObj.reply_to_user_results as Record<string, unknown> | undefined)?.result as
+        | Record<string, unknown>
+        | undefined
+    )?.core as Record<string, unknown> | undefined;
+    const replyUserLegacy = (
+      (tweetObj.reply_to_user_results as Record<string, unknown> | undefined)?.result as
+        | Record<string, unknown>
+        | undefined
+    )?.legacy as Record<string, unknown> | undefined;
+
+    const rawInReplyHandle =
+      legacy?.in_reply_to_screen_name ??
+      replyUserObj?.screen_name ??
+      replyUserLegacy?.screen_name ??
+      null;
+    const inReplyToHandle = rawInReplyHandle ? cleanXHandle(String(rawInReplyHandle)) : null;
+
+    const replyToResult = (tweetObj.reply_to_results as Record<string, unknown> | undefined)?.result as
       | Record<string, unknown>
       | undefined;
+    const rawInReplyId = legacy?.in_reply_to_status_id_str ?? replyToResult?.rest_id ?? null;
+    const inReplyToId = rawInReplyId ? String(rawInReplyId).trim() : null;
+
+    const quotedResult = (
+      (tweetObj.quoted_status_result ?? tweetObj.quoted_tweet_results) as Record<string, unknown> | undefined
+    )?.result as Record<string, unknown> | undefined;
     const quotedLegacy = quotedResult?.legacy as Record<string, unknown> | undefined;
-    const quotedCore = (quotedResult?.core as Record<string, unknown> | undefined)?.user_results as
-      | Record<string, unknown>
-      | undefined;
+    const quotedDetails = quotedResult?.details as Record<string, unknown> | undefined;
+    const quotedUserRes = (
+      (quotedResult?.core as Record<string, unknown> | undefined)?.user_results as
+        | Record<string, unknown>
+        | undefined
+    )?.result as Record<string, unknown> | undefined;
     const quotedAuthor = cleanXHandle(
       String(
-        ((quotedCore?.result as Record<string, unknown> | undefined)?.legacy as Record<string, unknown> | undefined)
-          ?.screen_name ?? '',
+        (quotedUserRes?.core as Record<string, unknown> | undefined)?.screen_name ??
+          (quotedUserRes?.legacy as Record<string, unknown> | undefined)?.screen_name ??
+          '',
       ),
     );
+    const quotedTextRaw = quotedDetails?.full_text ?? quotedLegacy?.full_text;
 
     const parsed: XTweet = {
       id: restId,
       url: `https://x.com/${authorHandle}/status/${restId}`,
       text: rawText,
       createdAt,
-      createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+      createdAtMs,
       authorHandle,
       authorName: authorName || authorHandle,
-      authorFollowers: Number(userLegacy?.followers_count ?? 0) || 0,
-      likes: Number(legacy.favorite_count ?? 0) || 0,
-      replies: Number(legacy.reply_count ?? 0) || 0,
-      reposts: Number(legacy.retweet_count ?? 0) || 0,
-      quotes: Number(legacy.quote_count ?? 0) || 0,
-      bookmarks: Number(legacy.bookmark_count ?? 0) || 0,
+      authorFollowers: Number(userRelCounts?.followers ?? userLegacy?.followers_count ?? 0) || 0,
+      likes: Number(counts?.favorite_count ?? legacy?.favorite_count ?? 0) || 0,
+      replies: Number(counts?.reply_count ?? legacy?.reply_count ?? 0) || 0,
+      reposts: Number(counts?.retweet_count ?? legacy?.retweet_count ?? 0) || 0,
+      quotes: Number(counts?.quote_count ?? legacy?.quote_count ?? 0) || 0,
+      bookmarks: Number(counts?.bookmark_count ?? legacy?.bookmark_count ?? 0) || 0,
       views: Number(viewsObj?.count ?? 0) || 0,
-      isReply: Boolean(inReplyToId || inReplyToHandle),
+      isReply: Boolean(inReplyToId || inReplyToHandle || tweetObj.reply_to_results || tweetObj.reply_to_user_results),
       isRetweet: false,
-      isQuote: Boolean(legacy.is_quote_status || quotedLegacy),
-      quotedText: quotedLegacy?.full_text ? String(quotedLegacy.full_text).trim() : null,
+      isQuote: Boolean(legacy?.is_quote_status || quotedTextRaw || quotedResult),
+      quotedText: quotedTextRaw ? String(quotedTextRaw).trim() : null,
       quotedAuthor: quotedAuthor || null,
       inReplyToHandle,
       inReplyToId,
@@ -554,17 +596,26 @@ export async function harvestAccountTimelineViaBrowser(params: {
   const clean = cleanXHandle(params.handle);
   if (!clean) throw new Error(`Invalid handle: "${params.handle}"`);
 
+  let sessionOwnerHandle = '';
   let session =
-    (params.sessionHandle ? getXBrowserSession(params.store, params.sessionHandle) : null) ??
-    getXBrowserSession(params.store, clean);
+    params.sessionHandle ? getXBrowserSession(params.store, params.sessionHandle) : null;
+  if (session) {
+    sessionOwnerHandle = cleanXHandle(params.sessionHandle ?? '').toLowerCase();
+  }
+  // Prefer connected own-account sessions first so reference handles use your logged-in X session without overwriting anything
   if (!session) {
     for (const acct of params.store.listAccounts()) {
       const candidate = getXBrowserSession(params.store, acct.handle);
       if (candidate) {
         session = candidate;
+        sessionOwnerHandle = acct.handle.toLowerCase();
         break;
       }
     }
+  }
+  if (!session) {
+    session = getXBrowserSession(params.store, clean);
+    if (session) sessionOwnerHandle = clean.toLowerCase();
   }
   if (!session) {
     throw new Error(
@@ -603,9 +654,10 @@ export async function harvestAccountTimelineViaBrowser(params: {
 
     page.on('response', (res) => {
       const url = res.url();
-      // Match all X GraphQL endpoints (handles UserTweets, UserRepliesTimeline, UserTweetsAndReplies, etc.)
-      if (!/\/i\/api\/graphql\//i.test(url)) return;
+      // Match all X GraphQL hosts/paths: api.x.com/graphql/* AND x.com/i/api/graphql/*
+      if (!/\/graphql\//i.test(url)) return;
       if (res.status() !== 200) return;
+      const isTimelineFeed = /Timeline|UserTweets|TweetDetail|Profile/i.test(url);
       const job = res
         .json()
         .then((json: unknown) => {
@@ -613,15 +665,33 @@ export async function harvestAccountTimelineViaBrowser(params: {
           if (parsed.length > 0) {
             graphqlResponsesCaptured += 1;
             for (const t of parsed) collected.set(t.id, t);
+          } else if (isTimelineFeed) {
+            // Detect other-author entries / reposts inside timeline batches so progress accurately reflects skips
+            try {
+              const allAuthorsInBatch = extractTweetsFromGraphQlPayload(json);
+              const nonTargetCount = allAuthorsInBatch.filter(
+                (t) => t.authorHandle.toLowerCase() !== clean.toLowerCase(),
+              ).length;
+              if (nonTargetCount > 0) {
+                skippedRetweetsCount += nonTargetCount;
+                graphqlResponsesCaptured += 1;
+              }
+            } catch {}
           }
-          // Count skipped reposts authored on timeline so progress clearly reflects header post totals
+          // Count explicit retweeted_status_result / repost nodes when present alongside parsed items
           try {
             const rawStr = JSON.stringify(json);
-            const rtMatches = rawStr.match(/"retweeted_status_result"/g);
+            const rtMatches = rawStr.match(/"retweeted_status_result"|"repost_results"/g);
             if (rtMatches) {
               skippedRetweetsCount += rtMatches.length;
-              if (parsed.length === 0) {
+              if (parsed.length === 0 && !isTimelineFeed) {
                 graphqlResponsesCaptured += 1;
+              }
+            } else if (parsed.length > 0 && isTimelineFeed) {
+              const allAuthorsInBatch = extractTweetsFromGraphQlPayload(json);
+              const extraOthers = allAuthorsInBatch.length - parsed.length;
+              if (extraOthers > 0) {
+                skippedRetweetsCount += extraOthers;
               }
             }
           } catch {}
@@ -726,7 +796,7 @@ export async function harvestAccountTimelineViaBrowser(params: {
           }
           window.scrollTo(0, document.documentElement.scrollHeight);
         }, staleRounds);
-        await page.waitForTimeout(1_450 + (step % 3) * 200);
+        await page.waitForTimeout(1_600 + (step % 3) * 200);
         await Promise.allSettled(pendingParses.splice(0, pendingParses.length));
 
         emit(
@@ -746,10 +816,11 @@ export async function harvestAccountTimelineViaBrowser(params: {
     }
 
     await Promise.allSettled(pendingParses);
-    session.verifiedUsername = clean;
-    session.lastError = null;
-    session.updatedAt = new Date().toISOString();
-    params.store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+    // Only refresh verifiedUsername/updatedAt under the actual authenticated session owner (never overwrite target reference handle!)
+    if (sessionOwnerHandle) {
+      session.updatedAt = new Date().toISOString();
+      params.store.setSetting(`${SESSION_KEY_PREFIX}${sessionOwnerHandle}`, JSON.stringify(session));
+    }
 
     return {
       tweets: [...collected.values()].sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, maxPosts),

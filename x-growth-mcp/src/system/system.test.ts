@@ -4172,4 +4172,136 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.close();
     }
   });
+
+  it('pre-likes queued reply ~1 minute before scheduledSendAt and never blocks reply if like fails', async () => {
+    const store = new GrowthStore(':memory:');
+    const prevLikeEnv = process.env.X_BROWSER_LIKE_ENABLED;
+    process.env.X_BROWSER_LIKE_ENABLED = '1';
+    store.setBrowserLikeSettingEnabled(true);
+    try {
+      const acct = store.upsertAccount({ handle: 'samywalters' });
+      const { record: conv1 } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '555000111',
+        authorHandle: 'builder1',
+        originalPostUrl: 'https://x.com/builder1/status/555000111',
+        originalPostText: 'Shipping fast',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 90,
+      });
+
+      const safety = {
+        minJitterMinutes: 2,
+        maxJitterMinutes: 10,
+        activeHoursStart: 10,
+        activeHoursEnd: 3,
+        timezoneOffsetMinutes: 210,
+        maxRepliesPerHour: 4,
+        maxRepliesPerDay: 20,
+      };
+      // 14:00 local (+03:30) == 10:30 UTC (inside awake window)
+      const now = new Date('2026-12-17T10:30:00.000Z');
+      const sendAt = new Date(now.getTime() + 60_000); // +60s later
+      store.enqueueDispatch({
+        conversationId: conv1.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: '555000111',
+        targetPostUrl: 'https://x.com/builder1/status/555000111',
+        replyText: 'Clean execution!',
+        approvedBy: 'mcp',
+        approvedAt: now.toISOString(),
+        scheduledSendAt: sendAt.toISOString(),
+      });
+
+      const likeCalls: string[] = [];
+      const mockPreLike = async (p: {
+        store: GrowthStore;
+        accountHandle: string;
+        tweetId: string;
+        postUrl: string;
+        conversationId?: string | null;
+      }) => {
+        likeCalls.push(p.tweetId);
+        const rec = p.store.recordBrowserLike({
+          accountHandle: p.accountHandle,
+          conversationId: p.conversationId,
+          tweetId: p.tweetId,
+          postUrl: p.postUrl,
+          status: 'liked',
+        });
+        return { ok: true, status: 'liked' as const, message: 'liked', record: rec };
+      };
+
+      // Tick 1 at T - 60s -> pre-likes post without sending reply early!
+      const t1 = await processDueDispatches({
+        store,
+        getPostizClient: () => null,
+        directReplySender: { sendReply: async () => ({ postId: 'rep_1' }) },
+        safety,
+        now,
+        preLikeLeadSeconds: 75,
+        preLikeFn: mockPreLike,
+      });
+      assert.equal(t1.preLiked.length, 1);
+      assert.equal(t1.preLiked[0]?.tweetId, '555000111');
+      assert.equal(t1.sent.length, 0);
+      assert.deepEqual(likeCalls, ['555000111']);
+
+      // Tick 2 at T + 5s -> does NOT re-like, sends reply!
+      const t2 = await processDueDispatches({
+        store,
+        getPostizClient: () => null,
+        directReplySender: { sendReply: async () => ({ postId: 'rep_1' }) },
+        safety,
+        now: new Date(sendAt.getTime() + 5_000),
+        preLikeLeadSeconds: 75,
+        preLikeFn: mockPreLike,
+      });
+      assert.equal(t2.preLiked.length, 0);
+      assert.equal(t2.sent.length, 1);
+      assert.deepEqual(likeCalls, ['555000111']);
+
+      // Pre-like failure must NEVER block reply delivery
+      const { record: conv2 } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '555000222',
+        authorHandle: 'builder2',
+        originalPostUrl: 'https://x.com/builder2/status/555000222',
+        originalPostText: 'Testing resilience',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 88,
+      });
+      store.enqueueDispatch({
+        conversationId: conv2.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: '555000222',
+        targetPostUrl: 'https://x.com/builder2/status/555000222',
+        replyText: 'Looks solid!',
+        approvedBy: 'mcp',
+        approvedAt: now.toISOString(),
+        scheduledSendAt: now.toISOString(),
+      });
+      const tFailLike = await processDueDispatches({
+        store,
+        getPostizClient: () => null,
+        directReplySender: { sendReply: async () => ({ postId: 'rep_2' }) },
+        safety,
+        now,
+        preLikeFn: async () => {
+          throw new Error('simulated like error');
+        },
+      });
+      assert.equal(tFailLike.preLiked.length, 0);
+      assert.equal(tFailLike.sent.length, 1);
+      assert.equal(tFailLike.sent[0]?.sentPostId, 'rep_2');
+    } finally {
+      if (prevLikeEnv === undefined) delete process.env.X_BROWSER_LIKE_ENABLED;
+      else process.env.X_BROWSER_LIKE_ENABLED = prevLikeEnv;
+      store.close();
+    }
+  });
 });

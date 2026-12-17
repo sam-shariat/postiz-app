@@ -5,7 +5,12 @@ import type {
   DispatchQueueRecord,
   GrowthStore,
 } from './db.js';
-import { getBrowserReplySafetyStatus, replyPostViaBrowser } from './browser-harvester.js';
+import {
+  getBrowserLikeSafetyStatus,
+  getBrowserReplySafetyStatus,
+  likePostViaBrowser,
+  replyPostViaBrowser,
+} from './browser-harvester.js';
 import type { PostizClient } from './postiz.js';
 
 export interface DispatchSafetyConfig {
@@ -622,16 +627,19 @@ export async function processDueDispatches(params: {
   now?: Date;
   randomFn?: () => number;
   ignoreAwakeWindow?: boolean;
+  preLikeLeadSeconds?: number;
+  preLikeFn?: typeof likePostViaBrowser;
 }): Promise<{
   paused: boolean;
   checked: number;
+  preLiked: Array<{ id: string; tweetId: string; status: string }>;
   sent: DispatchQueueRecord[];
   deferred: Array<{ id: string; reason: string }>;
   manualFallback: Array<{ id: string; reason: string }>;
   failed: Array<{ id: string; error: string }>;
 }> {
   if (params.store.isNotificationsPaused()) {
-    return { paused: true, checked: 0, sent: [], deferred: [], manualFallback: [], failed: [] };
+    return { paused: true, checked: 0, preLiked: [], sent: [], deferred: [], manualFallback: [], failed: [] };
   }
 
   const now = params.now ?? new Date();
@@ -642,6 +650,7 @@ export async function processDueDispatches(params: {
     limit: 10,
   });
 
+  const preLiked: Array<{ id: string; tweetId: string; status: string }> = [];
   const sent: DispatchQueueRecord[] = [];
   const deferred: Array<{ id: string; reason: string }> = [];
   const manualFallback: Array<{ id: string; reason: string }> = [];
@@ -650,6 +659,42 @@ export async function processDueDispatches(params: {
   const offsetMs = safety.timezoneOffsetMinutes * 60_000;
   const localHour = new Date(now.getTime() + offsetMs).getUTCHours();
   const inAwakeWindow = isHourInAwakeWindow(localHour, safety.activeHoursStart, safety.activeHoursEnd);
+
+  // Best-effort pre-reply Auto-Like (~1 min before scheduledSendAt); never blocks reply delivery
+  const leadSec = Math.max(0, params.preLikeLeadSeconds ?? (Number(process.env.X_PRE_LIKE_LEAD_SECONDS ?? 75) || 75));
+  if (params.ignoreAwakeWindow || inAwakeWindow) {
+    const preLikeHorizonIso = new Date(now.getTime() + leadSec * 1_000).toISOString();
+    const upcomingForLike = params.store.listDispatchQueue({
+      status: 'queued',
+      dueBeforeIso: preLikeHorizonIso,
+      limit: 10,
+    });
+    const doPreLike = params.preLikeFn ?? likePostViaBrowser;
+    for (const item of upcomingForLike) {
+      if (item.actionType !== 'reply') continue;
+      const cleanAcct = cleanXHandle(item.accountHandle).toLowerCase();
+      if (!cleanAcct) continue;
+      if (params.store.getBrowserLike(cleanAcct, item.targetPostId)) continue;
+      const likeSafety = getBrowserLikeSafetyStatus(params.store, cleanAcct, now);
+      if (!likeSafety.fullyEnabled) continue;
+      try {
+        const resLike = await doPreLike({
+          store: params.store,
+          accountHandle: cleanAcct,
+          tweetId: item.targetPostId,
+          postUrl: item.targetPostUrl,
+          conversationId: item.conversationId,
+          now,
+        });
+        preLiked.push({ id: item.id, tweetId: item.targetPostId, status: resLike.status });
+      } catch (err) {
+        console.error(
+          `[x-growth-dispatcher] pre-like error for ${item.targetPostId}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
 
   const oneHourAgoIso = new Date(now.getTime() - 3_600_000).toISOString();
   const oneDayAgoIso = new Date(now.getTime() - 86_400_000).toISOString();
@@ -756,5 +801,5 @@ export async function processDueDispatches(params: {
     }
   }
 
-  return { paused: false, checked: due.length, sent, deferred, manualFallback, failed };
+  return { paused: false, checked: due.length, preLiked, sent, deferred, manualFallback, failed };
 }

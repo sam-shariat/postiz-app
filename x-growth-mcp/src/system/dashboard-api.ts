@@ -1128,6 +1128,16 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/actions/browser-like-toggle') {
+      const enabled = Boolean(body.enabled);
+      store.setBrowserLikeSettingEnabled(enabled);
+      sendJson(res, 200, {
+        ok: true,
+        browserLikeSafety: getBrowserLikeSafetyStatus(store, 'samywalters', deps.now?.() ?? new Date()),
+      });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/actions/browser-reply') {
       const accountHandle = cleanXHandle(String(body.accountHandle ?? 'samywalters')) || 'samywalters';
       const conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';

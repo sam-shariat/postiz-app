@@ -3397,6 +3397,14 @@ async function toggleBrowserReply(enabled) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+async function toggleBrowserLike(enabled) {
+  try {
+    await api('/api/dashboard/actions/browser-like-toggle', { method: 'POST', body: JSON.stringify({ enabled }) });
+    toast(enabled ? 'Pre-Reply Auto-Like enabled (~1 min before reply)' : 'Pre-Reply Auto-Like disabled');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 async function retryDispatch(id, sendNow = true) {
   try {
     const res = await api('/api/dashboard/actions/retry-dispatch', {
@@ -3511,10 +3519,17 @@ function renderDispatchOptimizerTab() {
     <div class="card" style="margin-top:16px;">
       <div class="row between">
         <div>
-          <strong style="font-size:15px;">Auto-Like (Disabled for Safety)</strong>
-          <div class="muted">\${esc((STATE.browserLikeSafety && STATE.browserLikeSafety.lockedReason) || 'Active within hourly/daily safety caps.')}</div>
+          <strong style="font-size:15px;">Pre-Reply Auto-Like (~1 Min Before Reply)</strong>
+          <div class="muted">\${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled
+            ? 'Automatically likes the target post ~1 minute before a scheduled reply sends (exact-account cookies, non-blocking).'
+            : esc((STATE.browserLikeSafety && STATE.browserLikeSafety.lockedReason) || 'Likes target post ~1 min before scheduled replies within hourly/daily safety caps.')}</div>
         </div>
-        <span class="pill \${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ok' : 'warn'}">\${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ON' : 'OFF (SAFETY LOCK)'}</span>
+        <div class="row">
+          <span class="pill \${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ok' : STATE.browserLikeSafety && STATE.browserLikeSafety.envEnabled ? 'blue' : 'warn'}">\${STATE.browserLikeSafety && STATE.browserLikeSafety.fullyEnabled ? 'ON (PRE-REPLY)' : STATE.browserLikeSafety && STATE.browserLikeSafety.envEnabled ? 'OFF (READY)' : 'LOCKED (ENV=0)'}</span>
+          \${STATE.browserLikeSafety && STATE.browserLikeSafety.envEnabled
+            ? '<button class="xs ' + (STATE.browserLikeSafety.dbEnabled ? 'danger' : 'jade') + '" onclick="toggleBrowserLike(' + (!STATE.browserLikeSafety.dbEnabled) + ')">' + (STATE.browserLikeSafety.dbEnabled ? 'Disable Auto-Like' : 'Enable Auto-Like') + '</button>'
+            : ''}
+        </div>
       </div>
       <div class="row" style="gap:8px;margin-top:8px;">
         <span class="pill">1h: \${(STATE.browserLikeSafety && STATE.browserLikeSafety.likesLastHour) || 0}/\${(STATE.browserLikeSafety && STATE.browserLikeSafety.maxLikesPerHour) || 3}</span>

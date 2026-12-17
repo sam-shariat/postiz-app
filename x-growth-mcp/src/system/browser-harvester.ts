@@ -2029,6 +2029,289 @@ export async function replyPostViaBrowser(params: {
   });
 }
 
+/**
+ * Posts a Quote Tweet via VM Chromium (`/compose/post`) using exact-account cookies,
+ * appending the quoted post URL if not already present in `text`.
+ * Shares `browser_reply_enabled` safety lock, hourly/daily caps, cooldown, and circuit breaker.
+ */
+export async function quotePostViaBrowser(params: {
+  store: GrowthStore;
+  accountHandle: string;
+  tweetId: string;
+  postUrl: string;
+  text: string;
+  conversationId?: string | null;
+  now?: Date;
+}): Promise<{
+  ok: boolean;
+  disabled?: boolean;
+  status: BrowserReplyRecord['status'];
+  replyTweetId?: string | null;
+  message: string;
+  record?: BrowserReplyRecord;
+}> {
+  const cleanAccount = cleanXHandle(params.accountHandle) || 'samywalters';
+  const cleanTweetId = params.tweetId.trim();
+  const quoteKey = `quote:${cleanTweetId}`;
+  const rawText = params.text.trim();
+  const cleanPostUrl = params.postUrl.trim();
+  const now = params.now ?? new Date();
+  const safety = getBrowserReplySafetyStatus(params.store, cleanAccount, now);
+
+  if (!safety.fullyEnabled) {
+    return {
+      ok: false,
+      disabled: true,
+      status: 'disabled_blocked',
+      message: safety.lockedReason ?? 'Browser quoting/replying is disabled by default (Safety Lock).',
+    };
+  }
+
+  if (!rawText || !cleanPostUrl) {
+    return {
+      ok: false,
+      status: 'failed',
+      message: 'Quote text and postUrl are required.',
+    };
+  }
+
+  const existing = params.store.getBrowserReply(cleanAccount, quoteKey);
+  if (existing && (existing.status === 'replied' || existing.status === 'already_replied')) {
+    return {
+      ok: true,
+      status: 'already_replied',
+      replyTweetId: existing.replyTweetId,
+      message: `Post ${cleanTweetId} was already quoted by @${cleanAccount} via VM browser.`,
+      record: existing,
+    };
+  }
+
+  if (safety.repliesLastHour >= safety.maxRepliesPerHour) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: quoteKey,
+      postUrl: cleanPostUrl,
+      replyText: rawText,
+      status: 'rate_limited',
+      error: `Hourly browser reply/quote cap reached (${safety.repliesLastHour}/${safety.maxRepliesPerHour})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  if (safety.repliesLast24h >= safety.maxRepliesPerDay) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: quoteKey,
+      postUrl: cleanPostUrl,
+      replyText: rawText,
+      status: 'rate_limited',
+      error: `Daily browser reply/quote cap reached (${safety.repliesLast24h}/${safety.maxRepliesPerDay})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  const cooldownMs = safety.cooldownSec * 1000;
+  const sinceLastMs = now.getTime() - LAST_BROWSER_REPLY_MS;
+  if (LAST_BROWSER_REPLY_MS > 0 && sinceLastMs < cooldownMs) {
+    const waitSec = Math.ceil((cooldownMs - sinceLastMs) / 1000);
+    return {
+      ok: false,
+      status: 'rate_limited',
+      message: `Cooldown active: wait ${waitSec}s before next browser post/reply.`,
+    };
+  }
+
+  const resolved = resolveStrictAccountBrowserSession(params.store, cleanAccount);
+  if ('error' in resolved) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      conversationId: params.conversationId,
+      tweetId: quoteKey,
+      postUrl: cleanPostUrl,
+      replyText: rawText,
+      status: 'failed',
+      error: resolved.error,
+    });
+    return { ok: false, status: 'failed', message: rec.error!, record: rec };
+  }
+
+  const fullText = rawText.includes(cleanPostUrl) ? rawText : `${rawText}\n\n${cleanPostUrl}`;
+
+  return withBrowserLock(async () => {
+    const { browser, context } = await launchXBrowserContext(resolved.session.cookies);
+    try {
+      const page = await context.newPage();
+      let createTweetConfirmed = false;
+      let createdTweetId: string | null = null;
+      let rateLimitHit = false;
+      let graphqlError: string | null = null;
+
+      page.on('response', async (res) => {
+        const u = res.url();
+        if (/CreateTweet/i.test(u)) {
+          const bodyText = await res.text().catch(() => '');
+          const parsed = parseCreateTweetGraphqlResult(res.status(), bodyText);
+          if (parsed.ok) {
+            createTweetConfirmed = true;
+            createdTweetId = parsed.replyTweetId;
+          }
+          if (parsed.rateLimited) rateLimitHit = true;
+          if (!parsed.ok && parsed.error) graphqlError = parsed.error;
+        }
+      });
+
+      await page.goto('https://x.com/compose/post', { waitUntil: 'domcontentloaded', timeout: 25_000 });
+      await page.waitForTimeout(1_000);
+
+      if (/\/i\/flow\/login|\/login|account\/access|arkose|challenge/i.test(page.url())) {
+        params.store.setBrowserReplySettingEnabled(false);
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: quoteKey,
+          postUrl: cleanPostUrl,
+          replyText: fullText,
+          status: 'failed',
+          error: 'Circuit breaker tripped: X redirected to login/challenge. Browser replying auto-disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      const dialog = page.locator('[role="dialog"]').first();
+      await dialog.waitFor({ state: 'visible', timeout: 12_000 }).catch(() => null);
+      const scope = (await dialog.count()) > 0 ? dialog : page;
+
+      const composerSelector =
+        'textarea[aria-label*="What\'s happening" i], textarea[placeholder*="What\'s happening" i], [data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"]';
+      const composer = scope.locator(composerSelector).first();
+      await composer.waitFor({ state: 'visible', timeout: 12_000 }).catch(() => null);
+
+      if ((await composer.count()) === 0) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: quoteKey,
+          postUrl: cleanPostUrl,
+          replyText: fullText,
+          status: 'failed',
+          error: 'Could not locate composer on X /compose/post.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await composer.click();
+      await page.waitForTimeout(300 + Math.floor(Math.random() * 350));
+
+      const tagName = await composer.evaluate((el) => el.tagName.toUpperCase());
+      if (tagName === 'TEXTAREA') {
+        await page.keyboard.type(fullText, { delay: 18 });
+        const typedVal = (await composer.inputValue().catch(() => '')).trim();
+        if (typedVal !== fullText.trim()) {
+          await composer.fill(fullText);
+        }
+      } else {
+        await page.keyboard.insertText(fullText);
+        const inner = (await composer.innerText().catch(() => '')).trim();
+        if (inner.length < Math.min(fullText.length, 5)) {
+          await page.keyboard.type(fullText, { delay: 18 });
+        }
+      }
+      await page.waitForTimeout(500 + Math.floor(Math.random() * 400));
+
+      const resolvePostBtn = async () => {
+        const testidBtn = scope
+          .locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
+          .first();
+        if ((await testidBtn.count()) > 0) return testidBtn;
+        const postBtns = scope.locator('button').filter({ hasText: /^Post$/ });
+        const cnt = await postBtns.count();
+        for (let idx = cnt - 1; idx >= 0; idx -= 1) {
+          const cand = postBtns.nth(idx);
+          if (!(await cand.isDisabled().catch(() => true))) return cand;
+        }
+        return postBtns.last();
+      };
+
+      let sendBtn = await resolvePostBtn();
+      for (let w = 0; w < 12; w += 1) {
+        if ((await sendBtn.count()) > 0 && !(await sendBtn.isDisabled().catch(() => true))) break;
+        await page.waitForTimeout(250);
+        sendBtn = await resolvePostBtn();
+      }
+
+      if ((await sendBtn.count()) === 0 || (await sendBtn.isDisabled())) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: quoteKey,
+          postUrl: cleanPostUrl,
+          replyText: fullText,
+          status: 'failed',
+          error: 'Quote tweet Post button missing or disabled.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      await sendBtn.click();
+      for (let i = 0; i < 25; i += 1) {
+        if (createTweetConfirmed || rateLimitHit || Boolean(graphqlError)) break;
+        await page.waitForTimeout(400);
+      }
+
+      if (rateLimitHit) {
+        params.store.setBrowserReplySettingEnabled(false);
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: quoteKey,
+          postUrl: cleanPostUrl,
+          replyText: fullText,
+          status: 'failed',
+          error: `Circuit breaker tripped: X rate-limited/blocked CreateTweet (${graphqlError ?? '403/429'}). Browser replying auto-disabled.`,
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      if (graphqlError || !createTweetConfirmed) {
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          conversationId: params.conversationId,
+          tweetId: quoteKey,
+          postUrl: cleanPostUrl,
+          replyText: fullText,
+          status: 'failed',
+          error: graphqlError
+            ? `CreateTweet failed: ${graphqlError}`
+            : 'Clicked Post, but CreateTweet 200 with rest_id was not confirmed within 10s.',
+        });
+        return { ok: false, status: 'failed', message: rec.error!, record: rec };
+      }
+
+      LAST_BROWSER_REPLY_MS = Date.now();
+      const rec = params.store.recordBrowserReply({
+        accountHandle: cleanAccount,
+        conversationId: params.conversationId,
+        tweetId: quoteKey,
+        postUrl: cleanPostUrl,
+        replyText: fullText,
+        replyTweetId: createdTweetId,
+        status: 'replied',
+      });
+      return {
+        ok: true,
+        status: 'replied',
+        replyTweetId: createdTweetId,
+        message: `Quoted ${cleanTweetId} via VM browser${createdTweetId ? ` (tweet ${createdTweetId})` : ''}.`,
+        record: rec,
+      };
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 export interface ExtractedXProfile {
   handle: string;
   displayName: string;

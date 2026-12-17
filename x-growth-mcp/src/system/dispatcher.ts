@@ -9,7 +9,9 @@ import {
   getBrowserLikeSafetyStatus,
   getBrowserReplySafetyStatus,
   likePostViaBrowser,
+  quotePostViaBrowser,
   replyPostViaBrowser,
+  resolveStrictAccountBrowserSession,
 } from './browser-harvester.js';
 import type { PostizClient } from './postiz.js';
 
@@ -758,6 +760,7 @@ export async function processDueDispatches(params: {
   ignoreAwakeWindow?: boolean;
   preLikeLeadSeconds?: number;
   preLikeFn?: typeof likePostViaBrowser;
+  quotePostFn?: typeof quotePostViaBrowser;
 }): Promise<{
   paused: boolean;
   checked: number;
@@ -859,24 +862,43 @@ export async function processDueDispatches(params: {
       let sentPostId = '';
 
       if (item.actionType === 'quote_tweet') {
-        const postiz = params.getPostizClient();
-        const acct = params.store.getAccountById(item.socialAccountId);
-        if (!postiz || !acct?.connectedIntegrationId) {
-          params.store.updateDispatchItem(item.id, {
-            status: 'needs_manual_post',
-            lastError: 'Postiz client or connectedIntegrationId not configured; post manually.',
+        const brSafety = getBrowserReplySafetyStatus(params.store, item.accountHandle, now);
+        const brSession = resolveStrictAccountBrowserSession(params.store, item.accountHandle);
+        if (brSafety.fullyEnabled && !('error' in brSession)) {
+          const doQuote = params.quotePostFn ?? quotePostViaBrowser;
+          const qRes = await doQuote({
+            store: params.store,
+            accountHandle: item.accountHandle,
+            tweetId: item.targetPostId,
+            postUrl: item.targetPostUrl,
+            text: item.replyText,
+            conversationId: item.conversationId,
+            now,
           });
-          manualFallback.push({ id: item.id, reason: 'Postiz integration not linked' });
-          continue;
+          if (!qRes.ok) {
+            throw new Error(`Browser quote failed: ${qRes.message}`);
+          }
+          sentPostId = qRes.replyTweetId || `browser:quote:${item.targetPostId}`;
+        } else {
+          const postiz = params.getPostizClient();
+          const acct = params.store.getAccountById(item.socialAccountId);
+          if (!postiz || !acct?.connectedIntegrationId) {
+            params.store.updateDispatchItem(item.id, {
+              status: 'needs_manual_post',
+              lastError: 'Postiz client or connectedIntegrationId not configured; post manually.',
+            });
+            manualFallback.push({ id: item.id, reason: 'Postiz integration not linked' });
+            continue;
+          }
+          const quoteBody = `${item.replyText}\n\n${item.targetPostUrl}`;
+          const res = await postiz.createXPost({
+            integrationId: acct.connectedIntegrationId,
+            content: quoteBody,
+            type: 'now',
+            dateIso: now.toISOString(),
+          });
+          sentPostId = res.postId || 'postiz_quote_sent';
         }
-        const quoteBody = `${item.replyText}\n\n${item.targetPostUrl}`;
-        const res = await postiz.createXPost({
-          integrationId: acct.connectedIntegrationId,
-          content: quoteBody,
-          type: 'now',
-          dateIso: now.toISOString(),
-        });
-        sentPostId = res.postId || 'postiz_quote_sent';
       } else {
         const sender = params.directReplySender ?? createEnvDirectReplySender(fetch, params.store);
         if (!sender) {

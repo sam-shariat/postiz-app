@@ -27,6 +27,7 @@ import {
 } from '../system/dispatcher.js';
 import {
   getBrowserReplySafetyStatus,
+  quotePostViaBrowser,
   replyPostViaBrowser,
 } from '../system/browser-harvester.js';
 import {
@@ -2454,25 +2455,26 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
   server.registerTool(
     'x_browser_reply',
     {
-      title: 'VM Browser Reply Fallback (Safety-Locked & Rate-Capped)',
+      title: 'VM Browser Reply & Quote Fallback (Safety-Locked & Rate-Capped)',
       description:
-        'Checks VM Chromium reply safety status/caps or posts a single reply via authenticated VM Chromium when X API v2 blocks outbound replies. Requires X_BROWSER_REPLY_ENABLED=1 AND browser_reply_enabled=1, and enforces hourly/daily caps + cooldown.',
+        'Checks VM Chromium reply/quote safety status & caps, or posts a single reply/quote-tweet via authenticated VM Chromium. Requires X_BROWSER_REPLY_ENABLED=1 AND browser_reply_enabled=1, and enforces hourly/daily caps + cooldown.',
       inputSchema: {
-        action: z.enum(['status', 'reply']).default('status'),
+        action: z.enum(['status', 'reply', 'quote']).default('status'),
         accountHandle: z.string().default('samywalters'),
         conversationId: z.string().optional().describe('Optional conversation ID to resolve tweetId and postUrl'),
         tweetId: z.string().optional().describe('Target X post ID'),
         postUrl: z.string().optional().describe('Target X post URL'),
-        text: z.string().optional().describe('Approved reply text'),
+        text: z.string().optional().describe('Approved reply or quote text'),
       },
     },
     async (args) => {
       try {
         const cleanAccount = cleanXHandle(args.accountHandle ?? 'samywalters') || 'samywalters';
-        if ((args.action ?? 'status') === 'status') {
+        const action = args.action ?? 'status';
+        if (action === 'status') {
           const safety = getBrowserReplySafetyStatus(deps.store, cleanAccount);
           const md = [
-            `## VM Browser Reply Safety Status (@${cleanAccount})`,
+            `## VM Browser Reply & Quote Safety Status (@${cleanAccount})`,
             `- **Fully Enabled:** ${safety.fullyEnabled ? 'YES' : 'NO'}${safety.lockedReason ? ` (${safety.lockedReason})` : ''}`,
             `- **Caps:** ${safety.repliesLastHour}/${safety.maxRepliesPerHour} hr · ${safety.repliesLast24h}/${safety.maxRepliesPerDay} day · ${safety.cooldownSec}s cooldown`,
           ].join('\n');
@@ -2489,9 +2491,10 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           }
         }
         if (!tweetId || !postUrl || !text) {
-          return fail('tweetId, postUrl, and text are required for action="reply".');
+          return fail(`tweetId, postUrl, and text are required for action="${action}".`);
         }
-        const res = await replyPostViaBrowser({
+        const fn = action === 'quote' ? quotePostViaBrowser : replyPostViaBrowser;
+        const res = await fn({
           store: deps.store,
           accountHandle: cleanAccount,
           tweetId,

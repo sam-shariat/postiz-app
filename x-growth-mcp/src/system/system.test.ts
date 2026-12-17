@@ -77,6 +77,7 @@ import {
   likePostViaBrowser,
   parseCreateTweetGraphqlResult,
   parseFavoriteTweetGraphqlResult,
+  quotePostViaBrowser,
   replyPostViaBrowser,
   resolveStrictAccountBrowserSession,
 } from './browser-harvester.js';
@@ -4400,6 +4401,119 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       const localHours = queuedTimes.map((ms) => new Date(ms + 210 * 60_000).getUTCHours());
       assert.deepEqual(localHours, [10, 10, 10, 10, 14, 14]);
     } finally {
+      store.close();
+    }
+  });
+
+  it('routes quote_tweet through quotePostViaBrowser when VM browser reply is enabled and enforces safety lock/caps', async () => {
+    const store = new GrowthStore(':memory:');
+    const prevEnv = process.env.X_BROWSER_REPLY_ENABLED;
+    delete process.env.X_BROWSER_REPLY_ENABLED;
+    try {
+      const blocked = await quotePostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweetId: '2132649580558991577',
+        postUrl: 'https://x.com/davidtsocy/status/2132649580558991577',
+        text: 'Strong builder perspective here.',
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.disabled, true);
+      assert.equal(blocked.status, 'disabled_blocked');
+
+      process.env.X_BROWSER_REPLY_ENABLED = '1';
+      store.setBrowserReplySettingEnabled(true);
+      saveXBrowserSession(store, 'samywalters', {
+        authToken: 'tok-samy',
+        ct0: 'ct0-samy',
+        verifiedUsername: 'samywalters',
+      });
+
+      const now = new Date('2026-12-17T10:30:00.000Z');
+      // Deduplicates quote:<tweetId>
+      store.recordBrowserReply({
+        accountHandle: 'samywalters',
+        tweetId: 'quote:999000111',
+        postUrl: 'https://x.com/example/status/999000111',
+        replyText: 'Quoted already',
+        replyTweetId: '777111222',
+        status: 'replied',
+        createdAt: now.toISOString(),
+      });
+      const dup = await quotePostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweetId: '999000111',
+        postUrl: 'https://x.com/example/status/999000111',
+        text: 'Quoted already',
+        now,
+      });
+      assert.equal(dup.ok, true);
+      assert.equal(dup.status, 'already_replied');
+      assert.equal(dup.replyTweetId, '777111222');
+
+      // Routes queued quote_tweet through quotePostFn (skipping broken Postiz!)
+      const acct = store.upsertAccount({ handle: 'samywalters', connectedIntegrationId: 'int_broken' });
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '2132649580558991577',
+        authorHandle: 'davidtsocy',
+        originalPostUrl: 'https://x.com/davidtsocy/status/2132649580558991577',
+        originalPostText: 'Builders keep shipping.',
+        conversationType: 'outbound',
+        recommendedAction: 'quote_tweet',
+        relevanceScore: 90,
+      });
+      store.enqueueDispatch({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        actionType: 'quote_tweet',
+        targetPostId: '2132649580558991577',
+        targetPostUrl: 'https://x.com/davidtsocy/status/2132649580558991577',
+        replyText: 'Shipping fast beats overthinking.',
+        approvedBy: 'mcp',
+        approvedAt: now.toISOString(),
+        scheduledSendAt: now.toISOString(),
+      });
+
+      let postizCalled = 0;
+      const mockPostiz = new PostizClient({
+        baseUrl: 'http://postiz:5000',
+        apiKey: 'pz_test',
+        fetchImpl: async () => {
+          postizCalled += 1;
+          return new Response('{}', { status: 500 });
+        },
+      });
+      const quotedCalls: string[] = [];
+      const res = await processDueDispatches({
+        store,
+        getPostizClient: () => mockPostiz,
+        safety: {
+          minJitterMinutes: 2,
+          maxJitterMinutes: 10,
+          activeHoursStart: 10,
+          activeHoursEnd: 3,
+          timezoneOffsetMinutes: 210,
+          maxRepliesPerHour: 4,
+          maxRepliesPerDay: 20,
+          minSpacingMinutes: 8,
+          activeSessionsPerDay: 5,
+        },
+        now,
+        quotePostFn: async (p) => {
+          quotedCalls.push(p.tweetId);
+          return { ok: true, status: 'replied', replyTweetId: 'qt_888999', message: 'Quoted' };
+        },
+      });
+      assert.equal(postizCalled, 0);
+      assert.deepEqual(quotedCalls, ['2132649580558991577']);
+      assert.equal(res.sent.length, 1);
+      assert.equal(res.sent[0]?.sentPostId, 'qt_888999');
+      assert.equal(store.getConversation(conv.id)?.status, 'published');
+    } finally {
+      if (prevEnv === undefined) delete process.env.X_BROWSER_REPLY_ENABLED;
+      else process.env.X_BROWSER_REPLY_ENABLED = prevEnv;
       store.close();
     }
   });

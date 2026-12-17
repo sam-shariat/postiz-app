@@ -3375,7 +3375,7 @@ function renderBrowserReplyCard() {
 
   return '<div class="subcard" style="margin-top:10px;border-color:rgba(16,185,129,.28);">'
     + '<div class="row between" style="margin-bottom:4px;">'
-    + '<strong style="font-size:13.5px;">VM Browser Reply Fallback (For Outbound Posts)</strong>'
+    + '<strong style="font-size:13.5px;">VM Browser Fallback (For Outbound Replies &amp; Quote Tweets)</strong>'
     + '<div class="row">'
     + '<span class="pill ' + pillCls + '">' + pillLabel + '</span>'
     + toggleBtn

@@ -1495,9 +1495,11 @@ function renderCampaignsTab() {
                   \${p.status !== 'approved' && p.status !== 'scheduled' && p.status !== 'published'
                     ? '<button class="sm jade" onclick="quickPostStatus(\\'' + esc(p.id) + '\\', \\'approved\\')">Approve</button>' : ''}
                   \${p.status !== 'scheduled' && p.status !== 'published'
-                    ? '<button class="sm" onclick="pushSinglePost(\\'' + esc(p.id) + '\\', \\'draft\\')">Postiz Draft</button><button class="sm primary" onclick="pushSinglePost(\\'' + esc(p.id) + '\\', \\'schedule\\')">Schedule in Postiz</button>' : ''}
+                    ? '<button class="sm" onclick="pushSinglePost(\\'' + esc(p.id) + '\\', \\'draft\\')">Postiz Draft</button><button class="sm primary" onclick="pushSinglePost(\\'' + esc(p.id) + '\\', \\'schedule\\')">Schedule</button><button class="sm jade" onclick="pushSinglePost(\\'' + esc(p.id) + '\\', \\'browser_now\\')">Post via VM</button>' : ''}
+                  \${p.status === 'scheduled' && p.postizPostId === 'browser:queued'
+                    ? '<button class="sm jade" onclick="pushSinglePost(\\'' + esc(p.id) + '\\', \\'browser_now\\')">Send Now (VM)</button>' : ''}
                 </div>
-                <span class="muted">\${p.postizPostId ? 'Postiz ID: ' + esc(p.postizPostId) : (p.content.length + ' chars')}</span>
+                <span class="muted">\${p.postizPostId === 'browser:queued' ? '<span class="pill jade">VM QUEUED</span>' : (p.postizPostId ? 'ID: ' + esc(p.postizPostId) : (p.content.length + ' chars'))}</span>
               </div>
             \`}
           </div>\`;
@@ -1606,7 +1608,8 @@ async function pushSinglePost(postId, mode) {
     });
     if (res.failed && res.failed.length) throw new Error(res.failed[0].error);
     if (res.skipped && res.skipped.length) throw new Error(res.skipped[0].reason);
-    toast('Sent to Postiz (' + mode + ')');
+    const via = res.scheduled && res.scheduled[0] && res.scheduled[0].via;
+    toast(via === 'vm_browser' ? (mode === 'browser_now' ? 'Published via VM Browser' : 'Queued for VM Browser fallback') : ('Sent to Postiz (' + mode + ')'));
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -1670,8 +1673,9 @@ function renderPlaybooksTab() {
             \${o.selfReplyNote ? '<div class="muted" style="margin-top:5px;"><strong>+15m self-reply:</strong> ' + esc(o.selfReplyNote) + '</div>' : ''}
             <div class="row" style="margin-top:8px;">
               <button class="xs primary" onclick="copyPlaybookDraft(\${idx})">Copy</button>
-              <button class="xs jade" onclick="pushPlaybookDraft(\${idx}, 'draft')">Send Postiz Draft</button>
-              <button class="xs primary" onclick="pushPlaybookDraft(\${idx}, 'schedule')">Schedule in Postiz</button>
+              <button class="xs jade" onclick="pushPlaybookDraft(\${idx}, 'draft')">Postiz Draft</button>
+              <button class="xs primary" onclick="pushPlaybookDraft(\${idx}, 'schedule')">Schedule</button>
+              <button class="xs jade" onclick="pushPlaybookDraft(\${idx}, 'browser_now')">Post via VM</button>
               <button class="xs" onclick="pushPlaybookDraft(\${idx}, 'campaign')">Add to Campaign</button>
             </div>
           </div>\`).join('')}
@@ -1846,7 +1850,7 @@ async function pushPlaybookDraft(idx, mode) {
   const ta = document.getElementById('pbdraft-' + idx);
   if (!ta || !PLAYBOOK_DRAFTS) return;
   try {
-    await api('/api/dashboard/playbooks/push-post', {
+    const res = await api('/api/dashboard/playbooks/push-post', {
       method: 'POST',
       body: JSON.stringify({
         handle: PLAYBOOK_DRAFTS.account,
@@ -1855,7 +1859,7 @@ async function pushPlaybookDraft(idx, mode) {
         title: PLAYBOOK_DRAFTS.playbook + ' draft',
       }),
     });
-    toast(mode === 'campaign' ? 'Added to campaign' : ('Sent to Postiz (' + mode + ')'));
+    toast(mode === 'campaign' ? 'Added to campaign' : (res.via === 'vm_browser' ? 'Published via VM Browser' : ('Sent to Postiz (' + mode + ')')));
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -2208,8 +2212,9 @@ function renderGitHubTab() {
                 <div class="row between" style="margin-top:8px;">
                   <div class="row">
                     <button class="sm primary" onclick="copyGhDraft('\${esc(ev.id)}')">Copy Post</button>
-                    <button class="sm jade" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'draft' })">Send to Postiz Draft</button>
-                    <button class="sm primary" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'schedule' })">Schedule in Postiz</button>
+                    <button class="sm jade" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'draft' })">Postiz Draft</button>
+                    <button class="sm primary" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'schedule' })">Schedule</button>
+                    <button class="sm jade" onclick="updateGhEvent('\${esc(ev.id)}', { sendToPostiz: 'browser_now' })">Post via VM</button>
                   </div>
                   <div class="row">
                     <button class="sm" onclick="updateGhEvent('\${esc(ev.id)}', { status: 'posted' })">Mark Posted</button>
@@ -2397,7 +2402,11 @@ async function updateGhEvent(eventId, patch) {
       method: 'POST',
       body: JSON.stringify({ eventId, generatedPostText, ...patch }),
     });
-    toast(patch.sendToPostiz ? ('Sent to Postiz (' + patch.sendToPostiz + ')') : ('Updated status: ' + res.event.status));
+    toast(
+      patch.sendToPostiz
+        ? (res.via === 'vm_browser' ? 'Published via VM Browser' : ('Sent to Postiz (' + patch.sendToPostiz + ')'))
+        : ('Updated status: ' + res.event.status),
+    );
     await loadState();
   } catch (err) { toast(err.message, 'err'); }
 }

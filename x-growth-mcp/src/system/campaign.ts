@@ -1,5 +1,10 @@
 import { pickHooksForSlot, type HookSlot } from '../hooks.js';
 import { auditXDraft } from '../mcp/audit.js';
+import {
+  getBrowserReplySafetyStatus,
+  publishPostViaBrowser,
+  resolveStrictAccountBrowserSession,
+} from './browser-harvester.js';
 import type {
   CampaignPostRecord,
   CampaignRecord,
@@ -8,6 +13,8 @@ import type {
   SocialAccountRecord,
 } from './db.js';
 import type { PostizClient } from './postiz.js';
+
+export const BROWSER_QUEUED_POST_MARKER = 'browser:queued';
 
 export interface CampaignBlueprintSlot {
   dayNumber: number;
@@ -608,23 +615,37 @@ export async function syncPostizIntegrations(
 }
 
 /**
- * Pushes approved campaign posts into unmodified Postiz via `/public/v1/posts`.
- * Blocks posts that fail x_audit_draft or lack a connected Postiz integrationId.
+ * Pushes approved campaign posts into Postiz via `/public/v1/posts`, OR publishes/queues
+ * them via VM Chromium (`publishPostViaBrowser`) when `mode` is `'browser_now'`/`'browser_schedule'`
+ * or as an automatic fallback when Postiz fails and VM browser posting is enabled for that account.
  */
 export async function scheduleApprovedPostsInPostiz(
   store: GrowthStore,
-  postiz: PostizClient,
+  postiz: PostizClient | null,
   options: {
     campaignId?: string;
     postIds?: string[];
-    mode?: 'draft' | 'schedule';
+    mode?: 'draft' | 'schedule' | 'browser_now' | 'browser_schedule';
+    fallbackToBrowser?: boolean;
+    publishPostFn?: typeof publishPostViaBrowser;
+    now?: Date;
   },
 ): Promise<{
-  scheduled: Array<{ postId: string; handle: string; postizPostId: string; mode: string; date: string }>;
+  scheduled: Array<{
+    postId: string;
+    handle: string;
+    postizPostId: string;
+    mode: string;
+    date: string;
+    via?: 'postiz' | 'vm_browser';
+  }>;
   skipped: Array<{ postId: string; reason: string }>;
   failed: Array<{ postId: string; error: string }>;
 }> {
   const mode = options.mode ?? 'draft';
+  const fallbackToBrowser = options.fallbackToBrowser !== false;
+  const doPublishBrowser = options.publishPostFn ?? publishPostViaBrowser;
+  const now = options.now ?? new Date();
   const candidates = options.postIds?.length
     ? options.postIds
         .map((id) => store.getCampaignPost(id))
@@ -634,24 +655,32 @@ export async function scheduleApprovedPostsInPostiz(
         status: 'approved',
       });
 
-  const scheduled: Array<{ postId: string; handle: string; postizPostId: string; mode: string; date: string }> = [];
+  const scheduled: Array<{
+    postId: string;
+    handle: string;
+    postizPostId: string;
+    mode: string;
+    date: string;
+    via?: 'postiz' | 'vm_browser';
+  }> = [];
   const skipped: Array<{ postId: string; reason: string }> = [];
   const failed: Array<{ postId: string; error: string }> = [];
 
+  const canUseVmBrowser = (handle: string): boolean => {
+    const safety = getBrowserReplySafetyStatus(store, handle, now);
+    if (!safety.fullyEnabled) return false;
+    const sess = resolveStrictAccountBrowserSession(store, handle);
+    return !('error' in sess);
+  };
+
   for (const post of candidates) {
-    if (post.postizPostId && post.status === 'scheduled') {
-      skipped.push({ postId: post.id, reason: `Already scheduled in Postiz (${post.postizPostId}).` });
+    if (post.postizPostId && post.status === 'scheduled' && mode !== 'browser_now') {
+      skipped.push({ postId: post.id, reason: `Already scheduled (${post.postizPostId}).` });
       continue;
     }
 
     const account = store.getAccountById(post.socialAccountId);
-    if (!account?.connectedIntegrationId) {
-      skipped.push({
-        postId: post.id,
-        reason: `Account ${post.accountHandle} has no connectedIntegrationId. Run x_postiz_sync_integrations or set it via x_profile_upsert.`,
-      });
-      continue;
-    }
+    const cleanHandle = account?.handle ?? post.accountHandle.replace(/^@/, '');
 
     const audit = auditXDraft(post.content, 'standard');
     if (audit.status === 'FAIL') {
@@ -662,12 +691,109 @@ export async function scheduleApprovedPostsInPostiz(
       continue;
     }
 
+    // Direct VM browser immediate publish
+    if (mode === 'browser_now') {
+      const bRes = await doPublishBrowser({
+        store,
+        accountHandle: cleanHandle,
+        text: post.content,
+        dedupKey: `campaign:${post.id}`,
+        mediaUrls: post.mediaUrls,
+        now,
+      });
+      if (!bRes.ok) {
+        store.updateCampaignPost(post.id, {
+          status: 'failed',
+          lastError: bRes.message.slice(0, 400),
+        });
+        failed.push({ postId: post.id, error: bRes.message });
+        continue;
+      }
+      const marker = `browser:${bRes.postId || post.id}`;
+      store.updateCampaignPost(post.id, {
+        postizPostId: marker,
+        publishedAt: now.toISOString(),
+        status: 'published',
+        auditStatus: audit.status,
+        lastError: null,
+      });
+      scheduled.push({
+        postId: post.id,
+        handle: post.accountHandle,
+        postizPostId: marker,
+        mode: 'browser_now',
+        date: now.toISOString(),
+        via: 'vm_browser',
+      });
+      continue;
+    }
+
+    // Direct VM browser scheduled queue (picked up by dispatch_tick when due)
+    if (mode === 'browser_schedule') {
+      if (!canUseVmBrowser(cleanHandle)) {
+        const safety = getBrowserReplySafetyStatus(store, cleanHandle, now);
+        const sess = resolveStrictAccountBrowserSession(store, cleanHandle);
+        const reason = !safety.fullyEnabled
+          ? (safety.lockedReason ?? 'VM browser posting is disabled.')
+          : ('error' in sess ? sess.error : 'VM browser session unavailable.');
+        failed.push({ postId: post.id, error: reason });
+        continue;
+      }
+      const dateIso = post.scheduledAt || new Date(now.getTime() + 5 * 60_000).toISOString();
+      store.updateCampaignPost(post.id, {
+        postizPostId: BROWSER_QUEUED_POST_MARKER,
+        scheduledAt: dateIso,
+        status: 'scheduled',
+        auditStatus: audit.status,
+        lastError: null,
+      });
+      scheduled.push({
+        postId: post.id,
+        handle: post.accountHandle,
+        postizPostId: BROWSER_QUEUED_POST_MARKER,
+        mode: 'browser_schedule',
+        date: dateIso,
+        via: 'vm_browser',
+      });
+      continue;
+    }
+
+    // Postiz path (with automatic VM browser fallback on failure for 'schedule')
+    if (!postiz || !account?.connectedIntegrationId) {
+      if (mode === 'schedule' && fallbackToBrowser && canUseVmBrowser(cleanHandle)) {
+        const dateIso = post.scheduledAt || new Date(now.getTime() + 2 * 60_000).toISOString();
+        store.updateCampaignPost(post.id, {
+          postizPostId: BROWSER_QUEUED_POST_MARKER,
+          scheduledAt: dateIso,
+          status: 'scheduled',
+          auditStatus: audit.status,
+          lastError: 'Queued for VM browser fallback (Postiz integration not linked).',
+        });
+        scheduled.push({
+          postId: post.id,
+          handle: post.accountHandle,
+          postizPostId: BROWSER_QUEUED_POST_MARKER,
+          mode: 'browser_schedule',
+          date: dateIso,
+          via: 'vm_browser',
+        });
+        continue;
+      }
+      skipped.push({
+        postId: post.id,
+        reason: `Account ${post.accountHandle} has no connectedIntegrationId. Run x_postiz_sync_integrations or set it via x_profile_upsert.`,
+      });
+      continue;
+    }
+
     let dateIso = post.scheduledAt;
     if (!dateIso && mode === 'schedule') {
-      dateIso = (await postiz.findNextSlot(account.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString();
+      dateIso =
+        (await postiz.findNextSlot(account.connectedIntegrationId).catch(() => null)) ??
+        new Date(now.getTime() + 3_600_000).toISOString();
     }
     if (!dateIso) {
-      dateIso = new Date(Date.now() + 86_400_000).toISOString();
+      dateIso = new Date(now.getTime() + 86_400_000).toISOString();
     }
 
     try {
@@ -680,7 +806,6 @@ export async function scheduleApprovedPostsInPostiz(
           resolvedMedia.push({ id: cached.id, path: cached.path });
           updatedMediaPaths.push(cached.path);
         } else if (/^https?:\/\//i.test(rawUrl) && !rawUrl.includes('/uploads/')) {
-          // External URL not yet hosted in Postiz: upload it through Postiz first so MediaDto {id, path} is valid
           const uploaded = await postiz.uploadMediaFromUrl(rawUrl);
           store.upsertMediaAsset({
             id: uploaded.id,
@@ -717,9 +842,28 @@ export async function scheduleApprovedPostsInPostiz(
         postizPostId: res.postId || 'created',
         mode,
         date: dateIso,
+        via: 'postiz',
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (mode === 'schedule' && fallbackToBrowser && canUseVmBrowser(cleanHandle)) {
+        store.updateCampaignPost(post.id, {
+          postizPostId: BROWSER_QUEUED_POST_MARKER,
+          scheduledAt: dateIso,
+          status: 'scheduled',
+          auditStatus: audit.status,
+          lastError: `Postiz failed (${msg.slice(0, 180)}); queued for VM browser fallback.`,
+        });
+        scheduled.push({
+          postId: post.id,
+          handle: post.accountHandle,
+          postizPostId: BROWSER_QUEUED_POST_MARKER,
+          mode: 'browser_schedule',
+          date: dateIso,
+          via: 'vm_browser',
+        });
+        continue;
+      }
       store.updateCampaignPost(post.id, {
         status: 'failed',
         lastError: msg.slice(0, 400),
@@ -729,4 +873,72 @@ export async function scheduleApprovedPostsInPostiz(
   }
 
   return { scheduled, skipped, failed };
+}
+
+/**
+ * Publishes any due campaign posts queued with `postizPostId === 'browser:queued'`
+ * via VM Chromium (`publishPostViaBrowser`). Invoked from `dispatch_tick`.
+ */
+export async function processDueBrowserCampaignPosts(params: {
+  store: GrowthStore;
+  publishPostFn?: typeof publishPostViaBrowser;
+  now?: Date;
+  maxPerTick?: number;
+}): Promise<{
+  published: Array<{ postId: string; handle: string; tweetId: string | null }>;
+  deferred: Array<{ postId: string; reason: string }>;
+  failed: Array<{ postId: string; error: string }>;
+}> {
+  const now = params.now ?? new Date();
+  const maxPerTick = Math.max(1, params.maxPerTick ?? 2);
+  const doPublish = params.publishPostFn ?? publishPostViaBrowser;
+  const scheduledPosts = params.store.listCampaignPosts({ status: 'scheduled' });
+  const due = scheduledPosts
+    .filter((p) => {
+      if (p.postizPostId !== BROWSER_QUEUED_POST_MARKER) return false;
+      if (!p.scheduledAt) return true;
+      const ms = Date.parse(p.scheduledAt);
+      return !Number.isFinite(ms) || ms <= now.getTime();
+    })
+    .slice(0, maxPerTick);
+
+  const published: Array<{ postId: string; handle: string; tweetId: string | null }> = [];
+  const deferred: Array<{ postId: string; reason: string }> = [];
+  const failed: Array<{ postId: string; error: string }> = [];
+
+  for (const post of due) {
+    const cleanHandle = post.accountHandle.replace(/^@/, '');
+    const res = await doPublish({
+      store: params.store,
+      accountHandle: cleanHandle,
+      text: post.content,
+      dedupKey: `campaign:${post.id}`,
+      mediaUrls: post.mediaUrls,
+      now,
+    });
+    if (res.ok) {
+      params.store.updateCampaignPost(post.id, {
+        status: 'published',
+        publishedAt: now.toISOString(),
+        postizPostId: `browser:${res.postId || post.id}`,
+        lastError: null,
+      });
+      published.push({ postId: post.id, handle: post.accountHandle, tweetId: res.postId ?? null });
+    } else if (res.status === 'rate_limited' || res.disabled) {
+      const retryAt = new Date(now.getTime() + 10 * 60_000).toISOString();
+      params.store.updateCampaignPost(post.id, {
+        scheduledAt: retryAt,
+        lastError: res.message.slice(0, 300),
+      });
+      deferred.push({ postId: post.id, reason: res.message });
+    } else {
+      params.store.updateCampaignPost(post.id, {
+        status: 'failed',
+        lastError: res.message.slice(0, 400),
+      });
+      failed.push({ postId: post.id, error: res.message });
+    }
+  }
+
+  return { published, deferred, failed };
 }

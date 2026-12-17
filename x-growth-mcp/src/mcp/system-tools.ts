@@ -27,6 +27,7 @@ import {
 } from '../system/dispatcher.js';
 import {
   getBrowserReplySafetyStatus,
+  publishPostViaBrowser,
   quotePostViaBrowser,
   replyPostViaBrowser,
 } from '../system/browser-harvester.js';
@@ -2457,16 +2458,17 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
   server.registerTool(
     'x_browser_reply',
     {
-      title: 'VM Browser Reply & Quote Fallback (Safety-Locked & Rate-Capped)',
+      title: 'VM Browser Post, Reply & Quote (Safety-Locked & Rate-Capped)',
       description:
-        'Checks VM Chromium reply/quote safety status & caps, or posts a single reply/quote-tweet via authenticated VM Chromium. Requires X_BROWSER_REPLY_ENABLED=1 AND browser_reply_enabled=1, and enforces hourly/daily caps + cooldown.',
+        'Checks VM Chromium write safety status & caps, or publishes an original post, reply, or quote-tweet via authenticated VM Chromium. Requires X_BROWSER_REPLY_ENABLED=1 AND browser_reply_enabled=1, and enforces hourly/daily caps + cooldown.',
       inputSchema: {
-        action: z.enum(['status', 'reply', 'quote']).default('status'),
+        action: z.enum(['status', 'reply', 'quote', 'post']).default('status'),
         accountHandle: z.string().default('samywalters'),
         conversationId: z.string().optional().describe('Optional conversation ID to resolve tweetId and postUrl'),
-        tweetId: z.string().optional().describe('Target X post ID'),
-        postUrl: z.string().optional().describe('Target X post URL'),
-        text: z.string().optional().describe('Approved reply or quote text'),
+        tweetId: z.string().optional().describe('Target X post ID (for reply/quote)'),
+        postUrl: z.string().optional().describe('Target X post URL (for reply/quote)'),
+        text: z.string().optional().describe('Approved post, reply, or quote text'),
+        mediaUrls: z.array(z.string()).optional().describe('Optional public media URLs (up to 4) for action="post"'),
       },
     },
     async (args) => {
@@ -2476,15 +2478,26 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
         if (action === 'status') {
           const safety = getBrowserReplySafetyStatus(deps.store, cleanAccount);
           const md = [
-            `## VM Browser Reply & Quote Safety Status (@${cleanAccount})`,
+            `## VM Browser Post / Reply / Quote Safety Status (@${cleanAccount})`,
             `- **Fully Enabled:** ${safety.fullyEnabled ? 'YES' : 'NO'}${safety.lockedReason ? ` (${safety.lockedReason})` : ''}`,
             `- **Caps:** ${safety.repliesLastHour}/${safety.maxRepliesPerHour} hr · ${safety.repliesLast24h}/${safety.maxRepliesPerDay} day · ${safety.cooldownSec}s cooldown`,
           ].join('\n');
           return ok(md, { safety });
         }
+        const text = args.text?.trim() ?? '';
+        if (action === 'post') {
+          if (!text) return fail('text is required for action="post".');
+          const res = await publishPostViaBrowser({
+            store: deps.store,
+            accountHandle: cleanAccount,
+            text,
+            mediaUrls: args.mediaUrls,
+          });
+          if (!res.ok) return fail(res.message);
+          return ok(res.message, { result: res });
+        }
         let tweetId = args.tweetId?.trim() ?? '';
         let postUrl = args.postUrl?.trim() ?? '';
-        const text = args.text?.trim() ?? '';
         if (args.conversationId && (!tweetId || !postUrl)) {
           const conv = deps.store.getConversation(args.conversationId.trim());
           if (conv) {

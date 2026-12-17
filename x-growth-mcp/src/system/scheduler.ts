@@ -11,6 +11,7 @@ import {
 } from './bullmq-scheduler.js';
 import type { GrowthStore } from './db.js';
 import { LAST_WEEKLY_DIGEST_AT_KEY, sendWeeklySelfTuningDigest } from './digest.js';
+import { processDueBrowserCampaignPosts } from './campaign.js';
 import { isAutoDispatchEnabled, processDueDispatches, type DirectReplySender } from './dispatcher.js';
 import { discoverOutboundOpportunities, scanInboundInteractions } from './engagement.js';
 import { pollAllGitHubRepos } from './github.js';
@@ -235,17 +236,22 @@ export async function executeWorkflowJob(
     if (!isAutoDispatchEnabled(deps.store)) {
       return { summary: 'skipped (Copilot-only: Auto-Pilot is OFF)', data: { skipped: 'copilot_only' } };
     }
+    const tickNow = deps.now?.() ?? new Date();
     const r = await processDueDispatches({
       store: deps.store,
       getPostizClient: deps.getPostizClient ?? (() => null),
       directReplySender: deps.directReplySender,
-      now: deps.now?.() ?? new Date(),
+      now: tickNow,
     });
-    const summary = `sent=${r.sent.length} deferred=${r.deferred.length} manual=${r.manualFallback.length} failed=${r.failed.length}`;
-    if (r.sent.length > 0 || r.failed.length > 0 || r.manualFallback.length > 0) {
+    const bp = await processDueBrowserCampaignPosts({
+      store: deps.store,
+      now: tickNow,
+    });
+    const summary = `sent=${r.sent.length} deferred=${r.deferred.length} manual=${r.manualFallback.length} failed=${r.failed.length} browserPosts=${bp.published.length}`;
+    if (r.sent.length > 0 || r.failed.length > 0 || r.manualFallback.length > 0 || bp.published.length > 0 || bp.failed.length > 0) {
       console.error(`[x-growth-dispatcher] ${summary}`);
     }
-    return { summary, data: r };
+    return { summary, data: { ...r, browserPosts: bp } };
   }
 
   if (jobName === 'weekly_tuning_digest') {

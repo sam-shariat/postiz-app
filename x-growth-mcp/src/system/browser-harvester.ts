@@ -1,6 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { cleanXHandle, type XTweet } from '../apify.js';
 import {
+  assertSafePublicUrl,
   extractExternalUrlsFromTweet,
   fetchAndClassifyAuthorLink,
   normalizePublicWebsiteUrl,
@@ -2310,6 +2314,341 @@ export async function quotePostViaBrowser(params: {
       await browser.close();
     }
   });
+}
+
+/**
+ * Publishes an original X post via VM Chromium (`/compose/post`) using exact-account cookies.
+ * Supports optional public media URLs (up to 4 images/videos downloaded to temp files and attached
+ * to the composer file input). Shares the `browser_reply_enabled` safety lock, hourly/daily caps,
+ * cooldown, deduplication, and circuit breaker.
+ */
+export async function publishPostViaBrowser(params: {
+  store: GrowthStore;
+  accountHandle: string;
+  text: string;
+  dedupKey?: string | null;
+  mediaUrls?: string[];
+  now?: Date;
+}): Promise<{
+  ok: boolean;
+  disabled?: boolean;
+  status: BrowserReplyRecord['status'];
+  postId?: string | null;
+  postUrl?: string | null;
+  message: string;
+  record?: BrowserReplyRecord;
+}> {
+  const cleanAccount = cleanXHandle(params.accountHandle) || 'samywalters';
+  const rawText = params.text.trim();
+  const now = params.now ?? new Date();
+  const safety = getBrowserReplySafetyStatus(params.store, cleanAccount, now);
+
+  if (!safety.fullyEnabled) {
+    return {
+      ok: false,
+      disabled: true,
+      status: 'disabled_blocked',
+      message: safety.lockedReason ?? 'Browser posting is disabled by default (Safety Lock).',
+    };
+  }
+
+  if (!rawText) {
+    return {
+      ok: false,
+      status: 'failed',
+      message: 'Post text is required.',
+    };
+  }
+
+  const hash = crypto.createHash('sha256').update(rawText).digest('hex').slice(0, 16);
+  const postKey = `post:${(params.dedupKey ?? '').trim() || hash}`;
+
+  const existing = params.store.getBrowserReply(cleanAccount, postKey);
+  if (existing && (existing.status === 'replied' || existing.status === 'already_replied')) {
+    return {
+      ok: true,
+      status: 'already_replied',
+      postId: existing.replyTweetId,
+      postUrl: existing.replyTweetId ? `https://x.com/${cleanAccount}/status/${existing.replyTweetId}` : null,
+      message: `Post (${postKey}) was already published by @${cleanAccount} via VM browser.`,
+      record: existing,
+    };
+  }
+
+  if (safety.repliesLastHour >= safety.maxRepliesPerHour) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      tweetId: postKey,
+      postUrl: `https://x.com/${cleanAccount}`,
+      replyText: rawText,
+      status: 'rate_limited',
+      error: `Hourly browser post/reply cap reached (${safety.repliesLastHour}/${safety.maxRepliesPerHour})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  if (safety.repliesLast24h >= safety.maxRepliesPerDay) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      tweetId: postKey,
+      postUrl: `https://x.com/${cleanAccount}`,
+      replyText: rawText,
+      status: 'rate_limited',
+      error: `Daily browser post/reply cap reached (${safety.repliesLast24h}/${safety.maxRepliesPerDay})`,
+    });
+    return { ok: false, status: 'rate_limited', message: rec.error!, record: rec };
+  }
+
+  const cooldownMs = safety.cooldownSec * 1000;
+  const sinceLastMs = now.getTime() - LAST_BROWSER_REPLY_MS;
+  if (LAST_BROWSER_REPLY_MS > 0 && sinceLastMs < cooldownMs) {
+    const waitSec = Math.ceil((cooldownMs - sinceLastMs) / 1000);
+    return {
+      ok: false,
+      status: 'rate_limited',
+      message: `Cooldown active: wait ${waitSec}s before next browser post/reply.`,
+    };
+  }
+
+  const resolved = resolveStrictAccountBrowserSession(params.store, cleanAccount);
+  if ('error' in resolved) {
+    const rec = params.store.recordBrowserReply({
+      accountHandle: cleanAccount,
+      tweetId: postKey,
+      postUrl: `https://x.com/${cleanAccount}`,
+      replyText: rawText,
+      status: 'failed',
+      error: resolved.error,
+    });
+    return { ok: false, status: 'failed', message: rec.error!, record: rec };
+  }
+
+  const tempMediaFiles: string[] = [];
+  const rawMediaUrls = (params.mediaUrls ?? []).map((u) => u.trim()).filter(Boolean).slice(0, 4);
+  for (let i = 0; i < rawMediaUrls.length; i += 1) {
+    const rawUrl = rawMediaUrls[i]!;
+    if (/^https?:\/\//i.test(rawUrl)) {
+      try {
+        const safeUrl = assertSafePublicUrl(rawUrl);
+        const resp = await fetch(safeUrl.toString(), { signal: AbortSignal.timeout(20_000) });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = Buffer.from(await resp.arrayBuffer());
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        const ext = ct.includes('png')
+          ? '.png'
+          : ct.includes('webp')
+            ? '.webp'
+            : ct.includes('gif')
+              ? '.gif'
+              : ct.includes('mp4')
+                ? '.mp4'
+                : '.jpg';
+        const tmpPath = path.join(os.tmpdir(), `xgrowth-media-${Date.now()}-${i}${ext}`);
+        fs.writeFileSync(tmpPath, buf);
+        tempMediaFiles.push(tmpPath);
+      } catch (err) {
+        for (const f of tempMediaFiles) {
+          try { fs.unlinkSync(f); } catch { /* ignore */ }
+        }
+        const msg = `Failed to download media URL for browser post: ${err instanceof Error ? err.message : String(err)}`;
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          tweetId: postKey,
+          postUrl: `https://x.com/${cleanAccount}`,
+          replyText: rawText,
+          status: 'failed',
+          error: msg,
+        });
+        return { ok: false, status: 'failed', message: msg, record: rec };
+      }
+    } else if (fs.existsSync(rawUrl)) {
+      tempMediaFiles.push(rawUrl);
+    }
+  }
+
+  try {
+    return await withBrowserLock(async () => {
+      const { browser, context } = await launchXBrowserContext(resolved.session.cookies);
+      try {
+        const page = await context.newPage();
+        let createTweetConfirmed = false;
+        let createdTweetId: string | null = null;
+        let rateLimitHit = false;
+        let graphqlError: string | null = null;
+
+        page.on('response', async (res) => {
+          const u = res.url();
+          if (/CreateTweet/i.test(u)) {
+            const bodyText = await res.text().catch(() => '');
+            const parsed = parseCreateTweetGraphqlResult(res.status(), bodyText);
+            if (parsed.ok) {
+              createTweetConfirmed = true;
+              createdTweetId = parsed.replyTweetId;
+            }
+            if (parsed.rateLimited) rateLimitHit = true;
+            if (!parsed.ok && parsed.error) graphqlError = parsed.error;
+          }
+        });
+
+        await page.goto('https://x.com/compose/post', { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await page.waitForTimeout(1_000);
+
+        if (/\/i\/flow\/login|\/login|account\/access|arkose|challenge/i.test(page.url())) {
+          params.store.setBrowserReplySettingEnabled(false);
+          const rec = params.store.recordBrowserReply({
+            accountHandle: cleanAccount,
+            tweetId: postKey,
+            postUrl: `https://x.com/${cleanAccount}`,
+            replyText: rawText,
+            status: 'failed',
+            error: 'Circuit breaker tripped: X redirected to login/challenge. Browser posting auto-disabled.',
+          });
+          return { ok: false, status: 'failed', message: rec.error!, record: rec };
+        }
+
+        const dialog = page.locator('[role="dialog"]').first();
+        await dialog.waitFor({ state: 'visible', timeout: 12_000 }).catch(() => null);
+        const scope = (await dialog.count()) > 0 ? dialog : page;
+
+        const composerSelector =
+          'textarea[aria-label*="What\'s happening" i], textarea[placeholder*="What\'s happening" i], [data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"]';
+        const composer = scope.locator(composerSelector).first();
+        await composer.waitFor({ state: 'visible', timeout: 12_000 }).catch(() => null);
+
+        if ((await composer.count()) === 0) {
+          const rec = params.store.recordBrowserReply({
+            accountHandle: cleanAccount,
+            tweetId: postKey,
+            postUrl: `https://x.com/${cleanAccount}`,
+            replyText: rawText,
+            status: 'failed',
+            error: 'Could not locate composer on X /compose/post.',
+          });
+          return { ok: false, status: 'failed', message: rec.error!, record: rec };
+        }
+
+        if (tempMediaFiles.length > 0) {
+          const fileInput = scope.locator('input[type="file"]').first();
+          if ((await fileInput.count()) > 0) {
+            await fileInput.setInputFiles(tempMediaFiles);
+            await page.waitForTimeout(2_000);
+          }
+        }
+
+        await composer.click();
+        await page.waitForTimeout(300 + Math.floor(Math.random() * 350));
+
+        const tagName = await composer.evaluate((el) => el.tagName.toUpperCase());
+        if (tagName === 'TEXTAREA') {
+          await page.keyboard.type(rawText, { delay: 18 });
+          const typedVal = (await composer.inputValue().catch(() => '')).trim();
+          if (typedVal !== rawText.trim()) {
+            await composer.fill(rawText);
+          }
+        } else {
+          await page.keyboard.insertText(rawText);
+          const inner = (await composer.innerText().catch(() => '')).trim();
+          if (inner.length < Math.min(rawText.length, 5)) {
+            await page.keyboard.type(rawText, { delay: 18 });
+          }
+        }
+        await page.waitForTimeout(500 + Math.floor(Math.random() * 400));
+
+        const resolvePostBtn = async () => {
+          const testidBtn = scope
+            .locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
+            .first();
+          if ((await testidBtn.count()) > 0) return testidBtn;
+          const postBtns = scope.locator('button').filter({ hasText: /^Post$/ });
+          const cnt = await postBtns.count();
+          for (let idx = cnt - 1; idx >= 0; idx -= 1) {
+            const cand = postBtns.nth(idx);
+            if (!(await cand.isDisabled().catch(() => true))) return cand;
+          }
+          return postBtns.last();
+        };
+
+        let sendBtn = await resolvePostBtn();
+        for (let w = 0; w < 12; w += 1) {
+          if ((await sendBtn.count()) > 0 && !(await sendBtn.isDisabled().catch(() => true))) break;
+          await page.waitForTimeout(250);
+          sendBtn = await resolvePostBtn();
+        }
+
+        if ((await sendBtn.count()) === 0 || (await sendBtn.isDisabled())) {
+          const rec = params.store.recordBrowserReply({
+            accountHandle: cleanAccount,
+            tweetId: postKey,
+            postUrl: `https://x.com/${cleanAccount}`,
+            replyText: rawText,
+            status: 'failed',
+            error: 'X Post button missing or disabled.',
+          });
+          return { ok: false, status: 'failed', message: rec.error!, record: rec };
+        }
+
+        await sendBtn.click();
+        for (let i = 0; i < 25; i += 1) {
+          if (createTweetConfirmed || rateLimitHit || Boolean(graphqlError)) break;
+          await page.waitForTimeout(400);
+        }
+
+        if (rateLimitHit) {
+          params.store.setBrowserReplySettingEnabled(false);
+          const rec = params.store.recordBrowserReply({
+            accountHandle: cleanAccount,
+            tweetId: postKey,
+            postUrl: `https://x.com/${cleanAccount}`,
+            replyText: rawText,
+            status: 'failed',
+            error: `Circuit breaker tripped: X rate-limited/blocked CreateTweet (${graphqlError ?? '403/429'}). Browser posting auto-disabled.`,
+          });
+          return { ok: false, status: 'failed', message: rec.error!, record: rec };
+        }
+
+        if (graphqlError || !createTweetConfirmed) {
+          const rec = params.store.recordBrowserReply({
+            accountHandle: cleanAccount,
+            tweetId: postKey,
+            postUrl: `https://x.com/${cleanAccount}`,
+            replyText: rawText,
+            status: 'failed',
+            error: graphqlError
+              ? `CreateTweet failed: ${graphqlError}`
+              : 'Clicked Post, but CreateTweet 200 with rest_id was not confirmed within 10s.',
+          });
+          return { ok: false, status: 'failed', message: rec.error!, record: rec };
+        }
+
+        LAST_BROWSER_REPLY_MS = Date.now();
+        const postUrl = createdTweetId ? `https://x.com/${cleanAccount}/status/${createdTweetId}` : `https://x.com/${cleanAccount}`;
+        const rec = params.store.recordBrowserReply({
+          accountHandle: cleanAccount,
+          tweetId: postKey,
+          postUrl,
+          replyText: rawText,
+          replyTweetId: createdTweetId,
+          status: 'replied',
+        });
+        return {
+          ok: true,
+          status: 'replied',
+          postId: createdTweetId,
+          postUrl,
+          message: `Published post via VM browser${createdTweetId ? ` (tweet ${createdTweetId})` : ''}.`,
+          record: rec,
+        };
+      } finally {
+        await browser.close();
+      }
+    });
+  } finally {
+    for (const f of tempMediaFiles) {
+      if (f.startsWith(os.tmpdir())) {
+        try { fs.unlinkSync(f); } catch { /* ignore */ }
+      }
+    }
+  }
 }
 
 export interface ExtractedXProfile {

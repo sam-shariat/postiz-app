@@ -31,7 +31,9 @@ import {
   getBrowserReplySafetyStatus,
   getXBrowserSessionStatus,
   likePostViaBrowser,
+  publishPostViaBrowser,
   replyPostViaBrowser,
+  resolveStrictAccountBrowserSession,
   saveXBrowserSession,
   verifyXBrowserSession,
 } from './browser-harvester.js';
@@ -1447,12 +1449,19 @@ export async function handleDashboardApiRequest(params: {
     }
 
     if (pathname === '/api/dashboard/campaigns/schedule-postiz') {
-      const postiz = deps.getPostizClient?.();
-      if (!postiz) {
+      const postiz = deps.getPostizClient?.() ?? null;
+      const mode: 'draft' | 'schedule' | 'browser_now' | 'browser_schedule' =
+        body.mode === 'browser_now'
+          ? 'browser_now'
+          : body.mode === 'browser_schedule'
+            ? 'browser_schedule'
+            : body.mode === 'schedule'
+              ? 'schedule'
+              : 'draft';
+      if (!postiz && mode === 'draft') {
         sendJson(res, 400, { ok: false, error: 'POSTIZ_API_KEY is not configured.' });
         return true;
       }
-      const mode = body.mode === 'schedule' ? 'schedule' : 'draft';
       const postIds = Array.isArray(body.postIds)
         ? body.postIds.map((v) => String(v).trim()).filter(Boolean)
         : undefined;
@@ -1837,17 +1846,18 @@ export async function handleDashboardApiRequest(params: {
         return true;
       }
       const text = typeof body.generatedPostText === 'string' ? body.generatedPostText.trim() : ev.generatedPostText;
-      const sendMode = body.sendToPostiz === 'schedule' ? 'schedule' : body.sendToPostiz === 'draft' ? 'draft' : null;
+      const sendMode: 'draft' | 'schedule' | 'browser_now' | null =
+        body.sendToPostiz === 'browser_now'
+          ? 'browser_now'
+          : body.sendToPostiz === 'schedule'
+            ? 'schedule'
+            : body.sendToPostiz === 'draft'
+              ? 'draft'
+              : null;
 
       if (sendMode) {
         if (!text) {
           sendJson(res, 400, { ok: false, error: 'Post text is empty.' });
-          return true;
-        }
-        const postiz = deps.getPostizClient?.();
-        const acct = store.getAccountByHandle(ev.accountHandle);
-        if (!postiz || !acct?.connectedIntegrationId) {
-          sendJson(res, 400, { ok: false, error: `Postiz integration not linked for @${ev.accountHandle}.` });
           return true;
         }
         const audit = auditXDraft(text, 'standard');
@@ -1855,24 +1865,66 @@ export async function handleDashboardApiRequest(params: {
           sendJson(res, 400, { ok: false, error: `Post failed audit: ${audit.blockers.join('; ')}` });
           return true;
         }
-        const dateIso =
-          (typeof body.scheduledAt === 'string' && body.scheduledAt.trim()) ||
-          (sendMode === 'schedule'
-            ? ((await postiz.findNextSlot(acct.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString())
-            : new Date(Date.now() + 86_400_000).toISOString());
-        const created = await postiz.createXPost({
-          integrationId: acct.connectedIntegrationId,
-          content: text,
-          type: sendMode,
-          dateIso,
-        });
-        const updated = store.updateGitHubPushEvent(ev.id, {
-          generatedPostText: text,
-          postizPostId: created.postId || 'created',
-          status: sendMode === 'schedule' ? 'scheduled' : 'draft_ready',
-        });
-        sendJson(res, 200, { ok: true, event: updated, postizPostId: created.postId });
-        return true;
+        const postiz = deps.getPostizClient?.() ?? null;
+        const acct = store.getAccountByHandle(ev.accountHandle);
+
+        const tryVmPublish = async () => {
+          const bRes = await publishPostViaBrowser({
+            store,
+            accountHandle: ev.accountHandle,
+            text,
+            dedupKey: `github:${ev.id}`,
+          });
+          if (!bRes.ok) {
+            sendJson(res, 400, { ok: false, error: bRes.message });
+            return true;
+          }
+          const marker = `browser:${bRes.postId || ev.id}`;
+          const updated = store.updateGitHubPushEvent(ev.id, {
+            generatedPostText: text,
+            postizPostId: marker,
+            status: 'posted',
+          });
+          sendJson(res, 200, { ok: true, event: updated, postizPostId: marker, via: 'vm_browser' });
+          return true;
+        };
+
+        if (sendMode === 'browser_now') {
+          return tryVmPublish();
+        }
+
+        const brSafety = getBrowserReplySafetyStatus(store, ev.accountHandle);
+        const brSess = resolveStrictAccountBrowserSession(store, ev.accountHandle);
+        const canFallbackVm = sendMode === 'schedule' && brSafety.fullyEnabled && !('error' in brSess);
+
+        if (!postiz || !acct?.connectedIntegrationId) {
+          if (canFallbackVm) return tryVmPublish();
+          sendJson(res, 400, { ok: false, error: `Postiz integration not linked for @${ev.accountHandle}.` });
+          return true;
+        }
+        try {
+          const dateIso =
+            (typeof body.scheduledAt === 'string' && body.scheduledAt.trim()) ||
+            (sendMode === 'schedule'
+              ? ((await postiz.findNextSlot(acct.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString())
+              : new Date(Date.now() + 86_400_000).toISOString());
+          const created = await postiz.createXPost({
+            integrationId: acct.connectedIntegrationId,
+            content: text,
+            type: sendMode,
+            dateIso,
+          });
+          const updated = store.updateGitHubPushEvent(ev.id, {
+            generatedPostText: text,
+            postizPostId: created.postId || 'created',
+            status: sendMode === 'schedule' ? 'scheduled' : 'draft_ready',
+          });
+          sendJson(res, 200, { ok: true, event: updated, postizPostId: created.postId, via: 'postiz' });
+          return true;
+        } catch (err) {
+          if (canFallbackVm) return tryVmPublish();
+          throw err;
+        }
       }
 
       const status =
@@ -2022,7 +2074,14 @@ export async function handleDashboardApiRequest(params: {
     if (pathname === '/api/dashboard/playbooks/push-post') {
       const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
       const text = String(body.text ?? '').trim();
-      const mode = body.mode === 'schedule' ? 'schedule' : body.mode === 'campaign' ? 'campaign' : 'draft';
+      const mode: 'draft' | 'schedule' | 'campaign' | 'browser_now' =
+        body.mode === 'browser_now'
+          ? 'browser_now'
+          : body.mode === 'schedule'
+            ? 'schedule'
+            : body.mode === 'campaign'
+              ? 'campaign'
+              : 'draft';
       if (!text) {
         sendJson(res, 400, { ok: false, error: 'Post text is required.' });
         return true;
@@ -2044,24 +2103,59 @@ export async function handleDashboardApiRequest(params: {
         sendJson(res, 200, { ok: true, campaignPost: added.post });
         return true;
       }
-      const postiz = deps.getPostizClient?.();
+
+      const tryPlaybookVmPublish = async () => {
+        const bRes = await publishPostViaBrowser({
+          store,
+          accountHandle: handle,
+          text,
+        });
+        if (!bRes.ok) {
+          sendJson(res, 400, { ok: false, error: bRes.message });
+          return true;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          postizPostId: `browser:${bRes.postId || 'sent'}`,
+          postUrl: bRes.postUrl ?? null,
+          mode: 'browser_now',
+          via: 'vm_browser',
+        });
+        return true;
+      };
+
+      if (mode === 'browser_now') {
+        return tryPlaybookVmPublish();
+      }
+
+      const postiz = deps.getPostizClient?.() ?? null;
       const acct = store.getAccountByHandle(handle);
+      const brSafety = getBrowserReplySafetyStatus(store, handle);
+      const brSess = resolveStrictAccountBrowserSession(store, handle);
+      const canFallbackVm = mode === 'schedule' && brSafety.fullyEnabled && !('error' in brSess);
+
       if (!postiz || !acct?.connectedIntegrationId) {
+        if (canFallbackVm) return tryPlaybookVmPublish();
         sendJson(res, 400, { ok: false, error: `Postiz integration not linked for @${handle}.` });
         return true;
       }
-      const dateIso =
-        mode === 'schedule'
-          ? ((await postiz.findNextSlot(acct.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString())
-          : new Date(Date.now() + 86_400_000).toISOString();
-      const created = await postiz.createXPost({
-        integrationId: acct.connectedIntegrationId,
-        content: text,
-        type: mode,
-        dateIso,
-      });
-      sendJson(res, 200, { ok: true, postizPostId: created.postId, mode });
-      return true;
+      try {
+        const dateIso =
+          mode === 'schedule'
+            ? ((await postiz.findNextSlot(acct.connectedIntegrationId)) ?? new Date(Date.now() + 3_600_000).toISOString())
+            : new Date(Date.now() + 86_400_000).toISOString();
+        const created = await postiz.createXPost({
+          integrationId: acct.connectedIntegrationId,
+          content: text,
+          type: mode,
+          dateIso,
+        });
+        sendJson(res, 200, { ok: true, postizPostId: created.postId, mode, via: 'postiz' });
+        return true;
+      } catch (err) {
+        if (canFallbackVm) return tryPlaybookVmPublish();
+        throw err;
+      }
     }
 
     if (pathname === '/api/dashboard/learning/unmute-author') {

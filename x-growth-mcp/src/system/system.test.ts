@@ -77,6 +77,7 @@ import {
   likePostViaBrowser,
   parseCreateTweetGraphqlResult,
   parseFavoriteTweetGraphqlResult,
+  publishPostViaBrowser,
   quotePostViaBrowser,
   replyPostViaBrowser,
   resolveStrictAccountBrowserSession,
@@ -91,8 +92,11 @@ import {
   syncWatchlistFromLikes,
 } from './watchlist-sync.js';
 import {
+  addCampaignPost,
+  BROWSER_QUEUED_POST_MARKER,
   createCustomCampaign,
   createThirtyDayCampaign,
+  processDueBrowserCampaignPosts,
   scheduleApprovedPostsInPostiz,
   syncPostizIntegrations,
   updateAndAuditCampaignPost,
@@ -4776,6 +4780,119 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       assert.equal(savedCfg.replyMix.builderTakePct, 25);
       assert.equal(store.getCustomPromptConfig().replyMix.whatImBuilding, 'Setova + BaseTree');
     } finally {
+      store.close();
+    }
+  });
+
+  it('publishes posts via VM browser with safety lock/dedup and falls back automatically when Postiz fails', async () => {
+    const store = new GrowthStore(':memory:');
+    const prevEnv = process.env.X_BROWSER_REPLY_ENABLED;
+    try {
+      const now = new Date('2026-12-18T10:00:00.000Z');
+      // 1. Safety lock blocks when disabled
+      delete process.env.X_BROWSER_REPLY_ENABLED;
+      const blocked = await publishPostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        text: 'Shipping a cleaner Base UX today',
+        dedupKey: 'unit-test-1',
+        now,
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.status, 'disabled_blocked');
+
+      // 2. Enable VM browser + save session cookies
+      process.env.X_BROWSER_REPLY_ENABLED = '1';
+      store.setBrowserReplySettingEnabled(true);
+      saveXBrowserSession(store, 'samywalters', {
+        authToken: 'tok_test',
+        ct0: 'ct0_test',
+      });
+
+      // Deduplication check
+      store.recordBrowserReply({
+        accountHandle: 'samywalters',
+        tweetId: 'post:unit-test-dup',
+        postUrl: 'https://x.com/samywalters/status/999000111',
+        replyText: 'Already sent',
+        replyTweetId: '999000111',
+        status: 'replied',
+      });
+      const dup = await publishPostViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        text: 'Already sent',
+        dedupKey: 'unit-test-dup',
+        now,
+      });
+      assert.equal(dup.ok, true);
+      assert.equal(dup.status, 'already_replied');
+      assert.equal(dup.postId, '999000111');
+
+      // 3. Campaign Postiz schedule failure -> automatic VM browser fallback (browser:queued)
+      const acct = store.upsertAccount({
+        handle: 'samywalters',
+        connectedIntegrationId: 'postiz_int_broken',
+      });
+      const { campaign } = createCustomCampaign(store, {
+        name: 'VM Fallback Test',
+        handle: 'samywalters',
+        startDate: '2026-12-18',
+        durationDays: 7,
+      });
+      const { post } = addCampaignPost(store, {
+        campaignId: campaign.id,
+        handle: acct.handle,
+        title: 'Fallback test post',
+        content: 'Testing automatic VM browser fallback when Postiz X OAuth times out.',
+        status: 'approved',
+        scheduledAt: '2026-12-18T09:55:00.000Z',
+      });
+
+      const brokenPostiz = {
+        findNextSlot: async () => '2026-12-18T09:55:00.000Z',
+        createXPost: async () => {
+          throw new Error('The operation was aborted due to timeout');
+        },
+        uploadMediaFromUrl: async () => ({ id: 'm', path: 'p', name: 'n' }),
+      } as unknown as PostizClient;
+
+      const schedRes = await scheduleApprovedPostsInPostiz(store, brokenPostiz, {
+        postIds: [post.id],
+        mode: 'schedule',
+        now,
+      });
+      assert.equal(schedRes.failed.length, 0);
+      assert.equal(schedRes.scheduled.length, 1);
+      assert.equal(schedRes.scheduled[0]?.via, 'vm_browser');
+      assert.equal(schedRes.scheduled[0]?.postizPostId, BROWSER_QUEUED_POST_MARKER);
+
+      // 4. processDueBrowserCampaignPosts publishes the queued post cleanly
+      let browserCalls = 0;
+      const dueRes = await processDueBrowserCampaignPosts({
+        store,
+        now,
+        publishPostFn: async (p) => {
+          browserCalls += 1;
+          assert.equal(p.accountHandle, 'samywalters');
+          return {
+            ok: true,
+            status: 'replied',
+            postId: '2133999888777',
+            postUrl: 'https://x.com/samywalters/status/2133999888777',
+            message: 'Published via mocked VM browser',
+          };
+        },
+      });
+      assert.equal(browserCalls, 1);
+      assert.equal(dueRes.published.length, 1);
+      assert.equal(dueRes.published[0]?.tweetId, '2133999888777');
+      const finalPost = store.getCampaignPost(post.id)!;
+      assert.equal(finalPost.status, 'published');
+      assert.equal(finalPost.postizPostId, 'browser:2133999888777');
+    } finally {
+      if (prevEnv === undefined) delete process.env.X_BROWSER_REPLY_ENABLED;
+      else process.env.X_BROWSER_REPLY_ENABLED = prevEnv;
       store.close();
     }
   });

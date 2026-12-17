@@ -113,7 +113,7 @@ import {
   isPersonOnCooldown,
   shouldContinueThread,
 } from './crm.js';
-import { DEFAULT_RANKING_WEIGHTS, GrowthStore } from './db.js';
+import { DEFAULT_RANKING_WEIGHTS, extractTweetTimestampIso, GrowthStore } from './db.js';
 import {
   approveAndQueueDispatch,
   buildXOAuthAuthorizeUrl,
@@ -2865,6 +2865,7 @@ describe('Phase 1 & 2: Skip-Reason Learning Loop, Edit-Diff Capture, and Histori
         accountHandle: 'samywalters',
         targetAddCount: 5,
         minScore: 10,
+        now: new Date('2026-12-06T18:00:00Z'),
       });
       assert.ok(capturedQueries.every((q) => q.includes('lang:en')));
       assert.equal(disc.languageSkippedCount, 2);
@@ -4561,6 +4562,82 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.updateDispatchItem(sentItem.id, { status: 'sent', sentAt: now, sentPostId: 'sent_123' });
       assert.equal(store.deleteDispatchItem(sentItem.id), false);
       assert.ok(store.getDispatchItem(sentItem.id));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('auto-archives outbound posts older than 24h via Snowflake/postCreatedAt while keeping fresh and queued posts', () => {
+    assert.equal(extractTweetTimestampIso('2133355276724064763'), '2026-12-17T00:15:08.452Z');
+    assert.equal(extractTweetTimestampIso('9600000000001'), null);
+
+    const store = new GrowthStore(':memory:');
+    try {
+      const acct = store.upsertAccount({ handle: 'samywalters' });
+      const now = new Date('2026-12-17T15:00:00.000Z');
+      const oldIso = new Date(now.getTime() - 30 * 3_600_000).toISOString();
+      const freshIso = new Date(now.getTime() - 4 * 3_600_000).toISOString();
+
+      const { record: oldConv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'expired_30h_1',
+        authorHandle: 'old_author',
+        originalPostUrl: 'https://x.com/old_author/status/1',
+        originalPostText: 'Old outbound post',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 80,
+        postCreatedAt: oldIso,
+      });
+      const { record: freshConv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'fresh_4h_1',
+        authorHandle: 'fresh_author',
+        originalPostUrl: 'https://x.com/fresh_author/status/2',
+        originalPostText: 'Fresh outbound post',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 85,
+        postCreatedAt: freshIso,
+      });
+      const { record: queuedOldConv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: 'queued_30h_1',
+        authorHandle: 'queued_author',
+        originalPostUrl: 'https://x.com/queued_author/status/3',
+        originalPostText: 'Queued old post',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 88,
+        postCreatedAt: oldIso,
+      });
+      store.enqueueDispatch({
+        conversationId: queuedOldConv.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: 'queued_30h_1',
+        targetPostUrl: 'https://x.com/queued_author/status/3',
+        replyText: 'Already approved and queued!',
+        approvedBy: 'mcp',
+        approvedAt: now.toISOString(),
+        scheduledSendAt: now.toISOString(),
+      });
+
+      const archived = store.archiveExpiredOutboundConversations(24, now);
+      assert.equal(archived, 1);
+      assert.ok(store.getConversation(oldConv.id)?.archivedAt);
+      assert.equal(store.getConversation(freshConv.id)?.archivedAt, null);
+      assert.equal(store.getConversation(queuedOldConv.id)?.archivedAt, null);
+
+      const unarchived = store.listConversations({
+        conversationType: 'outbound',
+        excludeArchived: true,
+        limit: 50,
+      });
+      assert.deepEqual(
+        unarchived.map((c) => c.id).sort(),
+        [freshConv.id, queuedOldConv.id].sort(),
+      );
     } finally {
       store.close();
     }

@@ -884,10 +884,12 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           );
         }
 
+        deps.store.archiveExpiredOutboundConversations(24);
         const items = deps.store.listConversations({
           conversationType: 'outbound',
           handle: args.handle,
           status: args.status ? (args.status as ConversationStatus) : ['new', 'saved', 'remind_later'],
+          excludeArchived: true,
           limit: args.limit ?? 15,
         });
 

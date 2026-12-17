@@ -699,7 +699,7 @@ function renderTopbar() {
       .map((d) => d.conversationId),
   );
   const openIn = STATE.inbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status) && !queuedConvIds.has(c.id)).length;
-  const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status) && !queuedConvIds.has(c.id)).length;
+  const openOut = STATE.outbound.filter((c) => ['new', 'saved', 'remind_later'].includes(c.status) && !c.archivedAt && !queuedConvIds.has(c.id)).length;
   const queuedDisp = STATE.dispatch.items.filter((d) => d.status === 'queued').length;
   const ghDrafts = STATE.github ? STATE.github.events.filter((e) => e.status === 'draft_ready').length : 0;
   const pbCount = STATE.playbooks ? STATE.playbooks.filter((p) => p.enabled).length : 0;
@@ -885,14 +885,16 @@ function renderConversationsTab(kind) {
     const disp = dispatchByConvId[c.id] || null;
     const isQueuedOrPending = Boolean(disp && ['queued', 'sending', 'needs_manual_post'].includes(disp.status));
     const isPub = c.status === 'published' || Boolean(disp && disp.status === 'sent');
+    const isArchived = Boolean(c.archivedAt);
     if (bucket === 'review' || bucket === 'open') {
-      return ['new', 'saved', 'remind_later'].includes(c.status) && !isQueuedOrPending && !isPub;
+      return ['new', 'saved', 'remind_later'].includes(c.status) && !isArchived && !isQueuedOrPending && !isPub;
     }
     if (bucket === 'approved') {
       return isQueuedOrPending && c.status !== 'published' && c.status !== 'skipped';
     }
     if (bucket === 'published') return isPub;
     if (bucket === 'skipped') return c.status === 'skipped';
+    if (bucket === 'archived') return isArchived && !isPub && !isQueuedOrPending && c.status !== 'skipped';
     if (bucket === 'all') return true;
     return c.status === bucket;
   };
@@ -912,6 +914,7 @@ function renderConversationsTab(kind) {
   const cntApproved = acctScoped.filter((c) => convMatchesBucket(c, 'approved')).length;
   const cntPublished = acctScoped.filter((c) => convMatchesBucket(c, 'published')).length;
   const cntSkipped = acctScoped.filter((c) => convMatchesBucket(c, 'skipped')).length;
+  const cntArchived = !isInbound ? acctScoped.filter((c) => convMatchesBucket(c, 'archived')).length : 0;
   const cntAll = acctScoped.length;
 
   const statusKey = isInbound ? 'inboundStatus' : 'outboundStatus';
@@ -922,6 +925,7 @@ function renderConversationsTab(kind) {
         ['approved', 'Approved / Queued (' + cntApproved + ')'],
         ['published', 'Published (' + cntPublished + ')'],
         ['skipped', 'Skipped (' + cntSkipped + ')'],
+        ...(!isInbound ? [['archived', 'Archived (>24h) (' + cntArchived + ')']] : []),
         ['all', 'All (' + cntAll + ')'],
       ].map(([val, label]) => '<button class="var-btn ' + (statusFilter === val ? 'active' : '') + '" onclick="FILTERS.' + statusKey + '=\\'' + val + '\\'; renderCurrentTab();">' + label + '</button>').join('')}
     </div>\`;
@@ -1010,11 +1014,12 @@ function renderConversationsTab(kind) {
             \${!isInbound ? actionBadge : ''}
             \${isQueued ? '<span class="pill ok">QUEUED · ' + esc(fmtDate(disp.scheduledSendAt)) + '</span>' : ''}
             \${isSentDisp ? '<span class="pill jade">SENT · ' + esc(fmtRel(disp.sentAt || disp.updatedAt)) + '</span>' : ''}
+            \${c.archivedAt ? '<span class="pill warn">ARCHIVED (&gt;24h)</span>' : ''}
             \${disp && disp.status === 'needs_manual_post' ? '<span class="pill warn">NEEDS MANUAL</span>' : ''}
           </div>
           <div class="row">
             <span class="mono" style="color:var(--jade);">\${Math.round(c.relevanceScore)}% match</span>
-            <span class="muted">\${esc(fmtRel(c.discoveredAt))}</span>
+            <span class="muted">\${esc(fmtRel(c.postCreatedAt || c.discoveredAt))}</span>
             <a class="btn xs ghost" href="\${esc(c.originalPostUrl)}" target="_blank" rel="noreferrer">View on X ↗</a>
           </div>
         </div>

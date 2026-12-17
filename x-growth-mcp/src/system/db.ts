@@ -7,6 +7,28 @@ import { cleanXHandle } from '../apify.js';
 import { DEFAULT_REPLY_LIST_HANDLES } from '../config.js';
 import type { AccountVoiceFingerprint } from '../mcp/profile.js';
 
+const X_SNOWFLAKE_EPOCH_MS = 1288834974657n;
+const MIN_PLAUSIBLE_TWEET_MS = Date.UTC(2012, 0, 1);
+const MAX_PLAUSIBLE_TWEET_MS = Date.UTC(2040, 0, 1);
+
+/**
+ * Decodes the creation timestamp embedded in an X (Twitter) 64-bit Snowflake ID.
+ * Returns null for synthetic/short IDs so callers can fall back to discovered_at.
+ */
+export function extractTweetTimestampIso(tweetId: string): string | null {
+  const clean = tweetId.trim();
+  if (!/^\d{15,20}$/.test(clean)) return null;
+  try {
+    const ms = Number((BigInt(clean) >> 22n) + X_SNOWFLAKE_EPOCH_MS);
+    if (!Number.isFinite(ms) || ms < MIN_PLAUSIBLE_TWEET_MS || ms > MAX_PLAUSIBLE_TWEET_MS) {
+      return null;
+    }
+    return new Date(ms).toISOString();
+  } catch {
+    return null;
+  }
+}
+
 export type AccountType = 'personal' | 'brand';
 export type CampaignStatus = 'draft' | 'active' | 'paused' | 'completed' | 'archived';
 export type CampaignPostStatus =
@@ -456,6 +478,8 @@ export interface ConversationRecord {
   whyRelevant: string | null;
   status: ConversationStatus;
   remindAt: string | null;
+  postCreatedAt: string | null;
+  archivedAt: string | null;
   discoveredAt: string;
   updatedAt: string;
   suggestion?: ReplySuggestionRecord | null;
@@ -930,6 +954,8 @@ export class GrowthStore {
         why_relevant TEXT,
         status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new', 'saved', 'copied', 'published', 'skipped', 'remind_later')),
         remind_at TEXT,
+        post_created_at TEXT,
+        archived_at TEXT,
         discovered_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(social_account_id, source_post_id, conversation_type)
@@ -1283,6 +1309,12 @@ export class GrowthStore {
     }
     if (!convCols.some((c) => c.name === 'recommended_action')) {
       this.db.exec('ALTER TABLE conversations ADD COLUMN recommended_action TEXT');
+    }
+    if (!convCols.some((c) => c.name === 'post_created_at')) {
+      this.db.exec('ALTER TABLE conversations ADD COLUMN post_created_at TEXT');
+    }
+    if (!convCols.some((c) => c.name === 'archived_at')) {
+      this.db.exec('ALTER TABLE conversations ADD COLUMN archived_at TEXT');
     }
 
     const campCols = this.db
@@ -1932,6 +1964,10 @@ export class GrowthStore {
       whyRelevant: row.why_relevant ? String(row.why_relevant) : null,
       status: row.status as ConversationStatus,
       remindAt: row.remind_at ? String(row.remind_at) : null,
+      postCreatedAt: row.post_created_at
+        ? String(row.post_created_at)
+        : extractTweetTimestampIso(String(row.source_post_id)),
+      archivedAt: row.archived_at ? String(row.archived_at) : null,
       discoveredAt: String(row.discovered_at),
       updatedAt: String(row.updated_at),
     };
@@ -1955,6 +1991,7 @@ export class GrowthStore {
     relevanceScore: number;
     scoreBreakdown?: Record<string, number>;
     whyRelevant?: string | null;
+    postCreatedAt?: string | null;
   }): { record: ConversationRecord; inserted: boolean } {
     const existing = this.db
       .prepare(
@@ -1971,13 +2008,14 @@ export class GrowthStore {
 
     const id = newId('conv');
     const ts = nowIso();
+    const postCreatedAt = input.postCreatedAt ?? extractTweetTimestampIso(input.sourcePostId);
     this.db
       .prepare(
         `INSERT INTO conversations
          (id, social_account_id, source_post_id, parent_post_id, parent_post_text, author_handle, author_followers,
           original_post_url, original_post_text, conversation_type, inbound_category, inbound_relevance, recommended_action, priority, topic, relevance_score,
-          score_breakdown_json, why_relevant, status, discovered_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`,
+          score_breakdown_json, why_relevant, status, post_created_at, discovered_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)`,
       )
       .run(
         id,
@@ -1998,6 +2036,7 @@ export class GrowthStore {
         input.relevanceScore,
         JSON.stringify(input.scoreBreakdown ?? {}),
         input.whyRelevant ?? null,
+        postCreatedAt ?? null,
         ts,
         ts,
       );
@@ -2082,6 +2121,7 @@ export class GrowthStore {
     handle?: string;
     status?: ConversationStatus | ConversationStatus[];
     priority?: 'high' | 'normal' | 'low';
+    excludeArchived?: boolean;
     limit?: number;
   }): ConversationRecord[] {
     const where: string[] = [];
@@ -2106,6 +2146,9 @@ export class GrowthStore {
     if (filter?.priority) {
       where.push('c.priority = ?');
       args.push(filter.priority);
+    }
+    if (filter?.excludeArchived) {
+      where.push('c.archived_at IS NULL');
     }
 
     const limit = Math.min(200, Math.max(1, filter?.limit ?? 30));
@@ -2253,6 +2296,61 @@ export class GrowthStore {
       });
     }
     return this.getConversation(id);
+  }
+
+  /**
+   * Archives open outbound posts older than `maxAgeHours` (default 24h) using stored
+   * `post_created_at`, decoded X Snowflake timestamp, or `discovered_at`.
+   * Preserves items that are already queued or sending in `dispatch_queue`.
+   */
+  archiveExpiredOutboundConversations(maxAgeHours = 24, now = new Date()): number {
+    const rows = this.db
+      .prepare(
+        `SELECT id, source_post_id, post_created_at, discovered_at
+         FROM conversations
+         WHERE conversation_type = 'outbound'
+           AND archived_at IS NULL
+           AND status IN ('new', 'saved', 'remind_later')`,
+      )
+      .all() as Array<{
+      id: string;
+      source_post_id: string;
+      post_created_at: string | null;
+      discovered_at: string;
+    }>;
+    if (rows.length === 0) return 0;
+
+    const queuedRows = this.db
+      .prepare(
+        `SELECT DISTINCT conversation_id
+         FROM dispatch_queue
+         WHERE status IN ('queued', 'sending')`,
+      )
+      .all() as Array<{ conversation_id: string }>;
+    const protectedIds = new Set(queuedRows.map((r) => String(r.conversation_id)));
+
+    const maxAgeMs = Math.max(1, maxAgeHours) * 3_600_000;
+    const nowMs = now.getTime();
+    const ts = now.toISOString();
+    const upd = this.db.prepare(
+      `UPDATE conversations
+       SET archived_at = ?, post_created_at = COALESCE(post_created_at, ?), updated_at = ?
+       WHERE id = ?`,
+    );
+
+    let archivedCount = 0;
+    for (const row of rows) {
+      if (protectedIds.has(String(row.id))) continue;
+      const decodedIso = row.post_created_at || extractTweetTimestampIso(String(row.source_post_id));
+      const effectiveIso = decodedIso || String(row.discovered_at);
+      const effectiveMs = Date.parse(effectiveIso);
+      if (!Number.isFinite(effectiveMs)) continue;
+      if (nowMs - effectiveMs > maxAgeMs) {
+        upd.run(ts, decodedIso ?? null, ts, row.id);
+        archivedCount += 1;
+      }
+    }
+    return archivedCount;
   }
 
   // ---- Notifications & Dedup ----

@@ -1079,13 +1079,14 @@ export async function discoverOutboundOpportunities(params: {
   added: ConversationRecord[];
 }> {
   const now = params.now ?? new Date();
+  params.store.archiveExpiredOutboundConversations(24, now);
   const account =
     params.store.getAccountByHandle(params.accountHandle) ??
     params.store.upsertAccount({ handle: params.accountHandle, accountType: 'personal' });
 
   const ownHandlesLower = new Set(params.store.listAccounts().map((a) => a.handle.toLowerCase()));
   const weights: RankingWeights = { ...params.store.getRankingWeights(), ...(params.weights ?? {}) };
-  const hoursBack = Math.min(168, Math.max(6, params.hoursBack ?? 48));
+  const hoursBack = Math.min(24, Math.max(6, params.hoursBack ?? 24));
   const targetAdd = Math.min(35, Math.max(1, params.targetAddCount ?? 12));
   const minScore = params.minScore ?? 45;
 
@@ -1143,6 +1144,13 @@ export async function discoverOutboundOpportunities(params: {
   for (const t of rawTweets) {
     if (seenIds.has(t.id)) continue;
     seenIds.add(t.id);
+    const postMs =
+      Number.isFinite(t.createdAtMs) && t.createdAtMs > 0
+        ? t.createdAtMs
+        : t.createdAt
+          ? Date.parse(t.createdAt)
+          : NaN;
+    if (Number.isFinite(postMs) && now.getTime() - postMs > 24 * 3_600_000) continue;
     if (!matchesAllowedLanguages(t.text, allowedLangs)) {
       languageSkippedCount += 1;
       continue;
@@ -1205,6 +1213,12 @@ export async function discoverOutboundOpportunities(params: {
       relevanceScore: cand.totalScore,
       scoreBreakdown: cand.breakdown,
       whyRelevant: `${decision.action === 'quote_tweet' ? '[QUOTE-TWEET] ' : ''}${cand.whyRelevant}`,
+      postCreatedAt:
+        Number.isFinite(cand.tweet.createdAtMs) && cand.tweet.createdAtMs > 0
+          ? new Date(cand.tweet.createdAtMs).toISOString()
+          : cand.tweet.createdAt && Number.isFinite(Date.parse(cand.tweet.createdAt))
+            ? new Date(Date.parse(cand.tweet.createdAt)).toISOString()
+            : null,
     });
 
     if (!inserted) {

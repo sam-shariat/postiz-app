@@ -277,6 +277,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
   const store = deps.store!;
   const now = deps.now?.() ?? new Date();
   const nowMs = now.getTime();
+  store.archiveExpiredOutboundConversations(24, now);
   const report = buildAnalyticsReport(store);
   const accounts = store.listAccounts();
   const campaigns = store.listCampaigns();
@@ -287,7 +288,7 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
   });
   const outbound = store.listConversations({
     conversationType: 'outbound',
-    limit: 100,
+    limit: 150,
   });
   const people = store.listPeople({ limit: 150 }).map((p) => ({
     ...p,

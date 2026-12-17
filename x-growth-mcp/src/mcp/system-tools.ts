@@ -85,6 +85,7 @@ import {
   getGbrainStatus,
   queryGbrainMemory,
   syncStoreToGbrain,
+  upsertGbrainDoc,
 } from '../system/gbrain.js';
 import {
   classifyProfileLinkRelationship,
@@ -2406,13 +2407,18 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
   server.registerTool(
     'x_gbrain_memory',
     {
-      title: 'GBrain Social Knowledge Graph Memory (Status, Sync & Query)',
+      title: 'GBrain Social Knowledge Graph Memory (Status, Sync, Query & Add Doc)',
       description:
-        'Manages and queries the GBrain Social Knowledge Graph (typed pages for people, linked projects, winning posts, and steering preferences with wikilinks and timelines). Actions: status, sync, query.',
+        'Manages and queries the GBrain Social Knowledge Graph (typed pages for product docs, people, linked projects, winning posts, and steering preferences). Actions: status, sync, query, upsert_doc.',
       inputSchema: {
-        action: z.enum(['status', 'sync', 'query']).default('status'),
+        action: z.enum(['status', 'sync', 'query', 'upsert_doc']).default('status'),
         question: z.string().optional().describe('Search question for action="query"'),
         limit: z.number().int().min(1).max(10).optional().describe('Max hits for action="query" (default 4)'),
+        slug: z.string().optional().describe('Page slug for action="upsert_doc" (e.g. docs/setova-overview)'),
+        title: z.string().optional().describe('Title for action="upsert_doc"'),
+        project: z.string().optional().describe('Project tag (e.g. setova, basetree)'),
+        tags: z.array(z.string()).optional().describe('Optional tags for action="upsert_doc"'),
+        content: z.string().optional().describe('Markdown content for action="upsert_doc"'),
       },
     },
     async (args) => {
@@ -2438,6 +2444,20 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             ? `GBrain sync complete in ${res.durationMs}ms: ${res.peopleSynced} people, ${res.projectsSynced} projects, ${res.postsSynced} posts, ${res.steeringPagesSynced} steering logs, ${res.linksCreated} links, ${res.timelineEntriesAdded} timeline entries (${res.skippedUnchanged} unchanged skipped).`
             : `GBrain sync failed: ${res.error ?? 'unknown error'}`;
           return ok(md, { sync: res });
+        }
+        if (action === 'upsert_doc') {
+          const slug = args.slug?.trim() ?? '';
+          const content = args.content?.trim() ?? '';
+          if (!slug || !content) return fail('slug and content are required for action="upsert_doc".');
+          const res = await upsertGbrainDoc({
+            slug,
+            title: args.title?.trim() || slug,
+            project: args.project?.trim() || undefined,
+            tags: args.tags,
+            content,
+          });
+          if (!res.ok) return fail(res.error ?? 'Failed to upsert GBrain doc.');
+          return ok(`Saved GBrain doc \`${res.slug}\`${res.embedded ? ' and refreshed embeddings' : ''}.`, { result: res });
         }
         const q = args.question?.trim() ?? '';
         if (!q) return fail('question is required for action="query".');

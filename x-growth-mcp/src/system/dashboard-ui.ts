@@ -2744,9 +2744,23 @@ function renderLearningTab() {
         <button class="sm jade" id="btnSyncGbrain" onclick="syncGbrainNow()">Sync Memory</button>
       </div>
       <div class="row" style="gap:8px;">
-        <input type="text" id="gbrainQueryIn" placeholder="Search what you remember (e.g. 'who builds on Base?' or 'jessepollak')" style="flex:1;min-width:220px;" />
+        <input type="text" id="gbrainQueryIn" placeholder="Search what you remember (e.g. 'Setova AutoBuy' or 'BaseTree features')" style="flex:1;min-width:220px;" />
         <button class="sm primary" id="btnQueryGbrain" onclick="runGbrainQuery()">Search Memory</button>
       </div>
+      <details style="margin-top:9px;">
+        <summary class="muted" style="cursor:pointer;font-size:12px;">+ Add Product / Project Doc to GBrain (used automatically when drafting posts)</summary>
+        <div class="subcard" style="margin-top:7px;display:grid;gap:7px;">
+          <div class="row" style="gap:8px;">
+            <input type="text" id="gbDocSlug" placeholder="Slug (e.g. docs/setova-features)" style="flex:1;min-width:160px;" />
+            <input type="text" id="gbDocProject" placeholder="Project (e.g. setova or basetree)" style="width:170px;" />
+          </div>
+          <input type="text" id="gbDocTitle" placeholder="Doc title (e.g. Setova Core Features & Positioning)" style="width:100%;" />
+          <textarea id="gbDocContent" style="min-height:90px;" placeholder="Paste markdown product doc, launch notes, or feature highlights..."></textarea>
+          <div class="row">
+            <button class="sm jade" id="btnAddGbrainDoc" onclick="saveGbrainDoc()">Save &amp; Embed in GBrain</button>
+          </div>
+        </div>
+      </details>
       \${GBRAIN_QUERY_RESULT ? '<div style="margin-top:9px;display:grid;gap:6px;">'
         + (GBRAIN_QUERY_RESULT.hits && GBRAIN_QUERY_RESULT.hits.length
           ? GBRAIN_QUERY_RESULT.hits.map((h) => '<div class="subcard" style="padding:7px 10px;font-size:12px;"><strong class="mono">' + esc(h.slug || h.title) + '</strong>: ' + esc(h.snippet || '') + '</div>').join('')
@@ -2942,6 +2956,28 @@ async function runGbrainQuery() {
   } catch (err) {
     toast(err.message, 'err');
     if (btn) { btn.disabled = false; btn.textContent = 'Search Memory'; }
+  }
+}
+
+async function saveGbrainDoc() {
+  const slug = (document.getElementById('gbDocSlug') || {}).value || '';
+  const project = (document.getElementById('gbDocProject') || {}).value || '';
+  const title = (document.getElementById('gbDocTitle') || {}).value || '';
+  const content = (document.getElementById('gbDocContent') || {}).value || '';
+  if (!slug.trim() || !content.trim()) return toast('Slug and content are required', 'err');
+  const btn = document.getElementById('btnAddGbrainDoc');
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving & Embedding...'; }
+  try {
+    const r = await api('/api/dashboard/gbrain/upsert-doc', {
+      method: 'POST',
+      body: JSON.stringify({ slug: slug.trim(), project: project.trim(), title: title.trim() || slug.trim(), content: content.trim() }),
+    });
+    if (!r.ok) throw new Error(r.error || 'Failed to save doc');
+    toast('Saved ' + r.result.slug + ' to GBrain');
+    await loadState();
+  } catch (err) {
+    toast(err.message, 'err');
+    if (btn) { btn.disabled = false; btn.textContent = 'Save & Embed in GBrain'; }
   }
 }
 

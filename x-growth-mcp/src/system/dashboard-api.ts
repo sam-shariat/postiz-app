@@ -55,6 +55,7 @@ import {
   queryGbrainMemory,
   resolveGbrainConfig,
   syncStoreToGbrain,
+  upsertGbrainDoc,
   type GbrainStatusSnapshot,
 } from './gbrain.js';
 import { resolveVertexConfig } from './vertex.js';
@@ -2393,6 +2394,33 @@ export async function handleDashboardApiRequest(params: {
       const limit = Number(body.limit) || 5;
       const result = await queryGbrainMemory(question, { limit });
       sendJson(res, 200, { ok: result.ok, question, hits: result.hits, error: result.error });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/gbrain/upsert-doc') {
+      const slug = String(body.slug ?? '').trim();
+      const title = String(body.title ?? '').trim() || slug;
+      const content = String(body.content ?? '').trim();
+      const project = typeof body.project === 'string' ? body.project.trim() : undefined;
+      const tags = Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+        : typeof body.tags === 'string'
+          ? body.tags.split(/[,\s]+/).map((t) => t.trim()).filter(Boolean)
+          : undefined;
+      if (!slug || !content) {
+        sendJson(res, 400, { ok: false, error: 'slug and content are required.' });
+        return true;
+      }
+      const result = await upsertGbrainDoc({
+        slug,
+        title,
+        content,
+        project,
+        tags,
+        embed: body.embed !== false,
+      });
+      const status = await getGbrainStatus(store);
+      sendJson(res, result.ok ? 200 : 400, { ok: result.ok, result, status, error: result.error });
       return true;
     }
 

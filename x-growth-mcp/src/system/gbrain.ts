@@ -721,16 +721,113 @@ export async function queryGbrainMemory(
   }
 }
 
+export interface UpsertGbrainDocResult {
+  ok: boolean;
+  slug: string;
+  embedded: boolean;
+  error?: string;
+}
+
+/**
+ * Upserts a product/project markdown document into GBrain (e.g. Setova or BaseTree docs)
+ * so Playbooks, GitHub build-in-public drafts, and replies can ground posts in real doc facts.
+ */
+export async function upsertGbrainDoc(
+  params: {
+    slug: string;
+    title: string;
+    content: string;
+    project?: string;
+    tags?: string[];
+    embed?: boolean;
+  },
+  options?: {
+    cfg?: GbrainConfig;
+    runner?: GbrainCommandRunner;
+  },
+): Promise<UpsertGbrainDocResult> {
+  const rawSlug = params.slug.trim().replace(/^\/+|\/+$/g, '');
+  const parts = rawSlug
+    .split('/')
+    .map((p) => slugifyGbrainPart(p))
+    .filter(Boolean);
+  const slug =
+    parts.length >= 2
+      ? `${parts[0]}/${parts.slice(1).join('-')}`
+      : `docs/${parts[0] || slugifyGbrainPart(params.title || 'doc')}`;
+
+  const body = params.content.trim();
+  if (!body) {
+    return { ok: false, slug, embedded: false, error: 'Document content is required.' };
+  }
+
+  const cfg = options?.cfg ?? resolveGbrainConfig();
+  if (!cfg.enabled) {
+    return { ok: false, slug, embedded: false, error: 'GBrain is disabled.' };
+  }
+  const runner = options?.runner ?? createDefaultGbrainRunner(cfg);
+  const init = await ensureGbrainInitialized(cfg, runner);
+  if (!init.ok) {
+    return { ok: false, slug, embedded: false, error: init.error };
+  }
+
+  const cleanTitle = (params.title || slug).trim().replace(/"/g, "'");
+  const tags = Array.from(
+    new Set([
+      'doc',
+      ...(params.project ? [slugifyGbrainPart(params.project)] : []),
+      ...(params.tags ?? []).map((t) => slugifyGbrainPart(t)),
+    ]),
+  ).filter(Boolean);
+
+  const hasFrontmatter = /^---\r?\n[\s\S]*?\r?\n---/.test(body);
+  const fullMarkdown = hasFrontmatter
+    ? body
+    : [
+        '---',
+        'type: doc',
+        `title: "${cleanTitle}"`,
+        `tags: [${tags.join(', ')}]`,
+        '---',
+        '',
+        body.startsWith('#') ? body : `# ${cleanTitle}\n\n${body}`,
+        '',
+      ].join('\n');
+
+  return withGbrainLock(async () => {
+    try {
+      await runner(['put', slug, '--content', fullMarkdown], { timeoutMs: 30_000 });
+      let embedded = false;
+      if (params.embed !== false && cfg.googleApiKey) {
+        try {
+          await runner(['embed'], { timeoutMs: 60_000 });
+          embedded = true;
+        } catch {
+          embedded = false;
+        }
+      }
+      return { ok: true, slug, embedded };
+    } catch (err) {
+      return {
+        ok: false,
+        slug,
+        embedded: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+}
+
 /**
  * Formats GBrain memory hits into a compact, grounded prompt block for reply & post generation.
  */
 export function formatGbrainMemoryPromptBlock(hits: GbrainQueryHit[]): string {
   if (hits.length === 0) return '';
   const lines = [
-    'GBRAIN SOCIAL KNOWLEDGE GRAPH MEMORY (grounded recall from past interactions, linked projects & winning posts — NEVER invent facts outside these snippets):',
+    'GBRAIN SOCIAL KNOWLEDGE GRAPH MEMORY (grounded recall from product docs, past interactions, linked projects & winning posts — NEVER invent facts outside these snippets):',
   ];
   for (const h of hits.slice(0, 4)) {
-    lines.push(`- [${h.slug || h.title}] ${h.snippet.slice(0, 220)}`);
+    lines.push(`- [${h.slug || h.title}] ${h.snippet.slice(0, 360)}`);
   }
   return lines.join('\n');
 }

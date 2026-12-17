@@ -3065,6 +3065,7 @@ export class GrowthStore {
     id: string,
     patch: {
       status?: DispatchStatus;
+      replyText?: string;
       scheduledSendAt?: string;
       sentAt?: string | null;
       sentPostId?: string | null;
@@ -3077,11 +3078,12 @@ export class GrowthStore {
     this.db
       .prepare(
         `UPDATE dispatch_queue
-         SET status = ?, scheduled_send_at = ?, sent_at = ?, sent_post_id = ?, last_error = ?, updated_at = ?
+         SET status = ?, reply_text = ?, scheduled_send_at = ?, sent_at = ?, sent_post_id = ?, last_error = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         patch.status ?? existing.status,
+        patch.replyText !== undefined ? patch.replyText : existing.replyText,
         patch.scheduledSendAt ?? existing.scheduledSendAt,
         patch.sentAt !== undefined ? patch.sentAt : existing.sentAt,
         patch.sentPostId !== undefined ? patch.sentPostId : existing.sentPostId,

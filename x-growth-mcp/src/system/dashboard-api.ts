@@ -1544,6 +1544,27 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/dispatch/update-text') {
+      const id = String(body.id ?? '').trim();
+      const replyText = String(body.replyText ?? '').trim();
+      if (!id || !replyText) {
+        sendJson(res, 400, { ok: false, error: 'id and non-empty replyText are required.' });
+        return true;
+      }
+      const existing = store.getDispatchItem(id);
+      if (!existing) {
+        sendJson(res, 404, { ok: false, error: 'Dispatch item not found.' });
+        return true;
+      }
+      if (existing.status === 'sent') {
+        sendJson(res, 400, { ok: false, error: 'Cannot edit reply text on an already-sent item.' });
+        return true;
+      }
+      const updated = store.updateDispatchItem(id, { replyText });
+      sendJson(res, 200, { ok: true, dispatchItem: updated });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/dispatch/save-safety') {
       const numOrUndef = (v: unknown) => {
         if (v === undefined || v === null || v === '') return undefined;

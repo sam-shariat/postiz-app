@@ -4304,4 +4304,38 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.close();
     }
   });
+
+  it('persists edited replyText via store.updateDispatchItem and returns it from getDispatchItem', () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const acct = store.upsertAccount({ handle: 'samywalters' });
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '666000111',
+        authorHandle: 'builder3',
+        originalPostUrl: 'https://x.com/builder3/status/666000111',
+        originalPostText: 'Testing editable queue text',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 85,
+      });
+      const now = new Date('2026-12-17T10:30:00.000Z');
+      const item = store.enqueueDispatch({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: '666000111',
+        targetPostUrl: 'https://x.com/builder3/status/666000111',
+        replyText: 'Initial draft text',
+        approvedBy: 'mcp',
+        approvedAt: now.toISOString(),
+        scheduledSendAt: now.toISOString(),
+      });
+      const updated = store.updateDispatchItem(item.id, { replyText: 'Edited queue reply text' });
+      assert.equal(updated?.replyText, 'Edited queue reply text');
+      assert.equal(store.getDispatchItem(item.id)?.replyText, 'Edited queue reply text');
+    } finally {
+      store.close();
+    }
+  });
 });

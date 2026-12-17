@@ -475,6 +475,7 @@ const FILTERS = {
   corpusType: 'all',
   corpusSort: 'recent',
   corpusSearch: '',
+  dispatchStatus: 'queued',
 };
 let PLAYBOOK_DRAFTS = null;
 let SHOW_NEW_PLAYBOOK = false;
@@ -3428,6 +3429,28 @@ async function retryDispatch(id, sendNow = true) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+async function saveQueueReplyText(dispatchId) {
+  const ta = document.getElementById('qtext-' + dispatchId);
+  const replyText = ta ? ta.value.trim() : '';
+  if (!replyText) return toast('Reply text cannot be empty', 'err');
+  try {
+    await api('/api/dashboard/dispatch/update-text', {
+      method: 'POST',
+      body: JSON.stringify({ id: dispatchId, replyText }),
+    });
+    toast('Reply text updated');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+function dispatchBucket(item) {
+  if (item.status === 'queued' || item.status === 'sending') return 'queued';
+  if (item.status === 'failed' || item.status === 'needs_manual_post') return 'failed';
+  if (item.status === 'sent') return 'sent';
+  if (item.status === 'cancelled') return 'cancelled';
+  return 'all';
+}
+
 function renderDispatchOptimizerTab() {
   const d = STATE.dispatch;
   const s = d.safety;
@@ -3446,15 +3469,38 @@ function renderDispatchOptimizerTab() {
       </div>\`;
   }).join('');
 
-  const dispRows = d.items.length
-    ? \`<div class="table-wrap" style="margin-top:12px;"><table>
+  const dispFilter = FILTERS.dispatchStatus || 'queued';
+  const cntQueued = d.items.filter((it) => dispatchBucket(it) === 'queued').length;
+  const cntFailed = d.items.filter((it) => dispatchBucket(it) === 'failed').length;
+  const cntSent = d.items.filter((it) => dispatchBucket(it) === 'sent').length;
+  const cntCancelled = d.items.filter((it) => dispatchBucket(it) === 'cancelled').length;
+  const dispatchTabsBar = \`
+    <div class="row" style="gap:6px;margin-top:12px;flex-wrap:wrap;">
+      \${[
+        ['queued', 'Queued (' + cntQueued + ')'],
+        ['failed', 'Failed (' + cntFailed + ')'],
+        ['sent', 'Sent (' + cntSent + ')'],
+        ['cancelled', 'Cancelled (' + cntCancelled + ')'],
+        ['all', 'All (' + d.items.length + ')'],
+      ].map(([val, label]) => '<button class="var-btn ' + (dispFilter === val ? 'active' : '') + '" onclick="FILTERS.dispatchStatus=\\'' + val + '\\'; renderCurrentTab();">' + label + '</button>').join('')}
+    </div>\`;
+  const visibleItems = dispFilter === 'all' ? d.items : d.items.filter((it) => dispatchBucket(it) === dispFilter);
+
+  const dispRows = visibleItems.length
+    ? \`<div class="table-wrap" style="margin-top:10px;"><table>
         <thead><tr><th>Account</th><th>Action</th><th>Reply Text</th><th>Scheduled</th><th>Status</th><th></th></tr></thead>
-        <tbody>\${d.items.map((item) => \`
+        <tbody>\${visibleItems.map((item) => {
+          const editable = item.status === 'queued' || item.status === 'failed' || item.status === 'needs_manual_post';
+          const textBlock = editable
+            ? '<textarea id="qtext-' + esc(item.id) + '" rows="2" style="width:100%;min-width:240px;font-size:12.5px;line-height:1.35;" oninput="var c=document.getElementById(\\'qlen-' + esc(item.id) + '\\');if(c)c.textContent=this.value.length+\\'/280\\';">' + esc(item.replyText) + '</textarea>'
+              + '<div class="row between" style="margin-top:4px;margin-bottom:4px;"><span class="muted" id="qlen-' + esc(item.id) + '">' + item.replyText.length + '/280</span><button class="xs primary" onclick="saveQueueReplyText(\\'' + esc(item.id) + '\\')">Save Text</button></div>'
+            : '<div style="margin-bottom:4px;">' + esc(item.replyText) + '</div>';
+          return \`
           <tr>
             <td><strong>\${esc(item.accountHandle)}</strong></td>
             <td><span class="pill \${item.actionType === 'quote_tweet' ? 'purple' : 'blue'}">\${esc(item.actionType)}</span></td>
             <td>
-              <div>\${esc(item.replyText.slice(0, 140))}</div>
+              \${textBlock}
               <div class="muted"><a href="\${esc(item.targetPostUrl)}" target="_blank" rel="noreferrer">Target post ↗</a>\${item.lastError ? ' · <span style="color:var(--red);">' + esc(item.lastError) + '</span>' : ''}</div>
             </td>
             <td>
@@ -3474,9 +3520,10 @@ function renderDispatchOptimizerTab() {
               : (item.status === 'failed' || item.status === 'needs_manual_post')
                 ? '<div class="row" style="gap:4px;"><button class="xs jade" onclick="retryDispatch(\\'' + esc(item.id) + '\\', true)">Retry Now</button><button class="xs ghost" onclick="retryDispatch(\\'' + esc(item.id) + '\\', false)">Re-queue</button></div>'
                 : ''}</td>
-          </tr>\`).join('')}
+          </tr>\`;
+        }).join('')}
         </tbody></table></div>\`
-    : '<div class="empty" style="margin-top:12px;">Nothing scheduled yet. Approve a reply in <strong>Replies to Me</strong> or <strong>Posts to Reply To</strong> to schedule it here.</div>';
+    : '<div class="empty" style="margin-top:10px;">' + (dispFilter === 'queued' ? 'No queued replies right now. Check <strong>Failed</strong>, <strong>Sent</strong>, or <strong>Cancelled</strong> above, or approve a reply in <strong>Replies to Me</strong> / <strong>Posts to Reply To</strong>.' : 'No ' + esc(dispFilter) + ' items in the queue.') + '</div>';
 
   const hooksHtml = opt.topHooks.length
     ? opt.topHooks.map((h) => \`
@@ -3513,6 +3560,7 @@ function renderDispatchOptimizerTab() {
       <div class="grid2" style="margin-top:12px;">\${capCards}</div>
       \${renderXOAuthConnectCard()}
       \${renderBrowserReplyCard()}
+      \${dispatchTabsBar}
       \${dispRows}
     </div>
 

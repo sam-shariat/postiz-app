@@ -845,8 +845,41 @@ export async function handleDashboardApiRequest(params: {
         getPostizClient: deps.getPostizClient ?? (() => null),
         directReplySender: createEnvDirectReplySender(fetch, store),
         now: deps.now?.() ?? new Date(),
+        ignoreAwakeWindow: true,
       });
       sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (pathname === '/api/dashboard/actions/retry-dispatch') {
+      const id = String(body.id ?? '').trim();
+      const sendNow = body.sendNow !== false;
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'id is required.' });
+        return true;
+      }
+      const now = deps.now?.() ?? new Date();
+      const item = store.updateDispatchItem(id, {
+        status: 'queued',
+        scheduledSendAt: now.toISOString(),
+        lastError: null,
+      });
+      if (!item) {
+        sendJson(res, 404, { ok: false, error: 'Dispatch item not found.' });
+        return true;
+      }
+      if (sendNow) {
+        const result = await processDueDispatches({
+          store,
+          getPostizClient: deps.getPostizClient ?? (() => null),
+          directReplySender: createEnvDirectReplySender(fetch, store),
+          now,
+          ignoreAwakeWindow: true,
+        });
+        sendJson(res, 200, { ok: true, item, ...result });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, item });
       return true;
     }
 

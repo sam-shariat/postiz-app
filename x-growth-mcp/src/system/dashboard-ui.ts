@@ -3397,6 +3397,29 @@ async function toggleBrowserReply(enabled) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+async function retryDispatch(id, sendNow = true) {
+  try {
+    const res = await api('/api/dashboard/actions/retry-dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ id, sendNow }),
+    });
+    if (!sendNow) {
+      toast('Item re-queued for sending');
+    } else if (res.sent && res.sent.length) {
+      toast('Sent ' + res.sent.length + ' reply');
+    } else if (res.failed && res.failed.length) {
+      toast('Retry failed: ' + (res.failed[0].error || 'unknown'), 'err');
+    } else if (res.deferred && res.deferred.length) {
+      toast('Deferred: ' + (res.deferred[0].reason || 'rate limit'), 'warn');
+    } else if (res.manualFallback && res.manualFallback.length) {
+      toast('Needs manual post: ' + (res.manualFallback[0].reason || ''), 'warn');
+    } else {
+      toast('Re-queued and processed');
+    }
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 function renderDispatchOptimizerTab() {
   const d = STATE.dispatch;
   const s = d.safety;
@@ -3438,7 +3461,11 @@ function renderDispatchOptimizerTab() {
                 </div>\` : ''}
             </td>
             <td><span class="pill \${item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'danger' : item.status === 'queued' ? 'lime' : 'warn'}">\${esc(item.status)}</span></td>
-            <td>\${item.status === 'queued' ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>' : ''}</td>
+            <td>\${item.status === 'queued'
+              ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>'
+              : (item.status === 'failed' || item.status === 'needs_manual_post')
+                ? '<div class="row" style="gap:4px;"><button class="xs jade" onclick="retryDispatch(\\'' + esc(item.id) + '\\', true)">Retry Now</button><button class="xs ghost" onclick="retryDispatch(\\'' + esc(item.id) + '\\', false)">Re-queue</button></div>'
+                : ''}</td>
           </tr>\`).join('')}
         </tbody></table></div>\`
     : '<div class="empty" style="margin-top:12px;">Nothing scheduled yet. Approve a reply in <strong>Replies to Me</strong> or <strong>Posts to Reply To</strong> to schedule it here.</div>';

@@ -621,6 +621,7 @@ export async function processDueDispatches(params: {
   safety?: DispatchSafetyConfig;
   now?: Date;
   randomFn?: () => number;
+  ignoreAwakeWindow?: boolean;
 }): Promise<{
   paused: boolean;
   checked: number;
@@ -654,7 +655,7 @@ export async function processDueDispatches(params: {
   const oneDayAgoIso = new Date(now.getTime() - 86_400_000).toISOString();
 
   for (const item of due) {
-    if (!inAwakeWindow) {
+    if (!params.ignoreAwakeWindow && !inAwakeWindow) {
       const nextTime = computeHumanSendTime(now, safety, params.randomFn).toISOString();
       params.store.updateDispatchItem(item.id, { scheduledSendAt: nextTime });
       deferred.push({ id: item.id, reason: `Outside awake hours (${safety.activeHoursStart}:00-${safety.activeHoursEnd}:00); deferred to ${nextTime}` });

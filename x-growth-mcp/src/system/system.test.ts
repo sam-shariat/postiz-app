@@ -4101,4 +4101,75 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.close();
     }
   });
+
+  it('defers outside awake hours by default and sends re-queued failed items immediately with ignoreAwakeWindow', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const acct = store.upsertAccount({ handle: 'samywalters' });
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '2133245914525675557',
+        authorHandle: 'example',
+        originalPostUrl: 'https://x.com/example/status/2133245914525675557',
+        originalPostText: 'Shipping something new',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 85,
+      });
+      // 04:00 local (+03:30) == 00:30 UTC, outside 10:00..03:00 awake window
+      const quietNow = new Date('2026-12-17T00:30:00.000Z');
+      const safety = {
+        minJitterMinutes: 2,
+        maxJitterMinutes: 10,
+        activeHoursStart: 10,
+        activeHoursEnd: 3,
+        timezoneOffsetMinutes: 210,
+        maxRepliesPerHour: 4,
+        maxRepliesPerDay: 20,
+      };
+      const item = store.enqueueDispatch({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: '2133245914525675557',
+        targetPostUrl: 'https://x.com/example/status/2133245914525675557',
+        replyText: 'Clean build!',
+        approvedBy: 'mcp',
+        approvedAt: quietNow.toISOString(),
+        scheduledSendAt: quietNow.toISOString(),
+      });
+
+      const deferredRes = await processDueDispatches({
+        store,
+        getPostizClient: () => null,
+        directReplySender: { sendReply: async () => ({ postId: '999' }) },
+        safety,
+        now: quietNow,
+      });
+      assert.equal(deferredRes.deferred.length, 1);
+      assert.equal(deferredRes.sent.length, 0);
+
+      // Simulate item that previously failed and is retried manually with ignoreAwakeWindow
+      store.updateDispatchItem(item.id, { status: 'failed', lastError: 'X API 403' });
+      store.updateDispatchItem(item.id, {
+        status: 'queued',
+        scheduledSendAt: quietNow.toISOString(),
+        lastError: null,
+      });
+      const retryRes = await processDueDispatches({
+        store,
+        getPostizClient: () => null,
+        directReplySender: { sendReply: async () => ({ postId: '777888' }) },
+        safety,
+        now: quietNow,
+        ignoreAwakeWindow: true,
+      });
+      assert.equal(retryRes.sent.length, 1);
+      assert.equal(retryRes.sent[0]?.sentPostId, '777888');
+      assert.equal(retryRes.sent[0]?.status, 'sent');
+      assert.equal(retryRes.sent[0]?.lastError, null);
+    } finally {
+      store.close();
+    }
+  });
 });

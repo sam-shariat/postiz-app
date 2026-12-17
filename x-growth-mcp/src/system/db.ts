@@ -3118,6 +3118,13 @@ export class GrowthStore {
     return Number(res.changes) || 0;
   }
 
+  deleteDispatchItem(id: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM dispatch_queue WHERE id = ? AND status != 'sent'`)
+      .run(id.trim());
+    return (Number(res.changes) || 0) > 0;
+  }
+
   // ---------------------------------------------------------------------------
   // 48h Phoenix Closed-Loop Feedback (`performance_feedback`, Phase D)
   // ---------------------------------------------------------------------------

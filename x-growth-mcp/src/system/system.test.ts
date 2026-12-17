@@ -4517,4 +4517,52 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.close();
     }
   });
+
+  it('deletes queued and failed dispatch items via deleteDispatchItem while protecting sent items', () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const acct = store.upsertAccount({ handle: 'samywalters' });
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: '888000111',
+        authorHandle: 'builder4',
+        originalPostUrl: 'https://x.com/builder4/status/888000111',
+        originalPostText: 'Testing queue deletion',
+        conversationType: 'outbound',
+        recommendedAction: 'reply',
+        relevanceScore: 80,
+      });
+      const now = new Date('2026-12-17T10:30:00.000Z').toISOString();
+      const queuedItem = store.enqueueDispatch({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: '888000111',
+        targetPostUrl: 'https://x.com/builder4/status/888000111',
+        replyText: 'To be deleted',
+        approvedBy: 'mcp',
+        approvedAt: now,
+        scheduledSendAt: now,
+      });
+      assert.equal(store.deleteDispatchItem(queuedItem.id), true);
+      assert.equal(store.getDispatchItem(queuedItem.id), null);
+
+      const sentItem = store.enqueueDispatch({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        actionType: 'reply',
+        targetPostId: '888000111',
+        targetPostUrl: 'https://x.com/builder4/status/888000111',
+        replyText: 'Already sent',
+        approvedBy: 'mcp',
+        approvedAt: now,
+        scheduledSendAt: now,
+      });
+      store.updateDispatchItem(sentItem.id, { status: 'sent', sentAt: now, sentPostId: 'sent_123' });
+      assert.equal(store.deleteDispatchItem(sentItem.id), false);
+      assert.ok(store.getDispatchItem(sentItem.id));
+    } finally {
+      store.close();
+    }
+  });
 });

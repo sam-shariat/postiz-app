@@ -1515,6 +1515,26 @@ export async function handleDashboardApiRequest(params: {
       return true;
     }
 
+    if (pathname === '/api/dashboard/dispatch/delete') {
+      const id = String(body.id ?? '').trim();
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'Dispatch item id is required.' });
+        return true;
+      }
+      const existing = store.getDispatchItem(id);
+      if (!existing) {
+        sendJson(res, 404, { ok: false, error: 'Dispatch item not found.' });
+        return true;
+      }
+      if (existing.status === 'sent') {
+        sendJson(res, 400, { ok: false, error: 'Cannot delete an already-sent item.' });
+        return true;
+      }
+      const deleted = store.deleteDispatchItem(id);
+      sendJson(res, 200, { ok: true, deleted, id });
+      return true;
+    }
+
     if (pathname === '/api/dashboard/dispatch/update-time') {
       const id = String(body.id ?? '').trim();
       if (!id) {

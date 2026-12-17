@@ -3443,6 +3443,17 @@ async function saveQueueReplyText(dispatchId) {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+async function deleteDispatchItem(id) {
+  try {
+    await api('/api/dashboard/dispatch/delete', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    });
+    toast('Removed from queue');
+    await loadState();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 function dispatchBucket(item) {
   if (item.status === 'queued' || item.status === 'sending') return 'queued';
   if (item.status === 'failed' || item.status === 'needs_manual_post') return 'failed';
@@ -3515,11 +3526,16 @@ function renderDispatchOptimizerTab() {
                 </div>\` : ''}
             </td>
             <td><span class="pill \${item.status === 'sent' ? 'ok' : item.status === 'failed' ? 'danger' : item.status === 'queued' ? 'lime' : 'warn'}">\${esc(item.status)}</span></td>
-            <td>\${item.status === 'queued'
-              ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>'
-              : (item.status === 'failed' || item.status === 'needs_manual_post')
-                ? '<div class="row" style="gap:4px;"><button class="xs jade" onclick="retryDispatch(\\'' + esc(item.id) + '\\', true)">Retry Now</button><button class="xs ghost" onclick="retryDispatch(\\'' + esc(item.id) + '\\', false)">Re-queue</button></div>'
-                : ''}</td>
+            <td>\${item.status === 'sent'
+              ? ''
+              : '<div class="row" style="gap:4px;flex-wrap:nowrap;">'
+                + (item.status === 'queued'
+                  ? '<button class="xs danger" onclick="cancelDispatch(\\'' + esc(item.id) + '\\')">Cancel</button>'
+                  : (item.status === 'failed' || item.status === 'needs_manual_post')
+                    ? '<button class="xs jade" onclick="retryDispatch(\\'' + esc(item.id) + '\\', true)">Retry Now</button><button class="xs ghost" onclick="retryDispatch(\\'' + esc(item.id) + '\\', false)">Re-queue</button>'
+                    : '')
+                + '<button class="xs danger" title="Delete from queue" aria-label="Delete" onclick="deleteDispatchItem(\\'' + esc(item.id) + '\\')">🗑</button>'
+                + '</div>'}</td>
           </tr>\`;
         }).join('')}
         </tbody></table></div>\`

@@ -17,10 +17,12 @@ export interface DispatchSafetyConfig {
   minJitterMinutes: number;
   maxJitterMinutes: number;
   activeHoursStart: number; // local hour 0..23 (default 10)
-  activeHoursEnd: number;   // local hour 0..23 (default 23)
+  activeHoursEnd: number;   // local hour 0..23 (default 2)
   timezoneOffsetMinutes: number; // default +210 (Asia/Tehran UTC+03:30)
   maxRepliesPerHour: number;
   maxRepliesPerDay: number;
+  minSpacingMinutes?: number; // minimum gap between queued items (default 8)
+  activeSessionsPerDay?: number; // active 1h windows spread across waking hours (default 5)
 }
 
 export const DEFAULT_DISPATCH_SAFETY: DispatchSafetyConfig = {
@@ -31,6 +33,8 @@ export const DEFAULT_DISPATCH_SAFETY: DispatchSafetyConfig = {
   timezoneOffsetMinutes: 210, // Asia/Tehran (+03:30)
   maxRepliesPerHour: 4,
   maxRepliesPerDay: 20,
+  minSpacingMinutes: 8,
+  activeSessionsPerDay: 5,
 };
 
 export const DISPATCH_SAFETY_SETTING_KEY = 'dispatch_safety_config_v1';
@@ -49,6 +53,8 @@ export function loadDispatchSafetyFromEnv(): DispatchSafetyConfig {
     timezoneOffsetMinutes: num(process.env.X_ACTIVE_TZ_OFFSET_MINUTES, DEFAULT_DISPATCH_SAFETY.timezoneOffsetMinutes),
     maxRepliesPerHour: Math.max(1, num(process.env.X_MAX_REPLIES_PER_HOUR, DEFAULT_DISPATCH_SAFETY.maxRepliesPerHour)),
     maxRepliesPerDay: Math.max(1, num(process.env.X_MAX_REPLIES_PER_DAY, DEFAULT_DISPATCH_SAFETY.maxRepliesPerDay)),
+    minSpacingMinutes: Math.min(120, Math.max(0, Math.floor(num(process.env.X_MIN_SPACING_MINUTES, DEFAULT_DISPATCH_SAFETY.minSpacingMinutes ?? 8)))),
+    activeSessionsPerDay: Math.min(12, Math.max(0, Math.floor(num(process.env.X_ACTIVE_SESSIONS_PER_DAY, DEFAULT_DISPATCH_SAFETY.activeSessionsPerDay ?? 5)))),
   };
 }
 
@@ -67,6 +73,8 @@ export function loadDispatchSafety(store?: GrowthStore | null): DispatchSafetyCo
       timezoneOffsetMinutes: typeof parsed.timezoneOffsetMinutes === 'number' && Number.isFinite(parsed.timezoneOffsetMinutes) ? parsed.timezoneOffsetMinutes : base.timezoneOffsetMinutes,
       maxRepliesPerHour: typeof parsed.maxRepliesPerHour === 'number' && parsed.maxRepliesPerHour >= 1 ? Math.floor(parsed.maxRepliesPerHour) : base.maxRepliesPerHour,
       maxRepliesPerDay: typeof parsed.maxRepliesPerDay === 'number' && parsed.maxRepliesPerDay >= 1 ? Math.floor(parsed.maxRepliesPerDay) : base.maxRepliesPerDay,
+      minSpacingMinutes: typeof parsed.minSpacingMinutes === 'number' ? Math.min(120, Math.max(0, Math.floor(parsed.minSpacingMinutes))) : base.minSpacingMinutes,
+      activeSessionsPerDay: typeof parsed.activeSessionsPerDay === 'number' ? Math.min(12, Math.max(0, Math.floor(parsed.activeSessionsPerDay))) : base.activeSessionsPerDay,
     };
   } catch {
     return base;
@@ -86,6 +94,8 @@ export function saveDispatchSafety(
     timezoneOffsetMinutes: patch.timezoneOffsetMinutes !== undefined && Number.isFinite(patch.timezoneOffsetMinutes) ? Math.floor(patch.timezoneOffsetMinutes) : current.timezoneOffsetMinutes,
     maxRepliesPerHour: patch.maxRepliesPerHour !== undefined ? Math.max(1, Math.floor(patch.maxRepliesPerHour)) : current.maxRepliesPerHour,
     maxRepliesPerDay: patch.maxRepliesPerDay !== undefined ? Math.max(1, Math.floor(patch.maxRepliesPerDay)) : current.maxRepliesPerDay,
+    minSpacingMinutes: patch.minSpacingMinutes !== undefined ? Math.min(120, Math.max(0, Math.floor(patch.minSpacingMinutes))) : (current.minSpacingMinutes ?? 8),
+    activeSessionsPerDay: patch.activeSessionsPerDay !== undefined ? Math.min(12, Math.max(0, Math.floor(patch.activeSessionsPerDay))) : (current.activeSessionsPerDay ?? 5),
   };
   if (next.maxJitterMinutes < next.minJitterMinutes) {
     next.maxJitterMinutes = next.minJitterMinutes;
@@ -158,6 +168,119 @@ export function computeHumanSendTime(
   nextLocal.setUTCHours(config.activeHoursStart, 0, 0, 0);
   const awakeUtcMs = nextLocal.getTime() - offsetMs + Math.round(jitterMin * 60_000);
   return new Date(awakeUtcMs);
+}
+
+/**
+ * Computes hour offsets (from activeHoursStart) for N spaced active sessions across a waking day.
+ */
+export function computeActiveSessionOffsets(
+  startHour: number,
+  endHour: number,
+  activeSessionsPerDay = 5,
+): number[] {
+  const spanHours =
+    startHour === endHour
+      ? 24
+      : startHour < endHour
+        ? endHour - startHour
+        : 24 - startHour + endHour;
+  if (spanHours <= 0 || activeSessionsPerDay <= 0) return [];
+  const sessions = Math.max(1, Math.min(spanHours, Math.floor(activeSessionsPerDay)));
+  if (sessions === 1) return [0];
+  const out: number[] = [];
+  for (let i = 0; i < sessions; i += 1) {
+    out.push(Math.round((i * (spanHours - 1)) / (sessions - 1)));
+  }
+  return Array.from(new Set(out)).sort((a, b) => a - b);
+}
+
+export function computeActiveSessionHours(
+  startHour: number,
+  endHour: number,
+  activeSessionsPerDay = 5,
+): number[] {
+  return computeActiveSessionOffsets(startHour, endHour, activeSessionsPerDay).map(
+    (off) => (startHour + off) % 24,
+  );
+}
+
+/**
+ * Schedules the next queued reply at least `minSpacingMinutes` (+8m default) after the latest
+ * queued item, and distributes items across `activeSessionsPerDay` (4-5 active hours/day) so
+ * actions never collide at the same timestamp or run continuously like a bot.
+ */
+export function computeNextQueuedSendTime(params: {
+  now: Date;
+  existingQueuedIsoTimes: string[];
+  config?: DispatchSafetyConfig;
+  randomFn?: () => number;
+}): Date {
+  const config = params.config ?? DEFAULT_DISPATCH_SAFETY;
+  const randomFn = params.randomFn ?? Math.random;
+  const minSpacingMin = config.minSpacingMinutes ?? DEFAULT_DISPATCH_SAFETY.minSpacingMinutes ?? 8;
+  const sessionsCount = config.activeSessionsPerDay ?? DEFAULT_DISPATCH_SAFETY.activeSessionsPerDay ?? 5;
+
+  if (minSpacingMin === 0 && sessionsCount === 0) {
+    return computeHumanSendTime(params.now, config, randomFn);
+  }
+
+  const existingMs = params.existingQueuedIsoTimes
+    .map((iso) => Date.parse(iso))
+    .filter((ms) => Number.isFinite(ms))
+    .sort((a, b) => a - b);
+  const latestExistingMs = existingMs.length > 0 ? existingMs[existingMs.length - 1]! : 0;
+
+  const span = Math.max(0, config.maxJitterMinutes - config.minJitterMinutes);
+  const jitterMin = config.minJitterMinutes + randomFn() * span;
+  const spacingExtraMin = Math.round(randomFn() * 4);
+  const spacingMs = (minSpacingMin + spacingExtraMin) * 60_000;
+  const minAllowedMs = Math.max(
+    params.now.getTime() + Math.round(jitterMin * 60_000),
+    latestExistingMs > 0 ? latestExistingMs + spacingMs : 0,
+  );
+
+  if (sessionsCount <= 0) {
+    const snapped = computeHumanSendTime(new Date(minAllowedMs), { ...config, minJitterMinutes: 1, maxJitterMinutes: 2 }, randomFn);
+    return snapped.getTime() >= minAllowedMs ? snapped : new Date(minAllowedMs);
+  }
+
+  const offsets = computeActiveSessionOffsets(config.activeHoursStart, config.activeHoursEnd, sessionsCount);
+  const maxPerSession = Math.max(
+    1,
+    Math.min(config.maxRepliesPerHour, Math.ceil(config.maxRepliesPerDay / sessionsCount)),
+  );
+
+  const offsetMs = config.timezoneOffsetMinutes * 60_000;
+  const localNow = new Date(params.now.getTime() + offsetMs);
+  const day0Local = new Date(localNow.getTime());
+  if (config.activeHoursStart > config.activeHoursEnd && localNow.getUTCHours() < config.activeHoursStart) {
+    day0Local.setUTCDate(day0Local.getUTCDate() - 1);
+  }
+  day0Local.setUTCHours(config.activeHoursStart, 0, 0, 0);
+  const day0StartUtcMs = day0Local.getTime() - offsetMs;
+
+  for (let dayIdx = 0; dayIdx < 14; dayIdx += 1) {
+    const dayStartMs = day0StartUtcMs + dayIdx * 86_400_000;
+    for (const off of offsets) {
+      const sessionStartMs = dayStartMs + off * 3_600_000;
+      const sessionEndMs = sessionStartMs + 3_600_000;
+      if (sessionEndMs - 120_000 <= minAllowedMs) continue;
+
+      const inSession = existingMs.filter((t) => t >= sessionStartMs && t < sessionEndMs);
+      if (inSession.length >= maxPerSession) continue;
+
+      const cand =
+        inSession.length === 0
+          ? Math.max(minAllowedMs, sessionStartMs + Math.round(jitterMin * 60_000))
+          : Math.max(minAllowedMs, inSession[inSession.length - 1]! + spacingMs);
+      if (cand < sessionEndMs) {
+        return new Date(cand);
+      }
+    }
+  }
+
+  const fallback = computeHumanSendTime(new Date(minAllowedMs), { ...config, minJitterMinutes: 1, maxJitterMinutes: 2 }, randomFn);
+  return fallback.getTime() >= minAllowedMs ? fallback : new Date(minAllowedMs);
 }
 
 export interface DirectReplySender {
@@ -597,7 +720,13 @@ export function approveAndQueueDispatch(params: {
     params.actionType ?? (conv.recommendedAction === 'quote_tweet' ? 'quote_tweet' : 'reply');
   const now = params.now ?? new Date();
   const safety = params.safety ?? loadDispatchSafety(params.store);
-  const scheduledSendAt = computeHumanSendTime(now, safety, params.randomFn).toISOString();
+  const existingQueued = params.store.listDispatchQueue({ status: 'queued', limit: 200 });
+  const scheduledSendAt = computeNextQueuedSendTime({
+    now,
+    existingQueuedIsoTimes: existingQueued.map((q) => q.scheduledSendAt),
+    config: safety,
+    randomFn: params.randomFn,
+  }).toISOString();
 
   return params.store.enqueueDispatch({
     conversationId: conv.id,

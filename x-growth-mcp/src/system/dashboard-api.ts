@@ -68,6 +68,7 @@ import {
   approveAndQueueDispatch,
   buildXOAuthAuthorizeUrl,
   completeXOAuthCallback,
+  computeActiveSessionHours,
   createEnvDirectReplySender,
   isAutoDispatchEnabled,
   isXOAuthAppConfigured,
@@ -453,6 +454,11 @@ export function buildDashboardStatePayload(deps: XGrowthMcpDeps) {
     dispatch: {
       enabled: isAutoDispatchEnabled(store),
       safety,
+      activeSessionHours: computeActiveSessionHours(
+        safety.activeHoursStart,
+        safety.activeHoursEnd,
+        safety.activeSessionsPerDay ?? 5,
+      ),
       items: dispatchItems,
       usageByAccount,
       xOAuth: {
@@ -1579,6 +1585,8 @@ export async function handleDashboardApiRequest(params: {
         maxJitterMinutes: numOrUndef(body.maxJitterMinutes),
         maxRepliesPerHour: numOrUndef(body.maxRepliesPerHour),
         maxRepliesPerDay: numOrUndef(body.maxRepliesPerDay),
+        minSpacingMinutes: numOrUndef(body.minSpacingMinutes),
+        activeSessionsPerDay: numOrUndef(body.activeSessionsPerDay),
       });
       sendJson(res, 200, { ok: true, safety });
       return true;

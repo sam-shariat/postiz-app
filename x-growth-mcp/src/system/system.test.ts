@@ -117,6 +117,7 @@ import {
   approveAndQueueDispatch,
   buildXOAuthAuthorizeUrl,
   completeXOAuthCallback,
+  computeActiveSessionHours,
   computeHumanSendTime,
   createEnvDirectReplySender,
   isHourInAwakeWindow,
@@ -1300,6 +1301,8 @@ describe('Phase B & C: Link Context Reader, Reply-vs-Quote Decision, Dual-Model 
         timezoneOffsetMinutes: 0, // UTC for deterministic assertions
         maxRepliesPerHour: 1,
         maxRepliesPerDay: 5,
+        minSpacingMinutes: 0,
+        activeSessionsPerDay: 0,
       };
 
       // 1. Sleep-hour approval (02:00 UTC) MUST defer to 10:00 UTC + jitter!
@@ -4334,6 +4337,68 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       const updated = store.updateDispatchItem(item.id, { replyText: 'Edited queue reply text' });
       assert.equal(updated?.replyText, 'Edited queue reply text');
       assert.equal(store.getDispatchItem(item.id)?.replyText, 'Edited queue reply text');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('spaces queued approvals by >=8 min and divides queue across 5 active hours per day', () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      assert.deepEqual(computeActiveSessionHours(10, 3, 5), [10, 14, 18, 22, 2]);
+      const acct = store.upsertAccount({ handle: 'samywalters' });
+      const safety = {
+        minJitterMinutes: 2,
+        maxJitterMinutes: 10,
+        activeHoursStart: 10,
+        activeHoursEnd: 3,
+        timezoneOffsetMinutes: 210, // +03:30
+        maxRepliesPerHour: 4,
+        maxRepliesPerDay: 20,
+        minSpacingMinutes: 8,
+        activeSessionsPerDay: 5,
+      };
+      // 10:00 AM local (+03:30) == 06:30 UTC
+      const startNow = new Date('2026-12-17T06:30:00.000Z');
+      const queuedTimes: number[] = [];
+
+      for (let i = 1; i <= 6; i += 1) {
+        const { record: conv } = store.upsertConversation({
+          socialAccountId: acct.id,
+          sourcePostId: `77700000${i}`,
+          authorHandle: `author${i}`,
+          originalPostUrl: `https://x.com/author${i}/status/77700000${i}`,
+          originalPostText: `Post ${i}`,
+          conversationType: 'outbound',
+          recommendedAction: 'reply',
+          relevanceScore: 85,
+        });
+        store.upsertReplySuggestion({
+          conversationId: conv.id,
+          socialAccountId: acct.id,
+          suggestedText: `Reply text ${i}`,
+          alternativeSuggestions: [],
+        });
+        const rec = approveAndQueueDispatch({
+          store,
+          conversationId: conv.id,
+          approvedBy: 'mcp',
+          safety,
+          now: startNow,
+          randomFn: () => 0.5,
+        });
+        queuedTimes.push(Date.parse(rec.scheduledSendAt));
+      }
+
+      // Every consecutive item must be at least 8 minutes apart (never 2 actions at the same time)
+      for (let i = 1; i < queuedTimes.length; i += 1) {
+        const diffMin = (queuedTimes[i]! - queuedTimes[i - 1]!) / 60_000;
+        assert.ok(diffMin >= 8, `Expected >=8m gap between ${i - 1} and ${i}, got ${diffMin}m`);
+      }
+
+      // Local hours for items 1-4 -> session 1 (10:00 local), items 5-6 -> session 2 (14:00 local)
+      const localHours = queuedTimes.map((ms) => new Date(ms + 210 * 60_000).getUTCHours());
+      assert.deepEqual(localHours, [10, 10, 10, 10, 14, 14]);
     } finally {
       store.close();
     }

@@ -3549,7 +3549,7 @@ function renderDispatchOptimizerTab() {
             <strong style="font-size:15.5px;">Scheduled Replies &amp; Safety Limits</strong>
             <span class="pill \${d.enabled ? 'ok' : 'warn'}">\${d.enabled ? 'AUTO-SEND ON' : 'MANUAL APPROVAL (DEFAULT)'}</span>
           </div>
-          <div class="muted">Sending hours: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Natural delay: \${s.minJitterMinutes}–\${s.maxJitterMinutes}m · Limit: \${s.maxRepliesPerHour}/hr, \${s.maxRepliesPerDay}/day · Only sends replies you explicitly approved.</div>
+          <div class="muted">Sending hours: \${s.activeHoursStart}:00–\${s.activeHoursEnd}:00 · Min gap: \${s.minSpacingMinutes ?? 8}m · Active windows (\${s.activeSessionsPerDay ?? 5}/day): \${(d.activeSessionHours || []).length ? d.activeSessionHours.map((h) => String(h).padStart(2, '0') + ':00').join(', ') : 'continuous'} · Limit: \${s.maxRepliesPerHour}/hr, \${s.maxRepliesPerDay}/day</div>
         </div>
         <div class="row">
           <button class="sm \${d.enabled ? 'danger' : 'primary'}" onclick="toggleAutoPilot(\${d.enabled ? 'false' : 'true'})">\${d.enabled ? 'Turn Auto-Send OFF' : 'Enable Auto-Send'}</button>
@@ -3806,6 +3806,8 @@ function renderConfigTab() {
           <label class="field" style="margin:0;"><span>Max Jitter (m)</span><input type="number" min="1" id="cfgMaxJitter" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxJitterMinutes) ?? 10}" style="width:100%;" /></label>
           <label class="field" style="margin:0;"><span>Max / Hour</span><input type="number" min="1" id="cfgMaxHr" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxRepliesPerHour) ?? 4}" style="width:100%;" /></label>
           <label class="field" style="margin:0;"><span>Max / Day</span><input type="number" min="1" id="cfgMaxDay" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.maxRepliesPerDay) ?? 20}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Min Gap (min)</span><input type="number" min="0" max="120" id="cfgMinSpacing" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.minSpacingMinutes) ?? 8}" style="width:100%;" /></label>
+          <label class="field" style="margin:0;"><span>Active Hours / Day</span><input type="number" min="0" max="12" id="cfgActiveSessions" value="\${(STATE.dispatch && STATE.dispatch.safety && STATE.dispatch.safety.activeSessionsPerDay) ?? 5}" style="width:100%;" /></label>
         </div>
         <button class="sm jade" onclick="saveDispatchSafetyConfig()">Save Sending Hours &amp; Limits</button>
       </div>
@@ -3939,6 +3941,8 @@ async function saveDispatchSafetyConfig() {
         maxJitterMinutes: Number(document.getElementById('cfgMaxJitter').value),
         maxRepliesPerHour: Number(document.getElementById('cfgMaxHr').value),
         maxRepliesPerDay: Number(document.getElementById('cfgMaxDay').value),
+        minSpacingMinutes: Number(document.getElementById('cfgMinSpacing').value),
+        activeSessionsPerDay: Number(document.getElementById('cfgActiveSessions').value),
       }),
     });
     toast('Saved waking hours (' + r.safety.activeHoursStart + ':00 → ' + r.safety.activeHoursEnd + ':00)');

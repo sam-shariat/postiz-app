@@ -1874,13 +1874,20 @@ export async function replyPostViaBrowser(params: {
       let composer = page.locator(composerSelector).first();
       if ((await composer.count()) === 0 && (await replyBtnOnFocal.count()) > 0) {
         await replyBtnOnFocal.click();
-        await page.waitForTimeout(1_000);
-        const dialog = page.locator('[role="dialog"]').first();
-        composer =
-          (await dialog.count()) > 0
-            ? dialog.locator(composerSelector).first()
-            : page.locator(composerSelector).first();
+        await page.locator(composerSelector).first().waitFor({ state: 'visible', timeout: 8_000 }).catch(() => null);
       }
+      if ((await page.locator(composerSelector).count()) === 0) {
+        const inlineHint = page.getByText('Post your reply', { exact: true }).first();
+        if ((await inlineHint.count()) > 0) {
+          await inlineHint.click().catch(() => {});
+          await page.locator(composerSelector).first().waitFor({ state: 'visible', timeout: 5_000 }).catch(() => null);
+        }
+      }
+      const openDialog = page.locator('[role="dialog"]').first();
+      composer =
+        (await openDialog.count()) > 0
+          ? openDialog.locator(composerSelector).first()
+          : page.locator(composerSelector).first();
 
       if ((await composer.count()) === 0) {
         const rec = params.store.recordBrowserReply({
@@ -1895,6 +1902,7 @@ export async function replyPostViaBrowser(params: {
         return { ok: false, status: 'failed', message: rec.error!, record: rec };
       }
 
+      await composer.scrollIntoViewIfNeeded().catch(() => {});
       await composer.click();
       await page.waitForTimeout(300 + Math.floor(Math.random() * 350));
 
@@ -1916,11 +1924,25 @@ export async function replyPostViaBrowser(params: {
 
       const dialog = page.locator('[role="dialog"]').first();
       const scope = (await dialog.count()) > 0 ? dialog : page;
-      let sendBtn = scope
-        .locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
-        .first();
-      if ((await sendBtn.count()) === 0) {
-        sendBtn = scope.locator('button').filter({ hasText: /^Reply$/ }).last();
+      const resolveSendBtn = async () => {
+        const testidBtn = scope
+          .locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
+          .first();
+        if ((await testidBtn.count()) > 0) return testidBtn;
+        const replyBtns = scope.locator('button').filter({ hasText: /^Reply$/ });
+        const cnt = await replyBtns.count();
+        for (let idx = cnt - 1; idx >= 0; idx -= 1) {
+          const cand = replyBtns.nth(idx);
+          if (!(await cand.isDisabled().catch(() => true))) return cand;
+        }
+        return replyBtns.last();
+      };
+
+      let sendBtn = await resolveSendBtn();
+      for (let w = 0; w < 12; w += 1) {
+        if ((await sendBtn.count()) > 0 && !(await sendBtn.isDisabled().catch(() => true))) break;
+        await page.waitForTimeout(250);
+        sendBtn = await resolveSendBtn();
       }
 
       if ((await sendBtn.count()) === 0 || (await sendBtn.isDisabled())) {

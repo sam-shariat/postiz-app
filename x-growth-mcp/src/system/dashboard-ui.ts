@@ -996,6 +996,11 @@ function renderConversationsTab(kind) {
         + (person.pinnedPostText ? '<div><strong>Pinned Post:</strong> "' + esc(person.pinnedPostText.slice(0, 200)) + (person.pinnedPostText.length > 200 ? '…' : '') + '"</div>' : '')
         + '</div></details>'
       : '';
+    const modePill = opts[0] && opts[0].replyMode === 'short_admiration'
+      ? '<span class="pill jade">SHORT REACTION</span>'
+      : opts[0] && opts[0].replyMode === 'self_build'
+        ? '<span class="pill lime">MY BUILD</span>'
+        : '';
     const variantBtns = opts.map((o, idx) => {
       const grox = typeof o.groxScore === 'number' ? ' · ' + o.groxScore + '/3' : '';
       return \`<button class="var-btn \${draft.variantIdx === idx ? 'active' : ''}" onclick="selectVariant('\${esc(c.id)}', \${idx})">\${esc(styleLabels[o.style] || o.style)}\${esc(grox)}</button>\`;
@@ -1012,6 +1017,7 @@ function renderConversationsTab(kind) {
             \${person ? '<span class="pill purple">' + esc(person.warmthTier.toUpperCase()) + (person.inCooldown ? ' · cooldown' : '') + '</span>' : ''}
             \${isInbound && c.inboundCategory ? '<span class="pill ' + (c.priority === 'high' ? 'danger' : 'warn') + '">' + esc(c.inboundCategory.toUpperCase()) + '</span>' : ''}
             \${!isInbound ? actionBadge : ''}
+            \${modePill}
             \${isQueued ? '<span class="pill ok">QUEUED · ' + esc(fmtDate(disp.scheduledSendAt)) + '</span>' : ''}
             \${isSentDisp ? '<span class="pill jade">SENT · ' + esc(fmtRel(disp.sentAt || disp.updatedAt)) + '</span>' : ''}
             \${c.archivedAt ? '<span class="pill warn">ARCHIVED (&gt;24h)</span>' : ''}
@@ -1971,11 +1977,11 @@ function renderVoicesTab() {
   const vp = activeAcct.voiceProfile || {};
   const styleCfg = vp.styleSettings || {
     replyPosture: activeAcct.accountType === 'personal' ? 'peer_builder' : 'product_educator',
-    targetReplyWords: { min: 6, max: 20 },
+    targetReplyWords: { min: activeAcct.accountType === 'personal' ? 2 : 10, max: activeAcct.accountType === 'personal' ? 18 : 28 },
     lowercaseRepliesMode: 'auto',
     trailingPeriodMode: activeAcct.accountType === 'personal' ? 'auto' : 'keep',
     allowHashtags: false,
-    allowEmojis: 'none',
+    allowEmojis: activeAcct.accountType === 'personal' ? 'sparingly' : 'none',
     customVoiceNotes: '',
   };
   const lenChars = vp.typicalLengthChars || { min: 60, max: 260 };
@@ -2094,7 +2100,7 @@ function renderVoicesTab() {
     + '<option value="sparingly"' + (styleCfg.allowEmojis === 'sparingly' ? ' selected' : '') + '>Sparingly</option>'
     + '<option value="moderate"' + (styleCfg.allowEmojis === 'moderate' ? ' selected' : '') + '>Moderate</option>'
     + '</select></label>'
-    + '<label class="field"><span>Reply Words (Min / Max)</span><div class="row"><input type="number" id="vsWordMin" value="' + styleCfg.targetReplyWords.min + '" min="3" max="30" style="width:72px;" /><input type="number" id="vsWordMax" value="' + styleCfg.targetReplyWords.max + '" min="6" max="60" style="width:72px;" /></div></label>'
+    + '<label class="field"><span>Reply Words (Min / Max)</span><div class="row"><input type="number" id="vsWordMin" value="' + styleCfg.targetReplyWords.min + '" min="2" max="30" style="width:72px;" /><input type="number" id="vsWordMax" value="' + styleCfg.targetReplyWords.max + '" min="6" max="60" style="width:72px;" /></div></label>'
     + '<label class="field"><span>Post Chars (Min / Max)</span><div class="row"><input type="number" id="vsCharMin" value="' + lenChars.min + '" min="20" max="200" style="width:72px;" /><input type="number" id="vsCharMax" value="' + lenChars.max + '" min="80" max="280" style="width:72px;" /></div></label>'
     + '</div>'
     + '<label class="row muted" style="margin:4px 0 10px;font-size:12.5px;"><input type="checkbox" id="vsHashtags" ' + (styleCfg.allowHashtags ? 'checked' : '') + ' /> Allow hashtags (kept OFF for native builder replies)</label>'
@@ -3800,6 +3806,24 @@ function renderConfigTab() {
           <input type="checkbox" id="cfgProdPersonal" \${pc.includeProductFactsOnPersonal ? 'checked' : ''} />
           Include Setova product facts on @samywalters replies (keep OFF for pure Web3/AI builder voice)
         </label>
+        <div class="subcard" style="margin-bottom:12px;border-left:3px solid var(--jade);">
+          <div class="row between" style="margin-bottom:6px;">
+            <strong>Personal Reply Mix (Target Distribution)</strong>
+            <span class="pill lime" id="cfgMixTakePill">Builder Take / Question: \${Math.max(0, 100 - ((pc.replyMix && pc.replyMix.shortAdmirationPct) ?? 50) - ((pc.replyMix && pc.replyMix.selfBuildPct) ?? 10))}%</span>
+          </div>
+          <div class="grid2" style="gap:10px;margin-bottom:8px;">
+            <label class="field" style="margin:0;"><span>Short Admiration (2-6 words, %)</span>
+              <input type="number" id="cfgMixAdmiration" min="0" max="100" value="\${(pc.replyMix && pc.replyMix.shortAdmirationPct) ?? 50}" oninput="updateReplyMixReadout()" style="width:100%;" />
+            </label>
+            <label class="field" style="margin:0;"><span>What I'm Building (Peer Share, %)</span>
+              <input type="number" id="cfgMixSelfBuild" min="0" max="100" value="\${(pc.replyMix && pc.replyMix.selfBuildPct) ?? 10}" oninput="updateReplyMixReadout()" style="width:100%;" />
+            </label>
+          </div>
+          <label class="field" style="margin:0;">
+            <span>What I'm Building (used naturally in Self-Build % bucket)</span>
+            <textarea id="cfgMixWhatBuilding" style="min-height:48px;">\${esc((pc.replyMix && pc.replyMix.whatImBuilding) || '')}</textarea>
+          </label>
+        </div>
         <label class="field">
           <span>Outbound Discovery Topics (comma-separated)</span>
           <input type="text" id="cfgTopics" value="\${esc(cfg.outboundTopics.join(', '))}" style="width:100%;" />
@@ -3971,11 +3995,24 @@ async function saveDispatchSafetyConfig() {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+function updateReplyMixReadout() {
+  const admEl = document.getElementById('cfgMixAdmiration');
+  const selfEl = document.getElementById('cfgMixSelfBuild');
+  const pill = document.getElementById('cfgMixTakePill');
+  if (!admEl || !selfEl || !pill) return;
+  const adm = Math.max(0, Math.min(100, Number(admEl.value) || 0));
+  const self = Math.max(0, Math.min(100 - adm, Number(selfEl.value) || 0));
+  pill.textContent = 'Builder Take / Question: ' + Math.max(0, 100 - adm - self) + '%';
+}
+
 async function savePromptConfig() {
   try {
     const rOv = document.getElementById('cfgReplyOverride');
     const gOv = document.getElementById('cfgGhOverride');
     const pOv = document.getElementById('cfgPbOverride');
+    const mixAdmEl = document.getElementById('cfgMixAdmiration');
+    const mixSelfEl = document.getElementById('cfgMixSelfBuild');
+    const mixBuildEl = document.getElementById('cfgMixWhatBuilding');
     await api('/api/dashboard/config/update-prompts', {
       method: 'POST',
       body: JSON.stringify({
@@ -3984,6 +4021,13 @@ async function savePromptConfig() {
         maxReplyChars: Number(document.getElementById('cfgMaxChars').value) || 165,
         allowedLanguages: document.getElementById('cfgAllowedLangs') ? document.getElementById('cfgAllowedLangs').value : 'en',
         includeProductFactsOnPersonal: document.getElementById('cfgProdPersonal').checked,
+        ...(mixAdmEl && mixSelfEl ? {
+          replyMix: {
+            shortAdmirationPct: Number(mixAdmEl.value) || 0,
+            selfBuildPct: Number(mixSelfEl.value) || 0,
+            ...(mixBuildEl ? { whatImBuilding: mixBuildEl.value } : {}),
+          },
+        } : {}),
         outboundTopics: document.getElementById('cfgTopics').value,
         ...(rOv ? { customReplyPromptOverride: rOv.value } : {}),
         ...(gOv ? { customGitHubPromptOverride: gOv.value } : {}),

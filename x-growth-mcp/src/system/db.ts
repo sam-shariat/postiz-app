@@ -76,6 +76,48 @@ export type InboundCategory =
   | 'irrelevant';
 
 export type SuggestionStyle = 'insightful' | 'opinionated' | 'conversational';
+export type ReplyMode = 'short_admiration' | 'self_build' | 'builder_take';
+
+export interface ReplyMixConfig {
+  shortAdmirationPct: number;
+  selfBuildPct: number;
+  builderTakePct: number;
+  whatImBuilding: string;
+}
+
+export const DEFAULT_REPLY_MIX: ReplyMixConfig = {
+  shortAdmirationPct: 50,
+  selfBuildPct: 10,
+  builderTakePct: 40,
+  whatImBuilding:
+    'Setova (non-custodial AI crypto portfolio & AutoBuy on Base), BaseTree (Base builder link hub), and an early-stage AI social growth tool',
+};
+
+export function normalizeReplyMix(partial?: Partial<ReplyMixConfig> | null): ReplyMixConfig {
+  const rawAdm =
+    typeof partial?.shortAdmirationPct === 'number' && Number.isFinite(partial.shortAdmirationPct)
+      ? Math.round(partial.shortAdmirationPct)
+      : DEFAULT_REPLY_MIX.shortAdmirationPct;
+  const shortAdmirationPct = Math.max(0, Math.min(100, rawAdm));
+
+  const rawSelf =
+    typeof partial?.selfBuildPct === 'number' && Number.isFinite(partial.selfBuildPct)
+      ? Math.round(partial.selfBuildPct)
+      : DEFAULT_REPLY_MIX.selfBuildPct;
+  const selfBuildPct = Math.max(0, Math.min(100 - shortAdmirationPct, rawSelf));
+  const builderTakePct = Math.max(0, 100 - shortAdmirationPct - selfBuildPct);
+  const whatImBuilding =
+    typeof partial?.whatImBuilding === 'string' && partial.whatImBuilding.trim().length > 0
+      ? partial.whatImBuilding.trim().slice(0, 400)
+      : DEFAULT_REPLY_MIX.whatImBuilding;
+
+  return {
+    shortAdmirationPct,
+    selfBuildPct,
+    builderTakePct,
+    whatImBuilding,
+  };
+}
 
 export type WarmthTier = 'stranger' | 'engaged' | 'warm' | 'mutual' | 'advocate' | 'vip';
 
@@ -271,6 +313,7 @@ export interface CustomPromptConfig {
   includeProductFactsOnPersonal: boolean;
   maxReplyChars: number;
   allowedLanguages: string[];
+  replyMix: ReplyMixConfig;
   customReplyPromptOverride: string;
   customGitHubPromptOverride: string;
   customPlaybookPromptOverride: string;
@@ -413,12 +456,13 @@ export interface GitHubPushEventRecord {
 
 export const DEFAULT_CUSTOM_PROMPT_CONFIG: CustomPromptConfig = {
   replyExtraRules:
-    'Write like a real Web3 & AI engineer texting a smart peer on X. Keep it 1 short sentence (usually 8-22 words), lowercase casual for personal account, zero semicolons, zero essay setups, zero Setova/product pitching unless explicitly asked.',
+    'Write like a warm, real indie Web3 & AI builder chatting on X. Keep ~50% of replies ultra-short 2-6 word casual admiration/reactions (e.g. "Amazing stats!", "already burning though 🔥 in a good way"), ~10% natural peer mentions of what I am building (Setova, BaseTree, or my AI social growth tool — zero sales pitch or links), and ~40% warm builder takes/questions.',
   postExtraRules:
     'Lead with a sharp concrete observation, metric, or builder lesson in under 12 words. Zero AI clichés, zero hashtags, zero links in tweet 1.',
   includeProductFactsOnPersonal: false,
   maxReplyChars: 165,
   allowedLanguages: ['en'],
+  replyMix: DEFAULT_REPLY_MIX,
   customReplyPromptOverride: '',
   customGitHubPromptOverride: '',
   customPlaybookPromptOverride: '',
@@ -449,6 +493,7 @@ export interface CampaignPostRecord {
 
 export interface ReplyOption {
   style: SuggestionStyle;
+  replyMode?: ReplyMode;
   text: string;
   charCount: number;
   auditStatus: string;
@@ -660,15 +705,15 @@ export const DEFAULT_PERSONAL_VOICE: PersistentVoiceProfile = {
   ],
   topicsToAvoid: [
     'cynical nitpicking, contrarian hot-takes for shock value, or dunking on builders',
-    'unsolicited pitching of Setova or any own product in replies',
+    'salesy pitching or dropping links in replies (casual peer mentions of what I am building ~10% of the time are fine)',
     'generic hype or wagmi/lfg bro-slang',
     'speculative price calls or financial advice',
     'fabricated revenue or user metrics',
     'politics or unrelated drama',
   ],
-  typicalLengthChars: { min: 45, max: 185 },
+  typicalLengthChars: { min: 15, max: 185 },
   vocabularyRules: [
-    'Keep replies short (usually 7-22 words, 1 tight thought)',
+    'Keep replies short (2-6 words for quick admiration/reactions, 7-18 words for builder takes/questions)',
     'No em dashes, en dashes, or semicolons',
     'Never use "It\'s not X, it\'s Y", "Stop X. Start Y.", "The real bottleneck is", "What most teams miss"',
     'No AI clichés: unlock, seamless, game-changer, elevate, leverage, deep dive, solid point, great callout',
@@ -1462,11 +1507,17 @@ export class GrowthStore {
 
   getCustomPromptConfig(): CustomPromptConfig {
     const raw = this.getSetting('custom_prompt_config');
-    return { ...DEFAULT_CUSTOM_PROMPT_CONFIG, ...safeJsonParse<Partial<CustomPromptConfig>>(raw, {}) };
+    const parsed = safeJsonParse<Partial<CustomPromptConfig>>(raw, {});
+    return {
+      ...DEFAULT_CUSTOM_PROMPT_CONFIG,
+      ...parsed,
+      replyMix: normalizeReplyMix(parsed.replyMix),
+    };
   }
 
   setCustomPromptConfig(patch: Partial<CustomPromptConfig>): CustomPromptConfig {
-    const cleanPatch = { ...patch };
+    const current = this.getCustomPromptConfig();
+    const cleanPatch: Partial<CustomPromptConfig> = { ...patch };
     if (patch.allowedLanguages !== undefined) {
       const norm = Array.from(
         new Set(
@@ -1477,7 +1528,14 @@ export class GrowthStore {
       );
       cleanPatch.allowedLanguages = norm.length > 0 ? norm : ['en'];
     }
-    const merged: CustomPromptConfig = { ...this.getCustomPromptConfig(), ...cleanPatch };
+    if (patch.replyMix !== undefined) {
+      cleanPatch.replyMix = normalizeReplyMix({ ...current.replyMix, ...patch.replyMix });
+    }
+    const merged: CustomPromptConfig = {
+      ...current,
+      ...cleanPatch,
+      replyMix: normalizeReplyMix(cleanPatch.replyMix ?? current.replyMix),
+    };
     this.setSetting('custom_prompt_config', JSON.stringify(merged));
     return merged;
   }

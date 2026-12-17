@@ -145,11 +145,14 @@ export function gradeReplyGroxStyle(params: {
   parentPostText?: string | null;
   priorTurns?: ConversationTurnRecord[];
   specificity?: ReplySpecificityResult;
+  allowShortAdmiration?: boolean;
 }): GroxGradeResult {
   const cleaned = sanitizeDraftText(params.replyText);
   const spec =
     params.specificity ??
-    validateReplySpecificity(cleaned, params.postText, params.parentPostText);
+    validateReplySpecificity(cleaned, params.postText, params.parentPostText, {
+      allowShortAdmiration: params.allowShortAdmiration,
+    });
 
   if (!spec.ok) {
     return {
@@ -160,6 +163,23 @@ export function gradeReplyGroxStyle(params: {
   }
 
   const audit = auditXDraft(cleaned, 'standard');
+  const wordCount = cleaned.split(/\s+/).filter(Boolean).length;
+  const cleanReplyVoice =
+    audit.status !== 'FAIL' &&
+    audit.aiTellCount === 0 &&
+    audit.emDashCount === 0 &&
+    !audit.hasExternalLink;
+
+  if (params.allowShortAdmiration && wordCount >= 2 && wordCount <= 10 && cleaned.length <= 85) {
+    return {
+      score: cleanReplyVoice ? 3 : 2,
+      reason: cleanReplyVoice
+        ? 'Grox 3/3 (crisp X-native short admiration/reaction)'
+        : 'Grox 2/3 (short admiration/reaction with minor style warning)',
+      overlapTerms: spec.overlapTerms,
+    };
+  }
+
   const hasQuestion = cleaned.includes('?');
   const hasMechanism = CONCRETE_MECHANISM_PATTERN.test(cleaned);
   const hasNumberOrMetric = /\b\d+(?:\.\d+)?(?:%|x|k|m|b|h|m|s|\/\d+)?\b/i.test(cleaned);
@@ -179,11 +199,6 @@ export function gradeReplyGroxStyle(params: {
   const strongGrounding =
     spec.overlapTerms.length >= 2 || (hasMultiTurnContext && spec.overlapTerms.length >= 1);
   const substantiveAngle = hasMechanism || hasQuestion || hasNumberOrMetric;
-  const cleanReplyVoice =
-    audit.status !== 'FAIL' &&
-    audit.aiTellCount === 0 &&
-    audit.emDashCount === 0 &&
-    !audit.hasExternalLink;
   if (strongGrounding && substantiveAngle && hasCleanLength && cleanReplyVoice) {
     return {
       score: 3,

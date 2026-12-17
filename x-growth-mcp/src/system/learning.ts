@@ -82,6 +82,20 @@ export const REGENERATE_PRESETS: RegeneratePresetDefinition[] = [
     surfaces: ['github', 'playbook'],
     directive: 'Write like a raw, honest founder shipping log — concrete facts, zero buzzwords, zero exclamation marks.',
   },
+  {
+    key: 'short_admiration',
+    label: '2-5 word admiration',
+    surfaces: ['reply'],
+    directive:
+      'Keep the primary reply ultra-short (2-6 words) as casual, warm human admiration/reaction — no forced opinion or technical essay (e.g. "Amazing stats!", "already burning though 🔥 in a good way", "social growth without too much time spending"). Zero AI clichés.',
+  },
+  {
+    key: 'mention_my_build',
+    label: "Mention what I'm building",
+    surfaces: ['reply'],
+    directive:
+      'Casually mention what Sam is building (Setova, BaseTree, or an early-stage AI social growth tool) as authentic peer-builder reciprocity connecting to the post. Zero sales pitch, zero links, zero CTAs.',
+  },
 ];
 
 export const REGENERATE_PRESET_MAP = new Map<string, RegeneratePresetDefinition>(

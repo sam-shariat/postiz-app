@@ -143,6 +143,7 @@ import {
   purgeNonAllowedLanguageConversations,
   scanInboundInteractions,
   scoreOutboundCandidate,
+  selectReplyModeForPost,
   validateReplySpecificity,
 } from './engagement.js';
 import { PostizClient } from './postiz.js';
@@ -4638,6 +4639,142 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
         unarchived.map((c) => c.id).sort(),
         [freshConv.id, queuedOldConv.id].sort(),
       );
+    } finally {
+      store.close();
+    }
+  });
+
+  it('routes personal replies with 50/10/40 mix (short admiration, what-I-am-building, builder take) while rejecting generic AI slop', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const counts = { short_admiration: 0, self_build: 0, builder_take: 0 };
+      for (let i = 0; i < 1000; i += 1) {
+        const mode = selectReplyModeForPost({
+          tweetId: `21335${String(i).padStart(6, '0')}`,
+          accountType: 'personal',
+        });
+        counts[mode] += 1;
+      }
+      assert.ok(counts.short_admiration >= 440 && counts.short_admiration <= 560, `unexpected short_admiration count: ${counts.short_admiration}`);
+      assert.ok(counts.self_build >= 60 && counts.self_build <= 150, `unexpected self_build count: ${counts.self_build}`);
+      assert.ok(counts.builder_take >= 340 && counts.builder_take <= 460, `unexpected builder_take count: ${counts.builder_take}`);
+
+      assert.equal(
+        selectReplyModeForPost({ tweetId: '2133522292168962373', accountType: 'brand' }),
+        'builder_take',
+      );
+      assert.equal(
+        selectReplyModeForPost({
+          tweetId: '2133522292168962373',
+          accountType: 'personal',
+          inboundCategory: 'support_request',
+        }),
+        'builder_take',
+      );
+      assert.equal(
+        selectReplyModeForPost({
+          tweetId: '2133522292168962373',
+          accountType: 'personal',
+          steering: { presets: ['short_admiration'] },
+        }),
+        'short_admiration',
+      );
+      assert.equal(
+        selectReplyModeForPost({
+          tweetId: '2133522292168962373',
+          accountType: 'personal',
+          steering: { presets: ['mention_my_build'] },
+        }),
+        'self_build',
+      );
+
+      const postText = 'Just crossed 120k daily onchain transactions on Base in month two with sub-second confirmation UX.';
+      for (const sample of [
+        'already burning though 🔥 in a good way',
+        'social growth without too much time spending',
+        'Amazing stats!',
+      ]) {
+        const spec = validateReplySpecificity(sample, postText, null, { allowShortAdmiration: true });
+        assert.equal(spec.ok, true, `expected short admiration "${sample}" to pass: ${spec.reasons.join('; ')}`);
+        const grade = gradeReplyGroxStyle({
+          replyText: sample,
+          postText,
+          allowShortAdmiration: true,
+        });
+        assert.equal(grade.score, 3, `expected "${sample}" to score Grox 3/3, got ${grade.score} (${grade.reason})`);
+      }
+
+      for (const slop of ['Great point! 100% agree', 'Totally agree!', 'Love seeing this', 'gm', 'fire']) {
+        const bad = validateReplySpecificity(slop, postText, null, { allowShortAdmiration: true });
+        assert.equal(bad.ok, false, `expected AI/filler slop "${slop}" to still be rejected`);
+      }
+
+      const personal = store.getAccountByHandle('samywalters')!;
+      const arg = extractPostArgument(postText);
+
+      const admPrompt = buildReplyGenerationPrompt({
+        tweet: { authorHandle: 'degen_builder', text: postText },
+        account: personal,
+        arg,
+        store,
+        replyMode: 'short_admiration',
+      });
+      assert.ok(admPrompt.includes('SHORT ADMIRATION'));
+      assert.ok(admPrompt.includes('Amazing stats!'));
+      assert.ok(admPrompt.includes('already burning though 🔥 in a good way'));
+
+      const selfBuildPrompt = buildReplyGenerationPrompt({
+        tweet: { authorHandle: 'degen_builder', text: postText },
+        account: personal,
+        arg,
+        store,
+        replyMode: 'self_build',
+      });
+      assert.ok(selfBuildPrompt.includes('SELF-BUILD PEER MENTION'));
+      assert.ok(selfBuildPrompt.includes('NO PRODUCT PITCHING'));
+      assert.ok(selfBuildPrompt.includes('BaseTree'));
+      assert.ok(!selfBuildPrompt.includes('ZeroDev Kernel'));
+
+      let calls = 0;
+      const generated = await generateThreeReplyOptions({
+        tweet: makeTweet({
+          id: '2133570411837210896',
+          authorHandle: 'DegenOnBase_',
+          text: postText,
+        }),
+        account: personal,
+        topic: 'Builders & founders',
+        store,
+        replyMode: 'short_admiration',
+        geminiApiKey: 'mock-key',
+        geminiJson: async <T>() => {
+          calls += 1;
+          return {
+            options: [
+              { style: 'insightful', text: 'Amazing stats!' },
+              { style: 'opinionated', text: 'month two scaling cleanly 🔥' },
+              { style: 'conversational', text: 'what drove the biggest jump in daily Base transactions?' },
+            ],
+          } as T;
+        },
+      });
+      assert.equal(calls, 1);
+      assert.equal(generated[0]?.text, 'Amazing stats!');
+      assert.equal(generated[0]?.replyMode, 'short_admiration');
+      assert.equal(generated[0]?.groxScore, 3);
+
+      const savedCfg = store.setCustomPromptConfig({
+        replyMix: {
+          shortAdmirationPct: 60,
+          selfBuildPct: 15,
+          builderTakePct: 25,
+          whatImBuilding: 'Setova + BaseTree',
+        },
+      });
+      assert.equal(savedCfg.replyMix.shortAdmirationPct, 60);
+      assert.equal(savedCfg.replyMix.selfBuildPct, 15);
+      assert.equal(savedCfg.replyMix.builderTakePct, 25);
+      assert.equal(store.getCustomPromptConfig().replyMix.whatImBuilding, 'Setova + BaseTree');
     } finally {
       store.close();
     }

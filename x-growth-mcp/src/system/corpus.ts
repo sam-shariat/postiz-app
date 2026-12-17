@@ -131,8 +131,8 @@ export function resolveVoiceStyleSettings(
   partial?: Partial<VoiceStyleSettings> | null,
 ): VoiceStyleSettings {
   const isPersonal = accountType === 'personal';
-  const minW = Math.max(3, Math.min(40, Math.round(partial?.targetReplyWords?.min ?? (isPersonal ? 6 : 10))));
-  const maxW = Math.max(minW + 2, Math.min(60, Math.round(partial?.targetReplyWords?.max ?? (isPersonal ? 20 : 28))));
+  const minW = Math.max(2, Math.min(40, Math.round(partial?.targetReplyWords?.min ?? (isPersonal ? 2 : 10))));
+  const maxW = Math.max(minW + 2, Math.min(60, Math.round(partial?.targetReplyWords?.max ?? (isPersonal ? 18 : 28))));
   const validPosture: VoiceReplyPosture =
     partial?.replyPosture === 'product_educator' ||
     partial?.replyPosture === 'contrarian_analyst' ||
@@ -158,9 +158,13 @@ export function resolveVoiceStyleSettings(
           : 'keep',
     allowHashtags: Boolean(partial?.allowHashtags ?? false),
     allowEmojis:
-      partial?.allowEmojis === 'sparingly' || partial?.allowEmojis === 'moderate'
+      partial?.allowEmojis === 'sparingly' ||
+      partial?.allowEmojis === 'moderate' ||
+      partial?.allowEmojis === 'none'
         ? partial.allowEmojis
-        : 'none',
+        : isPersonal
+          ? 'sparingly'
+          : 'none',
     customVoiceNotes: typeof partial?.customVoiceNotes === 'string' ? partial.customVoiceNotes.trim() : '',
   };
 }

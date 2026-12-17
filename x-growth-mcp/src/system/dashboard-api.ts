@@ -1240,6 +1240,22 @@ export async function handleDashboardApiRequest(params: {
       if (typeof body.customPlaybookPromptOverride === 'string') {
         promptPatch.customPlaybookPromptOverride = body.customPlaybookPromptOverride;
       }
+      if (body.replyMix && typeof body.replyMix === 'object') {
+        const rm = body.replyMix as Record<string, unknown>;
+        const mixPatch: Record<string, unknown> = {};
+        if (typeof rm.shortAdmirationPct === 'number' && Number.isFinite(rm.shortAdmirationPct)) {
+          mixPatch.shortAdmirationPct = rm.shortAdmirationPct;
+        }
+        if (typeof rm.selfBuildPct === 'number' && Number.isFinite(rm.selfBuildPct)) {
+          mixPatch.selfBuildPct = rm.selfBuildPct;
+        }
+        if (typeof rm.whatImBuilding === 'string') {
+          mixPatch.whatImBuilding = rm.whatImBuilding;
+        }
+        if (Object.keys(mixPatch).length > 0) {
+          promptPatch.replyMix = mixPatch;
+        }
+      }
       const promptConfig = store.setCustomPromptConfig(promptPatch);
 
       let outboundTopics = store.getOutboundTopics() ?? [...DEFAULT_OUTBOUND_TOPICS];

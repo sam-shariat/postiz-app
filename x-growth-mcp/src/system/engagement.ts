@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   buildDynamicDebatesQuery,
   buildReplyRadarQuery,
@@ -13,18 +14,23 @@ import {
   fetchLinkedContext,
   type LinkedPageContext,
 } from './context-reader.js';
-import type {
-  ConversationRecord,
-  ConversationTurnRecord,
-  GrowthStore,
-  InboundCategory,
-  InboundRelevanceClass,
-  PersonRecord,
-  RankingWeights,
-  ReplyOption,
-  SocialAccountRecord,
-  SuggestionStyle,
-  ThreadPeerRepliesRecord,
+import {
+  DEFAULT_REPLY_MIX,
+  normalizeReplyMix,
+  type AccountType,
+  type ConversationRecord,
+  type ConversationTurnRecord,
+  type GrowthStore,
+  type InboundCategory,
+  type InboundRelevanceClass,
+  type PersonRecord,
+  type RankingWeights,
+  type ReplyMixConfig,
+  type ReplyMode,
+  type ReplyOption,
+  type SocialAccountRecord,
+  type SuggestionStyle,
+  type ThreadPeerRepliesRecord,
 } from './db.js';
 import {
   fetchThreadPeerRepliesViaBrowser,
@@ -499,19 +505,63 @@ export function extractPostArgument(
   };
 }
 
+const SHORT_REACTION_LOW_EFFORT_PATTERN =
+  /^(?:gm|gn|lfg|wagmi|nice|cool|fire|based|yes|yep|this|facts|wow|amazing|awesome|great|love it|so good|super cool|dope|sick)[.!?\s🔥🚀💯🙌👏]*$/i;
+
+/**
+ * Deterministically selects a reply mode for a post based on the configured mix percentages
+ * (default 50% short admiration / 10% casual what-I'm-building mention / 40% builder take).
+ * Brand accounts and support/criticism inbound threads always stay in `builder_take`.
+ */
+export function selectReplyModeForPost(params: {
+  tweetId: string;
+  accountType: AccountType;
+  inboundCategory?: InboundCategory | null;
+  replyMix?: Partial<ReplyMixConfig> | null;
+  steering?: RegenerationSteeringInput | null;
+}): ReplyMode {
+  if (params.accountType !== 'personal') return 'builder_take';
+  if (params.inboundCategory === 'support_request' || params.inboundCategory === 'criticism') {
+    return 'builder_take';
+  }
+  const presets = new Set((params.steering?.presets ?? []).map((p) => String(p).trim()));
+  if (presets.has('short_admiration')) return 'short_admiration';
+  if (presets.has('mention_my_build')) return 'self_build';
+  if (presets.has('more_technical') || presets.has('sharp_question')) return 'builder_take';
+
+  const mix = normalizeReplyMix(params.replyMix);
+  const bucket =
+    crypto.createHash('sha256').update(String(params.tweetId || '0')).digest().readUInt16BE(0) % 100;
+  if (bucket < mix.shortAdmirationPct) return 'short_admiration';
+  if (bucket < mix.shortAdmirationPct + mix.selfBuildPct) return 'self_build';
+  return 'builder_take';
+}
+
 /**
  * Rejects generic, paste-anywhere replies that could be dropped under almost any tweet.
- * Enforces concrete lexical grounding in the target post's argument/entities plus audit rules.
+ * Enforces concrete lexical grounding in the target post's argument/entities plus audit rules,
+ * while optionally allowing crisp 2-10 word X-native admiration/reaction replies.
  */
 export function validateReplySpecificity(
   replyText: string,
   postText: string,
   parentPostText?: string | null,
+  opts?: { allowShortAdmiration?: boolean },
 ): ReplySpecificityResult {
   const cleaned = sanitizeDraftText(replyText);
   const reasons: string[] = [];
+  const wordCount = cleaned ? cleaned.split(/\s+/).filter(Boolean).length : 0;
+  const allowShortAdmiration = Boolean(opts?.allowShortAdmiration);
+  const isCrispShortAdmiration =
+    allowShortAdmiration && wordCount >= 2 && wordCount <= 10 && cleaned.length <= 85;
 
-  if (!cleaned || cleaned.length < 14) {
+  if (allowShortAdmiration) {
+    if (!cleaned || cleaned.length < 6 || wordCount < 2) {
+      reasons.push('reply is too short (need at least 2 words / 6 chars)');
+    } else if (SHORT_REACTION_LOW_EFFORT_PATTERN.test(cleaned)) {
+      reasons.push('matches ultra-generic 1-word/hype filler reaction');
+    }
+  } else if (!cleaned || cleaned.length < 14) {
     reasons.push('reply is too short to add substance');
   }
   if (cleaned.length > 220) {
@@ -561,7 +611,7 @@ export function validateReplySpecificity(
     }
   }
 
-  if (arg.contentTerms.length > 0 && overlapTerms.length === 0) {
+  if (arg.contentTerms.length > 0 && overlapTerms.length === 0 && !isCrispShortAdmiration) {
     reasons.push(
       `no concrete grounding in the post's specific argument (expected reference to terms like: ${arg.contentTerms.slice(0, 4).join(', ')})`,
     );
@@ -578,6 +628,7 @@ function buildArgumentGroundedFallbackOptions(
   tweet: XTweet,
   account: SocialAccountRecord,
   arg: PostArgument,
+  replyMode: ReplyMode = 'builder_take',
 ): ReplyOption[] {
   const isPersonal = account.accountType === 'personal';
   const primaryEntity = arg.entities[0] ?? arg.contentTerms[0] ?? 'this flow';
@@ -586,7 +637,34 @@ function buildArgumentGroundedFallbackOptions(
 
   let rawOptions: Array<{ style: SuggestionStyle; text: string }>;
 
-  if (arg.comparison) {
+  if (isPersonal && replyMode === 'short_admiration') {
+    const hasNumericMetric = arg.entities.some((e) => /\d/.test(e));
+    const reactionLead = hasNumericMetric
+      ? `Amazing stats on ${primaryEntity}!`
+      : arg.stance === 'shipping'
+        ? `super clean ${primaryEntity} launch 🔥`
+        : `love how clean ${primaryEntity} looks 🔥`;
+    rawOptions = [
+      { style: 'insightful', text: reactionLead },
+      { style: 'opinionated', text: `${primaryEntity} without too much setup friction 🔥` },
+      { style: 'conversational', text: `how fast did ${primaryEntity} come together for you?` },
+    ];
+  } else if (isPersonal && replyMode === 'self_build') {
+    rawOptions = [
+      {
+        style: 'insightful',
+        text: `building around ${primaryEntity} on Base right now too, keeping the user flow super light changes everything`,
+      },
+      {
+        style: 'opinionated',
+        text: `${primaryEntity} clicks way faster once users do not have to think about the setup plumbing`,
+      },
+      {
+        style: 'conversational',
+        text: `how are you wiring ${primaryEntity} here? been exploring something similar on Setova and BaseTree`,
+      },
+    ];
+  } else if (arg.comparison) {
     const [a, b] = arg.comparison;
     rawOptions = isPersonal
       ? [
@@ -714,6 +792,7 @@ function buildArgumentGroundedFallbackOptions(
     const audit = auditXDraft(cleaned, 'standard');
     return {
       style: o.style,
+      replyMode,
       text: cleaned,
       charCount: audit.charCount,
       auditStatus: audit.status,
@@ -735,12 +814,15 @@ export function buildReplyGenerationPrompt(params: {
   retryFeedback?: string;
   steering?: RegenerationSteeringInput | null;
   gbrainMemoryBlock?: string;
+  replyMode?: ReplyMode;
 }): string {
   const vp = params.account.voiceProfile;
   const styleCfg = resolveVoiceStyleSettings(params.account.accountType, vp.styleSettings);
   const isPersonal = params.account.accountType === 'personal';
   const isSupport = params.inboundCategory === 'support_request';
   const customCfg = params.store?.getCustomPromptConfig();
+  const replyMix = customCfg?.replyMix ?? DEFAULT_REPLY_MIX;
+  const replyMode: ReplyMode = isPersonal ? (params.replyMode ?? 'builder_take') : 'builder_take';
   const maxReplyChars = Math.min(240, Math.max(80, customCfg?.maxReplyChars ?? 165));
   const combinedText = `${params.tweet.text} ${params.parentPostText ?? ''}`.toLowerCase();
   const postExplicitlyMentionsSetova = combinedText.includes('setova');
@@ -790,10 +872,28 @@ export function buildReplyGenerationPrompt(params: {
 
   const productBlock = includeProductFacts
     ? `- Verified product facts (ONLY reference if relevant; NEVER invent capabilities or metrics):\n${vp.productKnowledge.map((f) => `  - ${f}`).join('\n')}`
-    : `- NO PRODUCT PITCHING: Do NOT mention Setova or pitch any product. Respond purely as an authentic Web3 & AI builder engaging with the idea.`;
+    : `- NO PRODUCT PITCHING: Never write a sales pitch, promo CTA, or drop links in replies${replyMode === 'self_build' ? ' (only a casual 1-phrase peer mention of what you are building in Self-Build mode below is welcome).' : '. Respond purely as an authentic Web3 & AI builder engaging with the idea.'}`;
 
   const extraRulesBlock = customCfg?.replyExtraRules?.trim()
     ? `\nCUSTOM BUILDER RULES:\n${customCfg.replyExtraRules.trim()}\n`
+    : '';
+
+  const replyModeBlock = isPersonal
+    ? replyMode === 'short_admiration'
+      ? `\nREPLY MODE & CALIBRATION (SHORT ADMIRATION / CASUAL REACTION — ${replyMix.shortAdmirationPct}% MIX BUCKET):
+- THIS POST IS IN SHORT ADMIRATION MODE: Do NOT force an opinion, critique, or technical take. Give a crisp, warm, human 2-6 word reaction tailored to the specific post!
+- REAL @samywalters EXAMPLES (match this natural brevity, rhythm, and human reaction):
+  • "already burning though 🔥 in a good way" (reacting to fast usage / burn)
+  • "social growth without too much time spending" (reacting to a builder workflow / goal)
+  • "Amazing stats!" (reacting to impressive metrics / traction)
+- Emoji policy: ${styleCfg.allowEmojis !== 'none' ? '0-1 natural emoji like 🔥 is welcome when it feels genuinely human.' : 'Zero emojis; clean text only.'}
+- Still FORBIDDEN: robotic AI praise ("Great point!", "100% agree", "Totally agree", "Love seeing this", "Solid breakdown", "Important reminder"). Make the short reaction feel written by a real human friend reacting to THAT specific post.\n`
+      : replyMode === 'self_build'
+        ? `\nREPLY MODE & CALIBRATION (WHAT I'M BUILDING PEER SHARE — ${replyMix.selfBuildPct}% MIX BUCKET):
+- THIS POST IS IN SELF-BUILD PEER MENTION MODE: Alongside engaging naturally with their post, casually mention in first person what you are building right now (${replyMix.whatImBuilding}).
+- Pick whichever of your active projects relates most naturally to their post. Frame it as warm peer-builder reciprocity ("also building...", "noticed the same thing building...", "working on X right now too...").
+- ZERO sales pitch, ZERO promo hype, ZERO links, ZERO CTAs — just a real builder sharing what they are working on.\n`
+        : ''
     : '';
 
   const playbooksBlock = params.store
@@ -844,6 +944,27 @@ export function buildReplyGenerationPrompt(params: {
     );
   }
 
+  const lengthRuleLine =
+    replyMode === 'short_admiration'
+      ? `- Keep option 1 ("insightful") and option 2 ("opinionated") ultra-short (2-7 words, crisp human reaction, no essay!), strictly <= ${maxReplyChars} characters.`
+      : `- Keep each reply short and punchy (ideally ${styleCfg.targetReplyWords.min}-${styleCfg.targetReplyWords.max} words, strictly <= ${maxReplyChars} characters, 1 sentence).`;
+
+  const optionsSpecBlock =
+    replyMode === 'short_admiration'
+      ? `Generate 3 distinct X-native growth suggestions (Option 1 is PRIMARY for Short Admiration Mode):
+1. "insightful": PRIMARY — 2-6 word casual, warm human admiration or punchy reaction tailored to this exact post (e.g. "Amazing stats!", "already burning though 🔥 in a good way", "social growth without too much time spending"). Do NOT force an opinion or technical take.
+2. "opinionated": 3-8 word alternative casual human reaction from a slightly different angle (still punchy, natural, zero AI clichés).
+3. "conversational": a brief, warm 1-line follow-up question in case Sam wants a slightly longer reply.`
+      : replyMode === 'self_build'
+        ? `Generate 3 distinct X-native growth suggestions (Option 1 is PRIMARY for Self-Build Peer Mention Mode):
+1. "insightful": PRIMARY — responds directly to their post AND naturally mentions in first person what Sam is building (${replyMix.whatImBuilding}) as peer-builder reciprocity (zero sales pitch, zero links).
+2. "opinionated": a short, upbeat builder perspective connecting their point to a real lesson from what Sam is building.
+3. "conversational": a warm peer-builder question about their post while lightly mentioning what Sam is exploring/building.`
+        : `Generate 3 distinct X-native growth suggestions:
+1. "conversational": one warm, genuinely curious engineer-to-engineer question about how they built it or what they're unlocking next.
+2. "insightful": one optimistic, concrete technical observation highlighting why a mechanism, infra choice, or UX detail works cleanly.
+3. "opinionated": ${isPersonal ? 'one upbeat, forward-looking technical builder take ("this makes X way cleaner for...", "the underrated upside here is...") — constructive and energized, NEVER critical or contrarian.' : 'one crisp, forward-looking trade-off or builder perspective — constructive and engaging, never snarky or dismissive.'}`;
+
   return `${steeringPrefix}You are drafting 3 distinct, natural X replies for @${params.account.handle} (${params.account.accountType} account).
 
 ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
@@ -854,7 +975,7 @@ ACCOUNT VOICE PROFILE (NEVER mix personal and brand styles):
 ${productBlock}
 
 ${corpus.promptGuidelines}
-${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${params.gbrainMemoryBlock ? `\n${params.gbrainMemoryBlock}\n` : ''}${peerRepliesBlock ? `\n${peerRepliesBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${crmBlock}${threadBlock}${linkedBlock}
+${voiceRagBlock ? `\n${voiceRagBlock}\n` : ''}${learningBlock ? `\n${learningBlock}\n` : ''}${params.gbrainMemoryBlock ? `\n${params.gbrainMemoryBlock}\n` : ''}${peerRepliesBlock ? `\n${peerRepliesBlock}\n` : ''}${playbooksBlock ? `\n${playbooksBlock}\n` : ''}${extraRulesBlock}${replyModeBlock}${crmBlock}${threadBlock}${linkedBlock}
 ${params.parentPostText ? `ORIGINAL POST CONTEXT:\n"${params.parentPostText}"\n` : ''}
 TARGET POST BY @${params.tweet.authorHandle}:
 "${params.tweet.text}"
@@ -870,17 +991,14 @@ STRICT X-NATIVE HUMAN QUALITY & GROWTH ENGAGEMENT TEST (MANDATORY — must score
 - GOAL: Earn genuine author reply-backs (+75 Phoenix weight), mutual follows, and builder goodwill while keeping @${params.account.handle}'s authentic technical builder voice.
 - ${isPersonal ? 'OPTIMISTIC TECHNICAL BUILDER TONE (CRITICAL FOR @' + params.account.handle + '): Be optimistic, curious, energized, and technically sharp. Less critical and less opinionated — build on what is working or exciting about their engineering/product instead of poking holes, being contrarian, or lecturing. Even when discussing hard engineering constraints, frame them around what is cool to solve.' : 'CONSTRUCTIVE PEER TONE (CRITICAL): Act like a sharp, friendly fellow founder/engineer. Build on their insight, add helpful nuance, or ask a curious question.'}
 - NEVER condescend, mock someone's launch ("just another app", "redundant bloat", "wild"), trash ecosystems like Base, or default to cynical "looks great until [failure]" put-downs unless the post itself explicitly asks for critical risk analysis.
-- Zero empty flattery ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats. Instead show genuine enthusiasm through sharp technical specificity.
-- Respond directly to ONE specific detail, claim, number, or question in the target post.
-- Keep each reply short and punchy (ideally ${styleCfg.targetReplyWords.min}-${styleCfg.targetReplyWords.max} words, strictly <= ${maxReplyChars} characters, 1 sentence).
+- Zero empty flattery ("great point", "100% agree", "solid point on", "your callout on"), zero dead closers ("Thoughts?", "Agree?"), zero fabricated stats. Instead show genuine enthusiasm through sharp specificity or warm human brevity.
+- Respond directly to ONE specific detail, claim, number, or moment in the target post.
+${lengthRuleLine}
 - Sound like a real Web3/AI builder on X, NOT an AI assistant or LinkedIn commentator.
 - Zero em dashes, zero semicolons, ${styleCfg.allowHashtags ? 'max 1 relevant hashtag if truly natural' : 'zero hashtags'}, zero links.
 ${params.retryFeedback ? `\nPREVIOUS ATTEMPT REJECTED — FIX THESE ISSUES:\n${params.retryFeedback}\n` : ''}
 
-Generate 3 distinct X-native growth suggestions:
-1. "conversational": one warm, genuinely curious engineer-to-engineer question about how they built it or what they're unlocking next.
-2. "insightful": one optimistic, concrete technical observation highlighting why a mechanism, infra choice, or UX detail works cleanly.
-3. "opinionated": ${isPersonal ? 'one upbeat, forward-looking technical builder take ("this makes X way cleaner for...", "the underrated upside here is...") — constructive and energized, NEVER critical or contrarian.' : 'one crisp, forward-looking trade-off or builder perspective — constructive and engaging, never snarky or dismissive.'}
+${optionsSpecBlock}
 
 Return STRICT JSON:
 {
@@ -905,6 +1023,7 @@ export async function generateThreeReplyOptions(params: {
   threadPeerReplies?: ThreadPeerRepliesRecord | null;
   store?: GrowthStore;
   steering?: RegenerationSteeringInput | null;
+  replyMode?: ReplyMode;
   geminiApiKey?: string;
   openRouterApiKey?: string;
   draftModel?: string;
@@ -918,24 +1037,43 @@ export async function generateThreeReplyOptions(params: {
     .join('\n') || null;
   const arg = extractPostArgument(params.tweet.text, combinedParentContext);
   const priorTurns = params.threadHistory ?? [];
+  const customCfg = params.store?.getCustomPromptConfig();
+  const resolvedReplyMode: ReplyMode =
+    params.replyMode ??
+    (params.store || hasRegenerationSteering(params.steering)
+      ? selectReplyModeForPost({
+          tweetId: params.tweet.id,
+          accountType: params.account.accountType,
+          inboundCategory: params.inboundCategory,
+          replyMix: customCfg?.replyMix,
+          steering: params.steering,
+        })
+      : 'builder_take');
+  const isAdmirationMode = resolvedReplyMode === 'short_admiration';
 
-  const attachGroxGrade = (opt: ReplyOption): ReplyOption => {
+  const attachGroxGrade = (opt: ReplyOption, idx: number): ReplyOption => {
+    const allowShortAdmiration = isAdmirationMode && idx < 2;
     const grade = gradeReplyGroxStyle({
       replyText: opt.text,
       postText: params.tweet.text,
       parentPostText: combinedParentContext,
       priorTurns,
+      allowShortAdmiration,
     });
     return {
       ...opt,
+      replyMode: resolvedReplyMode,
       groxScore: grade.score,
       groxReason: grade.reason,
     };
   };
 
-  const fallbackOptions = buildArgumentGroundedFallbackOptions(params.tweet, params.account, arg).map(
-    attachGroxGrade,
-  );
+  const fallbackOptions = buildArgumentGroundedFallbackOptions(
+    params.tweet,
+    params.account,
+    arg,
+    resolvedReplyMode,
+  ).map(attachGroxGrade);
   const apiKey = params.geminiApiKey?.trim() ?? '';
   const openRouterKey = (params.openRouterApiKey ?? process.env.OPENROUTER_API_KEY ?? '').trim();
   if (!apiKey && !openRouterKey) {
@@ -968,6 +1106,7 @@ export async function generateThreeReplyOptions(params: {
       retryFeedback,
       steering: params.steering,
       gbrainMemoryBlock,
+      replyMode: resolvedReplyMode,
     });
 
   const styles: SuggestionStyle[] = ['insightful', 'opinionated', 'conversational'];
@@ -983,7 +1122,10 @@ export async function generateThreeReplyOptions(params: {
         rejections.push(`${style}: empty text`);
         return;
       }
-      const spec = validateReplySpecificity(text, params.tweet.text, combinedParentContext);
+      const allowShortAdmiration = isAdmirationMode && (style === 'insightful' || style === 'opinionated');
+      const spec = validateReplySpecificity(text, params.tweet.text, combinedParentContext, {
+        allowShortAdmiration,
+      });
       const echo = checkPeerReplyEcho(text, params.threadPeerReplies?.peerReplies);
       if (echo.isEcho) {
         rejections.push(
@@ -997,6 +1139,7 @@ export async function generateThreeReplyOptions(params: {
         parentPostText: combinedParentContext,
         priorTurns,
         specificity: spec,
+        allowShortAdmiration,
       });
       const userSteered = hasRegenerationSteering(params.steering);
       if ((!userSteered && (!spec.ok || grade.score < 2)) || (userSteered && grade.score < 1)) {
@@ -1006,6 +1149,7 @@ export async function generateThreeReplyOptions(params: {
       const audit = auditXDraft(text, 'standard');
       accepted.set(style, {
         style,
+        replyMode: resolvedReplyMode,
         text,
         charCount: audit.charCount,
         auditStatus: audit.status,

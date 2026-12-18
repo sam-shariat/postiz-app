@@ -100,10 +100,13 @@ export async function runOutboundSchedulerTick(
   deps: GrowthSchedulerDeps,
   options?: { accountHandle?: string; maxOpenQueue?: number; targetAddCount?: number },
 ): Promise<{ scanned: boolean; alertsSent: number; added: number; queueTotalPending: number }> {
+  const now = deps.now?.() ?? new Date();
+  deps.store.archiveExpiredOutboundConversations(24, now);
   const maxOpen = options?.maxOpenQueue ?? 80;
   const currentOpen = deps.store.listConversations({
     conversationType: 'outbound',
     status: ['new', 'saved', 'remind_later'],
+    excludeArchived: true,
     limit: 200,
   }).length;
 
@@ -119,7 +122,7 @@ export async function runOutboundSchedulerTick(
     useGemini: Boolean(deps.getGeminiApiKey().trim()),
     geminiApiKey: deps.getGeminiApiKey(),
     geminiJson: deps.geminiJson,
-    now: deps.now?.() ?? new Date(),
+    now,
   });
 
   let alertsSent = 0;

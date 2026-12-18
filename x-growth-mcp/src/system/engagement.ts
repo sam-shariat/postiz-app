@@ -1441,6 +1441,7 @@ export async function discoverOutboundOpportunities(params: {
   const queueTotalPending = params.store.listConversations({
     conversationType: 'outbound',
     status: ['new', 'saved', 'remind_later'],
+    excludeArchived: true,
     limit: 200,
   }).length;
 

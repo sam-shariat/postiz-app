@@ -373,8 +373,8 @@ if (isDirectRun) {
       }
     }
     if (process.env.X_GROWTH_AUTO_SCHEDULER === '1' && deps.store && deps.provider) {
-      const inboundMin = Number(process.env.INBOUND_SCAN_INTERVAL_MINUTES ?? 30);
-      const outboundHrs = Number(process.env.OUTBOUND_DISCOVER_INTERVAL_HOURS ?? 6);
+      const inboundMin = Number(process.env.INBOUND_SCAN_INTERVAL_MINUTES ?? 15);
+      const outboundHrs = Number(process.env.OUTBOUND_DISCOVER_INTERVAL_HOURS ?? 2);
       void startGrowthSchedulerWithRedis(
         {
           store: deps.store,
@@ -385,8 +385,8 @@ if (isDirectRun) {
           getGeminiApiKey: deps.getGeminiApiKey ?? (() => ''),
         },
         {
-          inboundIntervalMinutes: Number.isFinite(inboundMin) ? inboundMin : 30,
-          outboundIntervalHours: Number.isFinite(outboundHrs) ? outboundHrs : 6,
+          inboundIntervalMinutes: Number.isFinite(inboundMin) ? inboundMin : 15,
+          outboundIntervalHours: Number.isFinite(outboundHrs) ? outboundHrs : 2,
           redisUrl: process.env.REDIS_URL?.trim() || undefined,
           weeklyDigestCron: process.env.WEEKLY_TUNING_CRON?.trim() || '0 9 * * 0',
         },

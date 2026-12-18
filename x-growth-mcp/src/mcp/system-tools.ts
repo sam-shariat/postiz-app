@@ -119,6 +119,21 @@ function ok(markdown: string, data: Record<string, unknown>) {
   };
 }
 
+function resolveMcpSourceTag(server: McpServer, clientModel?: string): string {
+  const rawClient = (
+    clientModel?.trim() ||
+    (typeof server.server?.getClientVersion === 'function'
+      ? server.server.getClientVersion()?.name?.trim()
+      : '') ||
+    ''
+  )
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return rawClient ? `mcp:${rawClient}` : 'mcp';
+}
+
 function fail(message: string) {
   return {
     isError: true as const,
@@ -695,10 +710,12 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           .optional()
           .describe('Scan existing human peer replies via VM browser to match thread vibe without echoing (defaults to true when browser session exists)'),
         notify_telegram: z.boolean().optional().describe('Send top high-priority discoveries to Telegram if bot is configured'),
+        client_model: z.string().optional().describe('Optional caller/client model label (e.g. "grok", "chatgpt", "claude") logged on generated replies'),
       },
     },
     async (args) => {
       try {
+        const mcpSource = resolveMcpSourceTag(server, args.client_model);
         const res = await discoverOutboundOpportunities({
           store: deps.store,
           provider: deps.provider,
@@ -709,6 +726,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           minScore: args.min_score,
           useGemini: args.use_gemini ?? Boolean(deps.getGeminiApiKey()?.trim()),
           scanThreadReplies: args.scan_thread_replies,
+          generatedSource: mcpSource,
           geminiApiKey: deps.getGeminiApiKey(),
           geminiJson: deps.geminiJson,
           now: deps.now(),
@@ -762,10 +780,12 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
         presets: z.array(z.string()).max(8).optional().describe('Optional Regenerate Config presets for action="regenerate"'),
         custom_note: z.string().optional().describe('Optional priority custom note for action="regenerate" (overrides lower rules & saved to learning)'),
         scan_thread: z.boolean().optional().describe('Optional: scan live thread peer replies via VM browser before regenerating'),
+        client_model: z.string().optional().describe('Optional model/client name (e.g. "grok-3", "chatgpt", "claude") to log as the reply generator/source'),
       },
     },
     async (args) => {
       try {
+        const mcpSource = resolveMcpSourceTag(server, args.client_model);
         if (args.action === 'regenerate') {
           if (!args.conversation_id) {
             return fail('conversation_id is required when action="regenerate".');
@@ -835,6 +855,7 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             threadPeerReplies,
             store: deps.store,
             steering,
+            generatedSource: mcpSource,
             geminiApiKey: deps.getGeminiApiKey(),
             geminiJson: deps.geminiJson,
           });
@@ -855,11 +876,14 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             socialAccountId: account.id,
             suggestedText: options[0]?.text ?? '',
             alternativeSuggestions: options,
+            generatedByModel: options[0]?.generatedByModel ?? null,
+            generatedSource: mcpSource,
             status: 'pending',
           });
 
           const md = [
             `## Regenerated Replies for \`${conv.id}\` (@${conv.authorHandle} → @${account.handle})`,
+            `- **Model / Source:** \`${sug.generatedByModel ?? 'unknown'}\` · \`${sug.generatedSource ?? mcpSource}\``,
             ...(steerRecorded ? [`- **Steered & saved to learning:** presets=[${steerRecorded.presets.join(', ')}]${steerRecorded.customNote ? ` · note="${steerRecorded.customNote}"` : ''}`] : []),
             ...options.map((o, i) => `${i + 1}. **${o.style}**${o.groxScore !== undefined ? ` (Grox ${o.groxScore}/3)` : ''} (${o.charCount}c): ${o.text}`),
           ].join('\n');
@@ -876,6 +900,12 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
             args.new_status as ConversationStatus,
             {
               editedSuggestionText: args.edited_suggestion,
+              ...(args.edited_suggestion?.trim()
+                ? {
+                    generatedByModel: args.client_model?.trim() || mcpSource,
+                    generatedSource: mcpSource,
+                  }
+                : {}),
               remindAt: args.remind_at ?? null,
             },
           );

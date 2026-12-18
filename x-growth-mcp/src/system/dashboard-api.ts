@@ -1074,6 +1074,7 @@ export async function handleDashboardApiRequest(params: {
         threadPeerReplies,
         store,
         steering,
+        generatedSource: 'dashboard',
         geminiApiKey: deps.getGeminiApiKey?.() ?? '',
         geminiJson: deps.geminiJson,
       });
@@ -1092,6 +1093,8 @@ export async function handleDashboardApiRequest(params: {
         socialAccountId: account.id,
         suggestedText: options[0]?.text ?? '',
         alternativeSuggestions: options,
+        generatedByModel: options[0]?.generatedByModel ?? null,
+        generatedSource: 'dashboard',
         status: 'pending',
       });
       sendJson(res, 200, { ok: true, suggestion: sug, threadPeerReplies, steerRecorded });

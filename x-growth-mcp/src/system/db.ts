@@ -499,6 +499,8 @@ export interface ReplyOption {
   auditStatus: string;
   groxScore?: 0 | 1 | 2 | 3;
   groxReason?: string;
+  generatedByModel?: string | null;
+  generatedSource?: string | null;
 }
 
 export interface ConversationRecord {
@@ -536,6 +538,8 @@ export interface ReplySuggestionRecord {
   socialAccountId: string;
   suggestedText: string;
   alternativeSuggestions: ReplyOption[];
+  generatedByModel?: string | null;
+  generatedSource?: string | null;
   status: 'pending' | 'approved' | 'copied' | 'published' | 'skipped';
   createdAt: string;
   updatedAt: string;
@@ -1014,6 +1018,8 @@ export class GrowthStore {
         social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
         suggested_text TEXT NOT NULL,
         alternative_suggestions_json TEXT NOT NULL DEFAULT '[]',
+        generated_by_model TEXT,
+        generated_source TEXT,
         status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'copied', 'published', 'skipped')),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -1360,6 +1366,16 @@ export class GrowthStore {
     }
     if (!convCols.some((c) => c.name === 'archived_at')) {
       this.db.exec('ALTER TABLE conversations ADD COLUMN archived_at TEXT');
+    }
+
+    const sugCols = this.db
+      .prepare('PRAGMA table_info(reply_suggestions)')
+      .all() as Array<{ name?: string }>;
+    if (!sugCols.some((c) => c.name === 'generated_by_model')) {
+      this.db.exec('ALTER TABLE reply_suggestions ADD COLUMN generated_by_model TEXT');
+    }
+    if (!sugCols.some((c) => c.name === 'generated_source')) {
+      this.db.exec('ALTER TABLE reply_suggestions ADD COLUMN generated_source TEXT');
     }
 
     const campCols = this.db
@@ -1989,6 +2005,8 @@ export class GrowthStore {
         String(row.alternative_suggestions_json),
         [],
       ),
+      generatedByModel: row.generated_by_model ? String(row.generated_by_model) : null,
+      generatedSource: row.generated_source ? String(row.generated_source) : null,
       status: row.status as ReplySuggestionRecord['status'],
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
@@ -2124,9 +2142,15 @@ export class GrowthStore {
     socialAccountId: string;
     suggestedText: string;
     alternativeSuggestions: ReplyOption[];
+    generatedByModel?: string | null;
+    generatedSource?: string | null;
     status?: ReplySuggestionRecord['status'];
   }): ReplySuggestionRecord {
     const ts = nowIso();
+    const resolvedModel =
+      (input.generatedByModel ?? input.alternativeSuggestions[0]?.generatedByModel ?? null)?.trim() || null;
+    const resolvedSource =
+      (input.generatedSource ?? input.alternativeSuggestions[0]?.generatedSource ?? null)?.trim() || null;
     const existing = this.db
       .prepare('SELECT id FROM reply_suggestions WHERE conversation_id = ?')
       .get(input.conversationId) as { id?: string } | undefined;
@@ -2135,12 +2159,14 @@ export class GrowthStore {
       this.db
         .prepare(
           `UPDATE reply_suggestions
-           SET suggested_text = ?, alternative_suggestions_json = ?, status = ?, updated_at = ?
+           SET suggested_text = ?, alternative_suggestions_json = ?, generated_by_model = ?, generated_source = ?, status = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           input.suggestedText,
           JSON.stringify(input.alternativeSuggestions),
+          resolvedModel,
+          resolvedSource,
           input.status ?? 'pending',
           ts,
           existing.id,
@@ -2155,8 +2181,8 @@ export class GrowthStore {
     this.db
       .prepare(
         `INSERT INTO reply_suggestions
-         (id, conversation_id, social_account_id, suggested_text, alternative_suggestions_json, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, conversation_id, social_account_id, suggested_text, alternative_suggestions_json, generated_by_model, generated_source, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2164,6 +2190,8 @@ export class GrowthStore {
         input.socialAccountId,
         input.suggestedText,
         JSON.stringify(input.alternativeSuggestions),
+        resolvedModel,
+        resolvedSource,
         input.status ?? 'pending',
         ts,
         ts,
@@ -2238,6 +2266,8 @@ export class GrowthStore {
     options?: {
       remindAt?: string | null;
       editedSuggestionText?: string;
+      generatedByModel?: string | null;
+      generatedSource?: string | null;
       skipReasonCode?: SkipReasonCode;
       skipNote?: string;
     },
@@ -2253,9 +2283,19 @@ export class GrowthStore {
       .run(status, options?.remindAt ?? existing.remindAt, ts, id);
 
     if (editedText && existing.suggestion) {
+      const nextModel =
+        options?.generatedByModel !== undefined
+          ? (options.generatedByModel?.trim() || null)
+          : (existing.suggestion.generatedByModel ?? null);
+      const nextSource =
+        options?.generatedSource !== undefined
+          ? (options.generatedSource?.trim() || null)
+          : (existing.suggestion.generatedSource ?? null);
       this.db
-        .prepare('UPDATE reply_suggestions SET suggested_text = ?, updated_at = ? WHERE conversation_id = ?')
-        .run(editedText, ts, id);
+        .prepare(
+          'UPDATE reply_suggestions SET suggested_text = ?, generated_by_model = ?, generated_source = ?, updated_at = ? WHERE conversation_id = ?',
+        )
+        .run(editedText, nextModel, nextSource, ts, id);
     }
     if (status === 'copied' || status === 'published' || status === 'skipped') {
       this.db

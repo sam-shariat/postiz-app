@@ -1001,6 +1001,12 @@ function renderConversationsTab(kind) {
       : opts[0] && opts[0].replyMode === 'self_build'
         ? '<span class="pill lime">MY BUILD</span>'
         : '';
+    const genModel = (c.suggestion && c.suggestion.generatedByModel) || (opts[0] && opts[0].generatedByModel) || '';
+    const genSource = (c.suggestion && c.suggestion.generatedSource) || (opts[0] && opts[0].generatedSource) || '';
+    const shortModel = genModel ? genModel.replace(/^(vertex|gemini|openrouter|fallback):/i, '') : '';
+    const modelPill = (shortModel || genSource)
+      ? '<span class="pill" title="Model: ' + esc(genModel || 'n/a') + ' | Source: ' + esc(genSource || 'n/a') + '">' + esc([shortModel, genSource].filter(Boolean).join(' · ')) + '</span>'
+      : '';
     const variantBtns = opts.map((o, idx) => {
       const grox = typeof o.groxScore === 'number' ? ' · ' + o.groxScore + '/3' : '';
       return \`<button class="var-btn \${draft.variantIdx === idx ? 'active' : ''}" onclick="selectVariant('\${esc(c.id)}', \${idx})">\${esc(styleLabels[o.style] || o.style)}\${esc(grox)}</button>\`;
@@ -1018,6 +1024,7 @@ function renderConversationsTab(kind) {
             \${isInbound && c.inboundCategory ? '<span class="pill ' + (c.priority === 'high' ? 'danger' : 'warn') + '">' + esc(c.inboundCategory.toUpperCase()) + '</span>' : ''}
             \${!isInbound ? actionBadge : ''}
             \${modePill}
+            \${modelPill}
             \${isQueued ? '<span class="pill ok">QUEUED · ' + esc(fmtDate(disp.scheduledSendAt)) + '</span>' : ''}
             \${isSentDisp ? '<span class="pill jade">SENT · ' + esc(fmtRel(disp.sentAt || disp.updatedAt)) + '</span>' : ''}
             \${c.archivedAt ? '<span class="pill warn">ARCHIVED (&gt;24h)</span>' : ''}

@@ -1024,6 +1024,7 @@ export async function generateThreeReplyOptions(params: {
   store?: GrowthStore;
   steering?: RegenerationSteeringInput | null;
   replyMode?: ReplyMode;
+  generatedSource?: string;
   geminiApiKey?: string;
   openRouterApiKey?: string;
   draftModel?: string;
@@ -1038,6 +1039,7 @@ export async function generateThreeReplyOptions(params: {
   const arg = extractPostArgument(params.tweet.text, combinedParentContext);
   const priorTurns = params.threadHistory ?? [];
   const customCfg = params.store?.getCustomPromptConfig();
+  const generatedSource = params.generatedSource?.trim() || null;
   const resolvedReplyMode: ReplyMode =
     params.replyMode ??
     (params.store || hasRegenerationSteering(params.steering)
@@ -1065,6 +1067,8 @@ export async function generateThreeReplyOptions(params: {
       replyMode: resolvedReplyMode,
       groxScore: grade.score,
       groxReason: grade.reason,
+      generatedByModel: 'fallback:deterministic',
+      generatedSource,
     };
   };
 
@@ -1111,6 +1115,7 @@ export async function generateThreeReplyOptions(params: {
 
   const styles: SuggestionStyle[] = ['insightful', 'opinionated', 'conversational'];
   const accepted = new Map<SuggestionStyle, ReplyOption>();
+  let lastUsedModel: string | null = null;
 
   const parseAndValidate = (parsed: { options?: Array<{ style?: string; text?: string }> }) => {
     const rejections: string[] = [];
@@ -1155,6 +1160,8 @@ export async function generateThreeReplyOptions(params: {
         auditStatus: audit.status,
         groxScore: grade.score,
         groxReason: grade.reason,
+        generatedByModel: lastUsedModel,
+        generatedSource,
       });
     });
     return rejections;
@@ -1168,6 +1175,9 @@ export async function generateThreeReplyOptions(params: {
       openRouterApiKey: openRouterKey || undefined,
       draftModel: params.draftModel,
       geminiJson: params.geminiJson,
+      onModelUsed: ({ provider, model }) => {
+        lastUsedModel = `${provider}:${model}`;
+      },
     });
 
   try {
@@ -1208,6 +1218,7 @@ export async function discoverOutboundOpportunities(params: {
   linkFetchImpl?: typeof fetch;
   scanThreadReplies?: boolean;
   maxThreadScans?: number;
+  generatedSource?: string;
   now?: Date;
 }): Promise<{
   account: string;
@@ -1392,6 +1403,7 @@ export async function discoverOutboundOpportunities(params: {
       threadScansRun += 1;
     }
 
+    const sourceTag = params.generatedSource?.trim() || 'outbound_scan';
     const options = await generateThreeReplyOptions({
       tweet: cand.tweet,
       account,
@@ -1400,6 +1412,7 @@ export async function discoverOutboundOpportunities(params: {
       linkedContext,
       threadPeerReplies,
       store: params.store,
+      generatedSource: sourceTag,
       geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
       geminiJson: params.geminiJson,
     });
@@ -1432,6 +1445,8 @@ export async function discoverOutboundOpportunities(params: {
       socialAccountId: account.id,
       suggestedText: options[0]?.text ?? '',
       alternativeSuggestions: options,
+      generatedByModel: options[0]?.generatedByModel ?? null,
+      generatedSource: sourceTag,
       status: 'pending',
     });
 
@@ -1705,6 +1720,7 @@ export async function scanInboundInteractions(params: {
   linkFetchImpl?: typeof fetch;
   scanThreadReplies?: boolean;
   maxThreadScans?: number;
+  generatedSource?: string;
   now?: Date;
 }): Promise<{
   scannedHandles: string[];
@@ -1874,6 +1890,7 @@ export async function scanInboundInteractions(params: {
           threadHistory: priorTurns,
           person,
           store: params.store,
+          generatedSource: 'inbound_scan',
           geminiApiKey: params.useGemini ? params.geminiApiKey : undefined,
           geminiJson: params.geminiJson,
         });
@@ -1882,6 +1899,8 @@ export async function scanInboundInteractions(params: {
           socialAccountId: target.id,
           suggestedText: options[0]?.text ?? '',
           alternativeSuggestions: options,
+          generatedByModel: options[0]?.generatedByModel ?? null,
+          generatedSource: 'inbound_scan',
           status: 'pending',
         });
       } else {

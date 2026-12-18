@@ -4896,4 +4896,66 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       store.close();
     }
   });
+
+  it('logs generatedByModel and generatedSource on reply suggestions for scans, dashboard, and MCP clients like Grok', async () => {
+    const store = new GrowthStore(':memory:');
+    try {
+      const acct = store.getAccountByHandle('samywalters')!;
+      const tweet = makeTweet({
+        id: '2134000111222',
+        authorHandle: 'base_eng',
+        text: 'Just cut Base smart wallet session key signing latency to 180ms with batched userOps.',
+      });
+
+      const opts = await generateThreeReplyOptions({
+        tweet,
+        account: acct,
+        topic: 'Wallet & self-custody',
+        store,
+        replyMode: 'builder_take',
+        generatedSource: 'outbound_scan',
+        draftModel: 'gemini-3.1-pro-preview',
+        geminiApiKey: 'mock-key',
+        geminiJson: async <T>() =>
+          ({
+            options: [
+              { style: 'insightful', text: '180ms on batched userOps makes Base smart wallet signing feel instant' },
+              { style: 'opinionated', text: 'sub-200ms session key signing removes the biggest consumer UX wall on Base' },
+              { style: 'conversational', text: 'did batching userOps cut paymaster roundtrips too or mostly bundler latency?' },
+            ],
+          }) as T,
+      });
+      assert.equal(opts[0]?.generatedByModel, 'mock:gemini-3.1-pro-preview');
+      assert.equal(opts[0]?.generatedSource, 'outbound_scan');
+
+      const { record: conv } = store.upsertConversation({
+        socialAccountId: acct.id,
+        sourcePostId: tweet.id,
+        authorHandle: tweet.authorHandle,
+        originalPostUrl: tweet.url,
+        originalPostText: tweet.text,
+        conversationType: 'outbound',
+        relevanceScore: 88,
+      });
+      const sug = store.upsertReplySuggestion({
+        conversationId: conv.id,
+        socialAccountId: acct.id,
+        suggestedText: opts[0]!.text,
+        alternativeSuggestions: opts,
+      });
+      assert.equal(sug.generatedByModel, 'mock:gemini-3.1-pro-preview');
+      assert.equal(sug.generatedSource, 'outbound_scan');
+
+      // MCP client (e.g. Grok) updates the suggestion with its own written reply
+      const updated = store.updateConversationStatus(conv.id, 'saved', {
+        editedSuggestionText: '180ms batched userOps on Base is huge 🔥',
+        generatedByModel: 'grok-3',
+        generatedSource: 'mcp:grok',
+      });
+      assert.equal(updated?.suggestion?.generatedByModel, 'grok-3');
+      assert.equal(updated?.suggestion?.generatedSource, 'mcp:grok');
+    } finally {
+      store.close();
+    }
+  });
 });

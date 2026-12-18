@@ -184,9 +184,11 @@ export async function callRoutedLlmJson<T>(params: {
   draftModel?: string;
   geminiJson?: typeof callGeminiJson;
   fetchImpl?: typeof fetch;
+  onModelUsed?: (meta: { provider: string; model: string }) => void;
 }): Promise<T> {
   // Respect explicit test mocks first
   if (params.geminiJson && params.geminiJson !== callGeminiJson) {
+    params.onModelUsed?.({ provider: 'mock', model: params.draftModel?.trim() || 'mock-llm' });
     return params.geminiJson<T>(params.geminiApiKey ?? '', params.prompt);
   }
 
@@ -201,13 +203,16 @@ export async function callRoutedLlmJson<T>(params: {
   ).trim();
 
   if (vertexCfg.enabled && process.env.VERTEX_LLM_DISABLED !== '1' && vertexPrimary) {
+    const vModel = params.role === 'draft' ? vertexCfg.draftModel : vertexCfg.fastModel;
     try {
-      return await callVertexGeminiJson<T>({
+      const out = await callVertexGeminiJson<T>({
         prompt: params.prompt,
         config: vertexCfg,
-        model: params.role === 'draft' ? vertexCfg.draftModel : vertexCfg.fastModel,
+        model: vModel,
         fetchImpl: params.fetchImpl,
       });
+      params.onModelUsed?.({ provider: 'vertex', model: vModel });
+      return out;
     } catch {
       // Fall back to OpenRouter / Gemini API key below
     }
@@ -215,25 +220,30 @@ export async function callRoutedLlmJson<T>(params: {
 
   if (params.role === 'draft' && orKey && draftModel && draftModel.includes('/')) {
     try {
-      return await callOpenRouterJson<T>({
+      const out = await callOpenRouterJson<T>({
         apiKey: orKey,
         model: draftModel,
         prompt: params.prompt,
         fetchImpl: params.fetchImpl,
       });
+      params.onModelUsed?.({ provider: 'openrouter', model: draftModel });
+      return out;
     } catch {
       // Fall back to Vertex / Gemini below so drafting never hard-fails on OpenRouter hiccups
     }
   }
 
   if (vertexCfg.enabled && process.env.VERTEX_LLM_DISABLED !== '1' && !vertexPrimary) {
+    const vModel = params.role === 'draft' ? vertexCfg.draftModel : vertexCfg.fastModel;
     try {
-      return await callVertexGeminiJson<T>({
+      const out = await callVertexGeminiJson<T>({
         prompt: params.prompt,
         config: vertexCfg,
-        model: params.role === 'draft' ? vertexCfg.draftModel : vertexCfg.fastModel,
+        model: vModel,
         fetchImpl: params.fetchImpl,
       });
+      params.onModelUsed?.({ provider: 'vertex', model: vModel });
+      return out;
     } catch {
       // Fall back to Gemini API key below
     }
@@ -244,10 +254,16 @@ export async function callRoutedLlmJson<T>(params: {
     throw new Error('No LLM API key configured (Vertex AI, GEMINI_API_KEY, or OPENROUTER_API_KEY).');
   }
   const fn = params.geminiJson ?? callGeminiJson;
-  return fn<T>(gKey, params.prompt);
+  return fn<T>(gKey, params.prompt, (usedModel) => {
+    params.onModelUsed?.({ provider: 'gemini', model: usedModel });
+  });
 }
 
-export async function callGeminiJson<T>(apiKeyRaw: string, prompt: string): Promise<T> {
+export async function callGeminiJson<T>(
+  apiKeyRaw: string,
+  prompt: string,
+  onModelUsed?: (model: string) => void,
+): Promise<T> {
   const keys = parseGeminiApiKeys(apiKeyRaw);
   if (keys.length === 0) {
     throw new Error('No Gemini API keys configured');
@@ -302,7 +318,9 @@ export async function callGeminiJson<T>(apiKeyRaw: string, prompt: string): Prom
         continue;
       }
       const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-      return JSON.parse(cleaned) as T;
+      const parsed = JSON.parse(cleaned) as T;
+      onModelUsed?.(model);
+      return parsed;
     }
   }
 

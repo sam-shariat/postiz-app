@@ -25,7 +25,7 @@ export const DEFAULT_DAILY_SLOTS = [
 ] as const;
 
 export const APIFY_X_ACTOR_ID =
-  'kaitoeasyapi~twitter-x-data-tweet-scraper-pay-per-result-cheapest';
+  (process.env.APIFY_X_ACTOR_ID ?? '').trim() || 'xquik~x-tweet-scraper';
 
 export const GEMINI_MODEL = process.env.X_GROWTH_GEMINI_MODEL || 'gemini-3.5-flash-lite';
 

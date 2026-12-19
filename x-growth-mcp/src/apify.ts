@@ -40,17 +40,24 @@ interface RawApifyTweet {
   isReply?: boolean;
   isRetweet?: boolean;
   isQuote?: boolean;
+  isQuoteStatus?: boolean;
   inReplyToUsername?: string | null;
   inReplyToUserName?: string | null;
   inReplyToId?: string | number | null;
   inReplyToStatusId?: string | number | null;
   retweeted_tweet?: unknown;
+  retweetedTweet?: unknown;
   quoted_tweet?: {
     text?: string;
-    author?: { userName?: string };
+    author?: { userName?: string; username?: string };
+  } | null;
+  quotedTweet?: {
+    text?: string;
+    author?: { userName?: string; username?: string };
   } | null;
   author?: {
     userName?: string;
+    username?: string;
     name?: string;
     followers?: number;
   } | null;
@@ -198,7 +205,7 @@ export function rankScoreForTweet(tweet: Pick<XTweet, 'bookmarks' | 'replies' | 
 export function normalizeApifyTweet(raw: RawApifyTweet): XTweet | null {
   const id = raw.id !== undefined ? String(raw.id).trim() : '';
   const text = (raw.text ?? raw.fullText ?? '').trim();
-  const handle = (raw.author?.userName ?? '').trim().replace(/^@/, '');
+  const handle = (raw.author?.userName ?? raw.author?.username ?? '').trim().replace(/^@/, '');
   if (!id || !text || !handle) return null;
 
   const createdAt = raw.createdAt ?? '';
@@ -209,9 +216,10 @@ export function normalizeApifyTweet(raw: RawApifyTweet): XTweet | null {
       'https://x.com/',
     );
 
-  const isRetweet = Boolean(raw.isRetweet || raw.retweeted_tweet || text.startsWith('RT @'));
+  const quotedObj = raw.quoted_tweet ?? raw.quotedTweet ?? null;
+  const isRetweet = Boolean(raw.isRetweet || raw.retweeted_tweet || raw.retweetedTweet || text.startsWith('RT @'));
   const isReply = Boolean(raw.isReply);
-  const isQuote = Boolean(raw.isQuote || raw.quoted_tweet);
+  const isQuote = Boolean(raw.isQuote || raw.isQuoteStatus || quotedObj);
 
   return {
     id,
@@ -231,8 +239,8 @@ export function normalizeApifyTweet(raw: RawApifyTweet): XTweet | null {
     isReply,
     isRetweet,
     isQuote,
-    quotedText: raw.quoted_tweet?.text?.trim() || null,
-    quotedAuthor: raw.quoted_tweet?.author?.userName?.trim() || null,
+    quotedText: quotedObj?.text?.trim() || null,
+    quotedAuthor: (quotedObj?.author?.userName ?? quotedObj?.author?.username)?.trim() || null,
     inReplyToHandle:
       (raw.inReplyToUsername ?? raw.inReplyToUserName ?? '').trim().replace(/^@/, '') || null,
     inReplyToId:

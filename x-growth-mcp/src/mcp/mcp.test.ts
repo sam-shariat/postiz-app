@@ -247,13 +247,15 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
     try {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
-      assert.equal(names.length, 37);
+      assert.equal(names.length, 42);
       for (const coreTool of [
+        'x_accounts_feed',
         'x_analyze_account',
         'x_audit_draft',
         'x_big_post_from_idea',
         'x_browser_like_post',
         'x_browser_reply',
+        'x_browser_thread',
         'x_campaign_add_post',
         'x_crm_list',
         'x_crm_upsert',
@@ -262,7 +264,9 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
         'x_enrich_author_profile',
         'x_fetch_website_data',
         'x_gbrain_memory',
+        'x_home_feed',
         'x_phoenix_optimize',
+        'x_post_detail',
         'x_queue_and_digest',
         'x_live_x_post',
         'x_postiz_upload_media',
@@ -270,6 +274,7 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
         'x_reply_radar',
         'x_reply_to_post',
         'x_thread_history',
+        'x_ticker_pulse',
         'x_profile_list',
         'x_profile_upsert',
         'x_campaign_create',

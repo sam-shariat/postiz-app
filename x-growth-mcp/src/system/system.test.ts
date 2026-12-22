@@ -6,6 +6,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { XTweet } from '../apify.js';
 import { callRoutedLlmJson } from '../draft.js';
+import {
+  clearXToolsReadCacheForTests,
+  fetchAccountsFeed,
+  fetchTickerPulse,
+} from './x-tools-api.js';
 import { createXGrowthHttpServer } from '../mcp/http.js';
 import { createXGrowthMcpServer } from '../mcp/server.js';
 import { buildAnalyticsReport } from './analytics.js';
@@ -78,6 +83,7 @@ import {
   parseCreateTweetGraphqlResult,
   parseFavoriteTweetGraphqlResult,
   publishPostViaBrowser,
+  publishThreadViaBrowser,
   quotePostViaBrowser,
   replyPostViaBrowser,
   resolveStrictAccountBrowserSession,
@@ -4955,6 +4961,130 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       assert.equal(updated?.suggestion?.generatedByModel, 'grok-3');
       assert.equal(updated?.suggestion?.generatedSource, 'mcp:grok');
     } finally {
+      store.close();
+    }
+  });
+
+  it('serves /api/v1/x/* REST endpoints with auth, ticker pulse, accounts feed, and thread chaining', async () => {
+    clearXToolsReadCacheForTests();
+    const store = new GrowthStore(':memory:');
+    const mockProvider: XDataProvider = {
+      name: 'mock',
+      searchTweets: async () => [
+        makeTweet({
+          id: '2134900000001',
+          authorHandle: 'base_builder',
+          authorFollowers: 12_000,
+          text: '$SOL and Base shipping record growth and strong adoption this week!',
+          likes: 120,
+          bookmarks: 30,
+          replies: 15,
+        }),
+        makeTweet({
+          id: '2134900000002',
+          authorHandle: 'promo_signals_bot',
+          authorFollowers: 200,
+          text: 'great project sir kindly dm for promo guaranteed profit!',
+          likes: 5,
+        }),
+      ],
+      fetchInboundInteractions: async () => [],
+      fetchTweetsByIds: async (ids) => [
+        makeTweet({
+          id: ids[0] ?? '2134900000001',
+          authorHandle: 'base_builder',
+          text: 'Shipping record growth on Base today.',
+        }),
+      ],
+      fetchUserRecentPosts: async () => [],
+    };
+
+    const server = createXGrowthHttpServer({
+      apiKey: 'secret-x-tools-key',
+      allowUnauthenticated: false,
+      deps: { store, provider: mockProvider },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Unauthorized call rejected
+      const unauth = await fetch(`${base}/api/v1/x/health`);
+      assert.equal(unauth.status, 401);
+
+      // 2. Authorized health check
+      const healthRes = await fetch(`${base}/api/v1/x/health`, {
+        headers: { Authorization: 'Bearer secret-x-tools-key' },
+      });
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as { ok: boolean; service: string };
+      assert.equal(health.ok, true);
+      assert.equal(health.service, 'x-vm-tools');
+
+      // 3. Ticker pulse filters bot and scores bullish
+      const pulseRes = await fetch(`${base}/api/v1/x/ticker-pulse`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer secret-x-tools-key',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ symbol: 'SOL', hoursBack: 24 }),
+      });
+      assert.equal(pulseRes.status, 200);
+      const pulse = (await pulseRes.json()) as {
+        ok: boolean;
+        filteredBotCount: number;
+        sentiment: { lean: string; bullish: number };
+        posts: Array<{ id: string }>;
+      };
+      assert.equal(pulse.ok, true);
+      assert.equal(pulse.filteredBotCount, 1);
+      assert.equal(pulse.sentiment.lean, 'bullish');
+      assert.equal(pulse.posts.length, 1);
+
+      // 4. Direct helper fetchAccountsFeed + publishThreadViaBrowser chaining
+      const feed = await fetchAccountsFeed({
+        provider: mockProvider,
+        handles: ['base_builder', 'jessepollak'],
+        hoursBack: 24,
+      });
+      assert.equal(feed.handles.length, 2);
+      assert.ok(feed.posts.length >= 1);
+
+      const pulseDirect = await fetchTickerPulse({ provider: mockProvider, symbolOrTopic: 'SOL' });
+      assert.equal(pulseDirect.cached, true);
+
+      const chainedIds: string[] = [];
+      const threadRes = await publishThreadViaBrowser({
+        store,
+        accountHandle: 'samywalters',
+        tweets: [{ text: 'Tweet 1 of thread' }, { text: 'Tweet 2 self-reply' }],
+        delayBetweenTweetsMs: 0,
+        publishPostFn: async () => ({
+          ok: true,
+          status: 'replied',
+          postId: '2135000000001',
+          postUrl: 'https://x.com/samywalters/status/2135000000001',
+          message: 'ok',
+        }),
+        replyPostFn: async (p) => {
+          chainedIds.push(p.tweetId);
+          return {
+            ok: true,
+            status: 'replied',
+            replyTweetId: '2135000000002',
+            message: 'ok',
+          };
+        },
+      });
+      assert.equal(threadRes.ok, true);
+      assert.equal(threadRes.publishedCount, 2);
+      assert.deepEqual(chainedIds, ['2135000000001']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();
     }
   });

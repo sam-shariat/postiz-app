@@ -3165,3 +3165,222 @@ export async function enrichAuthorProfileViaBrowser(params: {
 
   return { ok: true, cached: false, person: saved };
 }
+
+/**
+ * Reads the authenticated VM account's own X Bookmarks (`/i/bookmarks`) or Home/Following
+ * timeline (`/home`) via VM Chromium GraphQL interception (`Bookmarks`, `HomeLatestTimeline`,
+ * `HomeTimeline`). Returns normalized `XTweet[]` sorted newest-first.
+ */
+export async function fetchBookmarksOrHomeViaBrowser(params: {
+  store: GrowthStore;
+  accountHandle?: string;
+  feed?: 'bookmarks' | 'home';
+  maxItems?: number;
+  maxScrollSteps?: number;
+}): Promise<{
+  ok: boolean;
+  feed: 'bookmarks' | 'home';
+  accountHandle: string;
+  tweets: XTweet[];
+  error?: string;
+}> {
+  const feed: 'bookmarks' | 'home' = params.feed === 'home' ? 'home' : 'bookmarks';
+  const maxItems = Math.min(60, Math.max(1, params.maxItems ?? 20));
+  const maxScrollSteps = Math.min(6, Math.max(1, params.maxScrollSteps ?? 3));
+  const resolved = resolveAuthenticatedBrowserSession(params.store, params.accountHandle);
+  if (!resolved) {
+    return {
+      ok: false,
+      feed,
+      accountHandle: cleanXHandle(params.accountHandle ?? 'samywalters') || 'samywalters',
+      tweets: [],
+      error: 'No authenticated VM X browser session configured.',
+    };
+  }
+
+  const targetUrl = feed === 'bookmarks' ? 'https://x.com/i/bookmarks' : 'https://x.com/home';
+  const gqlPattern =
+    feed === 'bookmarks'
+      ? /\/graphql\/[^?]*?Bookmarks/i
+      : /\/graphql\/[^?]*?(?:HomeLatestTimeline|HomeTimeline)/i;
+
+  try {
+    return await withBrowserLock(async () => {
+      const { browser, context } = await launchXBrowserContext(resolved.session.cookies);
+      const collected = new Map<string, XTweet>();
+      const pending: Array<Promise<void>> = [];
+
+      try {
+        const page = await context.newPage();
+        page.on('response', (res) => {
+          const url = res.url();
+          if (!gqlPattern.test(url) || res.status() !== 200) return;
+          const job = Promise.race([
+            res.json(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
+          ])
+            .then((json: unknown) => {
+              if (!json) return;
+              for (const t of extractTweetsFromGraphQlPayload(json)) {
+                collected.set(t.id, t);
+              }
+            })
+            .catch(() => {});
+          pending.push(job);
+        });
+
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+        await page.waitForTimeout(2_600);
+
+        if (/\/i\/flow\/login|\/login/i.test(page.url())) {
+          return {
+            ok: false,
+            feed,
+            accountHandle: resolved.sessionOwnerHandle,
+            tweets: [],
+            error: `X redirected to login while loading ${feed}. Refresh auth_token/ct0 cookies.`,
+          };
+        }
+
+        const drain = () =>
+          pending.length > 0
+            ? Promise.race([
+                Promise.allSettled(pending.splice(0, pending.length)),
+                new Promise<void>((r) => setTimeout(r, 6_000)),
+              ])
+            : Promise.resolve();
+
+        await drain();
+        for (let step = 0; step < maxScrollSteps && collected.size < maxItems; step += 1) {
+          await page.evaluate(() => window.scrollBy(0, 1600));
+          await page.waitForTimeout(1_400);
+          await drain();
+        }
+
+        const tweets = [...collected.values()]
+          .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+          .slice(0, maxItems);
+
+        return {
+          ok: true,
+          feed,
+          accountHandle: resolved.sessionOwnerHandle,
+          tweets,
+        };
+      } finally {
+        await browser.close();
+      }
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      feed,
+      accountHandle: resolved.sessionOwnerHandle,
+      tweets: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Publishes a multi-tweet thread via VM Chromium: posts tweet 1 with `publishPostViaBrowser`,
+ * then chains each subsequent tweet as a self-reply via `replyPostViaBrowser` to the previous
+ * tweet's `rest_id`. Respects all VM safety locks, caps, and per-account cookie isolation.
+ */
+export async function publishThreadViaBrowser(params: {
+  store: GrowthStore;
+  accountHandle: string;
+  tweets: Array<{ text: string; mediaUrls?: string[] }>;
+  dedupKey?: string | null;
+  delayBetweenTweetsMs?: number;
+  now?: Date;
+  publishPostFn?: typeof publishPostViaBrowser;
+  replyPostFn?: typeof replyPostViaBrowser;
+}): Promise<{
+  ok: boolean;
+  publishedCount: number;
+  totalCount: number;
+  posts: Array<{ index: number; postId: string | null; postUrl: string | null; text: string }>;
+  error?: string;
+}> {
+  const cleanAccount = cleanXHandle(params.accountHandle) || 'samywalters';
+  const items = params.tweets
+    .map((t) => ({ text: t.text.trim(), mediaUrls: t.mediaUrls }))
+    .filter((t) => t.text.length > 0)
+    .slice(0, 8);
+
+  if (items.length === 0) {
+    return { ok: false, publishedCount: 0, totalCount: 0, posts: [], error: 'At least one non-empty tweet is required.' };
+  }
+
+  const doPublish = params.publishPostFn ?? publishPostViaBrowser;
+  const doReply = params.replyPostFn ?? replyPostViaBrowser;
+  const baseKey = (params.dedupKey ?? '').trim() || crypto.createHash('sha256').update(items.map((i) => i.text).join('\n')).digest('hex').slice(0, 12);
+  const delayMs = Math.max(0, Math.min(30_000, params.delayBetweenTweetsMs ?? 4_000));
+  const posts: Array<{ index: number; postId: string | null; postUrl: string | null; text: string }> = [];
+
+  // Tweet 1: original post
+  const first = await doPublish({
+    store: params.store,
+    accountHandle: cleanAccount,
+    text: items[0]!.text,
+    dedupKey: `thread:${baseKey}:0`,
+    mediaUrls: items[0]!.mediaUrls,
+    now: params.now,
+  });
+  if (!first.ok) {
+    return {
+      ok: false,
+      publishedCount: 0,
+      totalCount: items.length,
+      posts,
+      error: `Thread tweet 1/${items.length} failed: ${first.message}`,
+    };
+  }
+
+  let prevId = first.postId ?? null;
+  let prevUrl = first.postUrl ?? (prevId ? `https://x.com/${cleanAccount}/status/${prevId}` : null);
+  posts.push({ index: 0, postId: prevId, postUrl: prevUrl, text: items[0]!.text });
+
+  for (let i = 1; i < items.length; i += 1) {
+    if (!prevId || !prevUrl) {
+      return {
+        ok: false,
+        publishedCount: posts.length,
+        totalCount: items.length,
+        posts,
+        error: `Cannot chain tweet ${i + 1}/${items.length}: previous tweet did not return a rest_id.`,
+      };
+    }
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    const nextRes = await doReply({
+      store: params.store,
+      accountHandle: cleanAccount,
+      tweetId: prevId,
+      postUrl: prevUrl,
+      text: items[i]!.text,
+      now: params.now ? new Date(params.now.getTime() + i * 180_000) : new Date(),
+    });
+    if (!nextRes.ok) {
+      return {
+        ok: false,
+        publishedCount: posts.length,
+        totalCount: items.length,
+        posts,
+        error: `Thread tweet ${i + 1}/${items.length} failed: ${nextRes.message}`,
+      };
+    }
+    prevId = nextRes.replyTweetId ?? null;
+    prevUrl = prevId ? `https://x.com/${cleanAccount}/status/${prevId}` : null;
+    posts.push({ index: i, postId: prevId, postUrl: prevUrl, text: items[i]!.text });
+  }
+
+  return {
+    ok: true,
+    publishedCount: posts.length,
+    totalCount: items.length,
+    posts,
+  };
+}

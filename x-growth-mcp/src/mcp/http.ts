@@ -21,6 +21,7 @@ import {
   type GrowthSchedulerHandle,
 } from '../system/scheduler.js';
 import { resolveVertexConfig } from '../system/vertex.js';
+import { handleXToolsApiRequest } from '../system/x-tools-api.js';
 import {
   createDefaultDeps,
   createXGrowthMcpServer,
@@ -145,7 +146,7 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
         version: MCP_SERVER_VERSION,
         transport: 'streamable-http-stateless',
         authRequired: !allowUnauth,
-        tools: 31,
+        tools: 42,
         vertexEnabled: vCfg.enabled,
         vertexDraftModel: vCfg.enabled ? vCfg.draftModel : null,
         vectorDbConfigured: Boolean(sharedDeps.vectorStore),
@@ -221,6 +222,20 @@ export function createXGrowthHttpServer(options?: HttpMcpOptions): http.Server {
       } catch (err) {
         sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
+      return;
+    }
+
+    if (urlPath.startsWith('/api/v1/x/')) {
+      if (!sharedDeps.store || !sharedDeps.provider) {
+        sendJson(res, 503, { ok: false, error: 'X tools store or provider unavailable.' });
+        return;
+      }
+      await handleXToolsApiRequest(req, res, urlPath, method, {
+        store: sharedDeps.store,
+        provider: sharedDeps.provider,
+        apiKey: configuredApiKey,
+        allowUnauthenticated: allowUnauth,
+      });
       return;
     }
 

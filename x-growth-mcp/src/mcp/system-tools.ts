@@ -26,11 +26,18 @@ import {
   processDueDispatches,
 } from '../system/dispatcher.js';
 import {
+  fetchBookmarksOrHomeViaBrowser,
   getBrowserReplySafetyStatus,
   publishPostViaBrowser,
+  publishThreadViaBrowser,
   quotePostViaBrowser,
   replyPostViaBrowser,
 } from '../system/browser-harvester.js';
+import {
+  fetchAccountsFeed,
+  fetchPostDetailWithReplies,
+  fetchTickerPulse,
+} from '../system/x-tools-api.js';
 import {
   discoverOutboundOpportunities,
   generateThreeReplyOptions,
@@ -2569,6 +2576,182 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
         });
         if (!res.ok) return fail(res.message);
         return ok(res.message, { result: res });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_post_detail',
+    {
+      title: 'Read X Post Detail + Replies Below (VM Browser + Apify)',
+      description:
+        'Reads an X post by URL or 19-digit ID PLUS top human replies below it via VM Chromium and optional author profile enrichment.',
+      inputSchema: {
+        post_ref: z.string().describe('X post URL or 19-digit tweet ID'),
+        include_replies: z.boolean().default(true).describe('Scan top human replies below the post via VM Chromium'),
+        include_author_profile: z.boolean().default(false).describe('Enrich author bio, pinned post, and website link'),
+        force_refresh: z.boolean().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await fetchPostDetailWithReplies({
+          store: deps.store,
+          provider: deps.provider,
+          postRef: args.post_ref,
+          includeReplies: args.include_replies,
+          includeAuthorProfile: args.include_author_profile,
+          forceRefresh: args.force_refresh,
+        });
+        if (!res.ok) return fail(res.error ?? 'Could not fetch X post detail.');
+        const replyLines = (res.replies?.peerReplies ?? [])
+          .slice(0, 6)
+          .map((r, i) => `${i + 1}. **@${r.authorHandle}** (${r.likes}♥): ${r.text}`);
+        const md = [
+          `## X Post Detail (\`${res.tweetId}\`)`,
+          res.post
+            ? `- **Author:** @${res.post.authorHandle} (${res.post.likes}♥ · ${res.post.replies}💬 · ${res.post.reposts}🔁)\n- **Text:** ${res.post.text}`
+            : `- **URL:** ${res.postUrl}`,
+          ...(replyLines.length ? ['', '### Top Replies Below', ...replyLines] : []),
+        ].join('\n');
+        return ok(md, { detail: res });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_ticker_pulse',
+    {
+      title: 'X Ticker / Topic Narrative Pulse',
+      description:
+        'Searches live X discussions for a ticker or topic (e.g. NVDA, SOL, Base, Hyperliquid), filters bot/shill noise, ranks by Phoenix engagement, and returns sentiment breakdown + top authors.',
+      inputSchema: {
+        symbol: z.string().describe('Ticker or topic (e.g. "NVDA", "SOL", "Base", "Hyperliquid")'),
+        hours_back: z.number().int().min(1).max(168).default(24),
+        max_items: z.number().int().min(5).max(50).default(20),
+        min_faves: z.number().int().min(0).max(500).default(5),
+        query_type: z.enum(['Top', 'Latest']).default('Top'),
+      },
+    },
+    async (args) => {
+      try {
+        const pulse = await fetchTickerPulse({
+          provider: deps.provider,
+          symbolOrTopic: args.symbol,
+          hoursBack: args.hours_back,
+          maxItems: args.max_items,
+          minFaves: args.min_faves,
+          queryType: args.query_type,
+        });
+        const md = [
+          `## X Pulse: ${pulse.symbol} (${pulse.hoursBack}h · lean: **${pulse.sentiment.lean}**)`,
+          `- **Scanned:** ${pulse.scannedCount} · **Bots filtered:** ${pulse.filteredBotCount} · **Sentiment:** ${pulse.sentiment.bullish} bullish / ${pulse.sentiment.bearish} bearish / ${pulse.sentiment.neutral} neutral`,
+          ...pulse.posts.slice(0, 6).map((p, i) => `${i + 1}. **@${p.authorHandle}** (score ${p.phoenixScore}, ${p.sentiment}): ${p.text.slice(0, 180)} (${p.url})`),
+        ].join('\n');
+        return ok(md, { pulse });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_accounts_feed',
+    {
+      title: 'Curated Multi-Account X Feed',
+      description:
+        'Fetches recent posts across a list of X handles (up to 15) in one call, deduplicated and sorted by recency or Phoenix engagement.',
+      inputSchema: {
+        handles: z.array(z.string()).min(1).max(15).describe('X handles to fetch (e.g. ["jessepollak", "base"])'),
+        hours_back: z.number().int().min(1).max(168).default(24),
+        max_items: z.number().int().min(1).max(60).default(20),
+        include_replies: z.boolean().default(false),
+        sort_by: z.enum(['latest', 'engagement']).default('latest'),
+      },
+    },
+    async (args) => {
+      try {
+        const feed = await fetchAccountsFeed({
+          provider: deps.provider,
+          handles: args.handles,
+          hoursBack: args.hours_back,
+          maxItems: args.max_items,
+          includeReplies: args.include_replies,
+          sortBy: args.sort_by,
+        });
+        const md = [
+          `## Curated Accounts Feed (${feed.count} posts · ${feed.handles.map((h) => '@' + h).join(', ')})`,
+          ...feed.posts.slice(0, 8).map((p, i) => `${i + 1}. **@${p.authorHandle}** (${p.likes}♥ · ${p.replies}💬): ${p.text.slice(0, 180)} (${p.url})`),
+        ].join('\n');
+        return ok(md, { feed });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_home_feed',
+    {
+      title: 'Read Authenticated X Bookmarks or Home Feed (VM Browser)',
+      description:
+        'Reads the authenticated VM account X Bookmarks (/i/bookmarks) or Home timeline (/home) via Chromium GraphQL interception.',
+      inputSchema: {
+        feed: z.enum(['bookmarks', 'home']).default('bookmarks'),
+        account_handle: z.string().default('samywalters'),
+        max_items: z.number().int().min(1).max(60).default(20),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await fetchBookmarksOrHomeViaBrowser({
+          store: deps.store,
+          accountHandle: args.account_handle,
+          feed: args.feed,
+          maxItems: args.max_items,
+        });
+        if (!res.ok) return fail(res.error ?? `Failed to load ${args.feed}.`);
+        const md = [
+          `## X ${res.feed === 'bookmarks' ? 'Bookmarks' : 'Home Feed'} (@${res.accountHandle} · ${res.tweets.length} items)`,
+          ...res.tweets.slice(0, 8).map((t, i) => `${i + 1}. **@${t.authorHandle}** (${t.likes}♥): ${t.text.slice(0, 180)} (${t.url})`),
+        ].join('\n');
+        return ok(md, { result: res });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_browser_thread',
+    {
+      title: 'Publish Multi-Tweet Thread via VM Browser (Safety-Locked)',
+      description:
+        'Publishes a multi-tweet thread (up to 8 tweets) via VM Chromium by posting tweet 1 and chaining each subsequent tweet as a self-reply. Shares VM safety lock and caps.',
+      inputSchema: {
+        account_handle: z.string().default('samywalters'),
+        tweets: z.array(z.string().min(1)).min(1).max(8).describe('Ordered list of tweet texts in the thread'),
+        dedup_key: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await publishThreadViaBrowser({
+          store: deps.store,
+          accountHandle: args.account_handle,
+          tweets: args.tweets.map((text) => ({ text })),
+          dedupKey: args.dedup_key ?? null,
+        });
+        if (!res.ok) return fail(res.error ?? 'Thread publish failed.');
+        const md = [
+          `## Published Thread (${res.publishedCount}/${res.totalCount} tweets via VM Browser)`,
+          ...res.posts.map((p) => `${p.index + 1}. ${p.postUrl ?? p.postId ?? '(sent)'} — ${p.text.slice(0, 100)}`),
+        ].join('\n');
+        return ok(md, { result: res });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

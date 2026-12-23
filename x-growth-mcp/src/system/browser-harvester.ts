@@ -645,7 +645,11 @@ export async function verifyXBrowserSession(
       page.on('response', (res) => {
         if (res.status() !== 200) return;
         const url = res.url();
-        if (!/\/i\/api\/(?:1\.1\/account\/settings\.json|graphql\/[^?]*?(?:HomeTimeline|Viewer|AccountSwitcher))/i.test(url)) {
+        if (
+          !/\/(?:i\/api\/)?1\.1\/account\/settings\.json|\/graphql\/[^?]*?(?:HomeTimeline|Viewer|AccountSwitcher|fetchNotificationBadgeCountsQuery|earlyActiveUserRequestQuery)/i.test(
+            url,
+          )
+        ) {
           return;
         }
         seenAuthedApi = true;
@@ -710,23 +714,36 @@ export async function verifyXBrowserSession(
       const authenticated = !loginGate && !challengeGate && (domAuthenticated || seenAuthedApi);
       if (authenticated && !detectedHandle) {
         const reserved = new Set(['home', 'explore', 'notifications', 'messages', 'i', 'search', 'settings', 'compose']);
-        const href = await page
-          .locator('[data-testid="AppTabBar_Profile_Link"]')
-          .first()
-          .getAttribute('href')
+        const domHandle = await page
+          .evaluate((reservedList: string[]) => {
+            const skip = new Set(reservedList);
+            const candidates = [
+              document.querySelector('[data-testid="AppTabBar_Profile_Link"]'),
+              document.querySelector('a[aria-label="Profile"]'),
+              ...[...document.querySelectorAll('header a[href]')].find(
+                (el) => el.textContent?.trim() === 'Profile',
+              )
+                ? [
+                    [...document.querySelectorAll('header a[href]')].find(
+                      (el) => el.textContent?.trim() === 'Profile',
+                    )!,
+                  ]
+                : [],
+            ].filter(Boolean) as Element[];
+            for (const el of candidates) {
+              const href = el.getAttribute('href')?.trim() ?? '';
+              const m = /^\/([A-Za-z0-9_]{1,15})$/.exec(href);
+              if (m?.[1] && !skip.has(m[1].toLowerCase())) return m[1];
+            }
+            const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+            const swMatch = switcher?.textContent ? /@([A-Za-z0-9_]{1,15})/.exec(switcher.textContent) : null;
+            if (swMatch?.[1]) return swMatch[1];
+            const headerText = document.querySelector('header')?.textContent ?? '';
+            const hdrMatch = /@([A-Za-z0-9_]{1,15})\b/.exec(headerText);
+            return hdrMatch?.[1] ?? null;
+          }, [...reserved])
           .catch(() => null);
-        const hrefMatch = href ? /^\/([A-Za-z0-9_]{1,15})$/.exec(href.trim()) : null;
-        if (hrefMatch?.[1] && !reserved.has(hrefMatch[1].toLowerCase())) {
-          detectedHandle = hrefMatch[1];
-        } else {
-          const switcherText = await page
-            .locator('[data-testid="SideNav_AccountSwitcher_Button"]')
-            .first()
-            .textContent()
-            .catch(() => null);
-          const atMatch = switcherText ? /@([A-Za-z0-9_]{1,15})/.exec(switcherText) : null;
-          if (atMatch?.[1]) detectedHandle = atMatch[1];
-        }
+        if (domHandle) detectedHandle = domHandle;
       }
 
       if (authenticated && detectedHandle && detectedHandle.toLowerCase() !== clean.toLowerCase()) {

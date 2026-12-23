@@ -634,37 +634,153 @@ export async function verifyXBrowserSession(
     };
   }
 
-  const { browser, context } = await launchXBrowserContext(session.cookies);
-  try {
-    const page = await context.newPage();
-    await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 25_000 });
-    await page.waitForTimeout(2_500);
-    const currentUrl = page.url();
-    const isLoginGate = /\/i\/flow\/login|\/login/i.test(currentUrl);
-    const hasComposeOrTimeline = await page
-      .locator('[data-testid="primaryColumn"], [data-testid="SideNav_NewTweet_Button"]')
-      .count()
-      .then((n) => n > 0)
-      .catch(() => false);
+  return withBrowserLock(async () => {
+    const { browser, context } = await launchXBrowserContext(session.cookies);
+    let seenAuthedApi = false;
+    let detectedHandle: string | null = null;
+    const pendingApiReads: Array<Promise<void>> = [];
 
-    const authenticated = !isLoginGate && hasComposeOrTimeline;
-    session.verifiedUsername = authenticated ? clean : null;
-    session.lastError = authenticated ? null : `Redirected or blocked at ${currentUrl}`;
-    session.updatedAt = new Date().toISOString();
-    store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+    try {
+      const page = await context.newPage();
+      page.on('response', (res) => {
+        if (res.status() !== 200) return;
+        const url = res.url();
+        if (!/\/i\/api\/(?:1\.1\/account\/settings\.json|graphql\/[^?]*?(?:HomeTimeline|Viewer|AccountSwitcher))/i.test(url)) {
+          return;
+        }
+        seenAuthedApi = true;
+        if (/\/1\.1\/account\/settings\.json/i.test(url)) {
+          pendingApiReads.push(
+            res
+              .json()
+              .then((json: unknown) => {
+                const screenName =
+                  json && typeof json === 'object' && 'screen_name' in json
+                    ? String((json as { screen_name?: unknown }).screen_name ?? '').trim()
+                    : '';
+                if (/^[A-Za-z0-9_]{1,15}$/.test(screenName)) {
+                  detectedHandle = screenName;
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+      });
 
-    return {
-      ok: authenticated,
-      authenticated,
-      currentUrl,
-      message: authenticated
-        ? `Authenticated browser session verified for @${clean}.`
-        : `Session cookies expired or challenged at ${currentUrl}. Refresh auth_token & ct0.`,
-      status: getXBrowserSessionStatus(store, clean),
-    };
-  } finally {
-    await browser.close();
-  }
+      await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+      const deadline = Date.now() + 15_000;
+      let currentUrl = page.url();
+      let loginGate = false;
+      let challengeGate = false;
+      let domAuthenticated = false;
+
+      while (Date.now() < deadline) {
+        currentUrl = page.url();
+        if (/\/i\/flow\/login|\/login/i.test(currentUrl)) {
+          loginGate = true;
+          break;
+        }
+        if (/\/account\/access/i.test(currentUrl)) {
+          challengeGate = true;
+          break;
+        }
+        domAuthenticated = await page
+          .locator(
+            '[data-testid="AppTabBar_Profile_Link"], [data-testid="SideNav_AccountSwitcher_Button"], [data-testid="SideNav_NewTweet_Button"], [data-testid="primaryColumn"]',
+          )
+          .count()
+          .then((n) => n > 0)
+          .catch(() => false);
+        if (domAuthenticated || seenAuthedApi) break;
+        await page.waitForTimeout(500);
+      }
+
+      currentUrl = page.url();
+      if (/\/i\/flow\/login|\/login/i.test(currentUrl)) loginGate = true;
+      if (/\/account\/access/i.test(currentUrl)) challengeGate = true;
+
+      if (pendingApiReads.length > 0) {
+        await Promise.race([
+          Promise.allSettled(pendingApiReads),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+      }
+
+      const authenticated = !loginGate && !challengeGate && (domAuthenticated || seenAuthedApi);
+      if (authenticated && !detectedHandle) {
+        const reserved = new Set(['home', 'explore', 'notifications', 'messages', 'i', 'search', 'settings', 'compose']);
+        const href = await page
+          .locator('[data-testid="AppTabBar_Profile_Link"]')
+          .first()
+          .getAttribute('href')
+          .catch(() => null);
+        const hrefMatch = href ? /^\/([A-Za-z0-9_]{1,15})$/.exec(href.trim()) : null;
+        if (hrefMatch?.[1] && !reserved.has(hrefMatch[1].toLowerCase())) {
+          detectedHandle = hrefMatch[1];
+        } else {
+          const switcherText = await page
+            .locator('[data-testid="SideNav_AccountSwitcher_Button"]')
+            .first()
+            .textContent()
+            .catch(() => null);
+          const atMatch = switcherText ? /@([A-Za-z0-9_]{1,15})/.exec(switcherText) : null;
+          if (atMatch?.[1]) detectedHandle = atMatch[1];
+        }
+      }
+
+      if (authenticated && detectedHandle && detectedHandle.toLowerCase() !== clean.toLowerCase()) {
+        const mismatchMsg = `Cookies belong to @${detectedHandle}, expected @${clean}. Switch to @${clean} on x.com before copying auth_token & ct0.`;
+        session.verifiedUsername = null;
+        session.lastError = `Cookies belong to @${detectedHandle}, expected @${clean}`;
+        session.updatedAt = new Date().toISOString();
+        store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+        return {
+          ok: false,
+          authenticated: false,
+          currentUrl,
+          message: mismatchMsg,
+          status: getXBrowserSessionStatus(store, clean),
+        };
+      }
+
+      if (authenticated) {
+        const verifiedHandle = detectedHandle ?? clean;
+        session.verifiedUsername = verifiedHandle;
+        session.lastError = null;
+        session.updatedAt = new Date().toISOString();
+        store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+        return {
+          ok: true,
+          authenticated: true,
+          currentUrl,
+          message: `Authenticated browser session verified for @${verifiedHandle}.`,
+          status: getXBrowserSessionStatus(store, clean),
+        };
+      }
+
+      const pageTitle = await page.title().catch(() => '');
+      const diagnostic = loginGate
+        ? 'Cookies expired or invalid (redirected to login). Re-copy auth_token & ct0 from x.com.'
+        : challengeGate
+          ? 'X requested an account security/unlock check (/account/access). Open x.com in your browser to clear it, then re-copy cookies.'
+          : `Could not confirm logged-in X home screen at ${currentUrl}${pageTitle ? ` (title: "${pageTitle}")` : ''} after 15s.`;
+      session.verifiedUsername = null;
+      session.lastError = diagnostic;
+      session.updatedAt = new Date().toISOString();
+      store.setSetting(`${SESSION_KEY_PREFIX}${clean.toLowerCase()}`, JSON.stringify(session));
+
+      return {
+        ok: false,
+        authenticated: false,
+        currentUrl,
+        message: diagnostic,
+        status: getXBrowserSessionStatus(store, clean),
+      };
+    } finally {
+      await browser.close();
+    }
+  });
 }
 
 /**

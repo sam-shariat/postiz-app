@@ -2216,7 +2216,7 @@ export async function handleDashboardApiRequest(params: {
     if (pathname === '/api/dashboard/browser/verify-session') {
       const handle = cleanXHandle(String(body.handle ?? 'samywalters'));
       const verified = await verifyXBrowserSession(store, handle);
-      sendJson(res, verified.ok ? 200 : 400, verified);
+      sendJson(res, verified.ok ? 200 : 400, verified.ok ? verified : { ...verified, error: verified.message });
       return true;
     }
 

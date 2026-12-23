@@ -3384,3 +3384,425 @@ export async function publishThreadViaBrowser(params: {
     posts,
   };
 }
+
+// =============================================================================
+// Social Mission Verification (`verifyEngagementViaBrowser`)
+// =============================================================================
+
+export interface VerifyEngagementResult {
+  ok: boolean;
+  userHandle: string;
+  targetHandle: string;
+  pinnedPostId: string | null;
+  pinnedPostUrl: string | null;
+  following: boolean | null;
+  reposted: boolean | null;
+  liked: boolean | null;
+  likeCheckAvailable: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+const PINNED_POST_CACHE = new Map<string, { postId: string; expiresAt: number }>();
+const PINNED_POST_TTL_MS = 10 * 60_000;
+
+function extractScreenNamesFromGraphQl(payload: unknown): Set<string> {
+  const names = new Set<string>();
+  const stack: unknown[] = [payload];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+      continue;
+    }
+    const rec = node as Record<string, unknown>;
+    const legacy = rec.legacy && typeof rec.legacy === 'object' ? (rec.legacy as Record<string, unknown>) : null;
+    if (legacy && typeof legacy.screen_name === 'string') {
+      const clean = cleanXHandle(legacy.screen_name);
+      if (clean) names.add(clean);
+    }
+    if (rec.core && typeof rec.core === 'object') {
+      const core = rec.core as Record<string, unknown>;
+      if (typeof core.screen_name === 'string') {
+        const clean = cleanXHandle(core.screen_name);
+        if (clean) names.add(clean);
+      }
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+  return names;
+}
+
+function extractUserLegacyFromGraphQl(
+  payload: unknown,
+  expectedHandle: string,
+): { followedBy: boolean | null; pinnedTweetId: string | null } {
+  const target = cleanXHandle(expectedHandle);
+  const stack: unknown[] = [payload];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+      continue;
+    }
+    const rec = node as Record<string, unknown>;
+    const legacy = rec.legacy && typeof rec.legacy === 'object' ? (rec.legacy as Record<string, unknown>) : null;
+    const core = rec.core && typeof rec.core === 'object' ? (rec.core as Record<string, unknown>) : null;
+    const screenName =
+      (legacy && typeof legacy.screen_name === 'string' && cleanXHandle(legacy.screen_name)) ||
+      (core && typeof core.screen_name === 'string' && cleanXHandle(core.screen_name)) ||
+      '';
+    if (legacy && screenName === target) {
+      const followedBy = typeof legacy.followed_by === 'boolean' ? legacy.followed_by : null;
+      const pinnedIds = Array.isArray(legacy.pinned_tweet_ids_str) ? legacy.pinned_tweet_ids_str : [];
+      const pinnedTweetId = typeof pinnedIds[0] === 'string' && /^\d{1,24}$/.test(pinnedIds[0]) ? pinnedIds[0] : null;
+      return { followedBy, pinnedTweetId };
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+  return { followedBy: null, pinnedTweetId: null };
+}
+
+function payloadContainsRetweetOf(payload: unknown, postId: string): boolean {
+  const stack: unknown[] = [payload];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+      continue;
+    }
+    const rec = node as Record<string, unknown>;
+    const rtResult =
+      rec.retweeted_status_result && typeof rec.retweeted_status_result === 'object'
+        ? (rec.retweeted_status_result as Record<string, unknown>)
+        : null;
+    const nested =
+      rtResult?.result && typeof rtResult.result === 'object'
+        ? (rtResult.result as Record<string, unknown>)
+        : null;
+    if (nested && String(nested.rest_id ?? '') === postId) return true;
+    const legacy = rec.legacy && typeof rec.legacy === 'object' ? (rec.legacy as Record<string, unknown>) : null;
+    if (legacy && String(legacy.retweeted_status_id_str ?? '') === postId) return true;
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+  return false;
+}
+
+/**
+ * Verifies whether `userHandle` follows `targetHandle` and reposted (and liked,
+ * when the target account's own browser session is available) `targetHandle`'s
+ * pinned tweet (or an explicit `postId`). Uses authenticated VM Chromium GraphQL
+ * interception inside the shared browser lock.
+ */
+export async function verifyEngagementViaBrowser(params: {
+  store: GrowthStore;
+  userHandle: string;
+  targetHandle?: string;
+  postId?: string | null;
+  checkFollow?: boolean;
+  checkRepost?: boolean;
+  sessionHandle?: string;
+}): Promise<VerifyEngagementResult> {
+  const checkedAt = new Date().toISOString();
+  const userHandle = cleanXHandle(params.userHandle);
+  const targetHandle = cleanXHandle(params.targetHandle ?? 'setova_xyz') || 'setova_xyz';
+  const checkFollow = params.checkFollow !== false;
+  const checkRepost = params.checkRepost !== false;
+
+  if (!userHandle) {
+    return {
+      ok: false,
+      userHandle: '',
+      targetHandle,
+      pinnedPostId: null,
+      pinnedPostUrl: null,
+      following: null,
+      reposted: null,
+      liked: null,
+      likeCheckAvailable: false,
+      checkedAt,
+      error: 'Valid userHandle is required.',
+    };
+  }
+
+  // Prefer the target account's own session (unlocks `followed_by` + `/likes`),
+  // falling back to any configured session (e.g. `samywalters`).
+  const preferredSession =
+    resolveAuthenticatedBrowserSession(params.store, params.sessionHandle ?? targetHandle) ??
+    resolveAuthenticatedBrowserSession(params.store, 'samywalters');
+
+  if (!preferredSession) {
+    return {
+      ok: false,
+      userHandle,
+      targetHandle,
+      pinnedPostId: null,
+      pinnedPostUrl: null,
+      following: null,
+      reposted: null,
+      liked: null,
+      likeCheckAvailable: false,
+      checkedAt,
+      error: 'No authenticated VM X browser session configured.',
+    };
+  }
+
+  const isTargetSession = cleanXHandle(preferredSession.sessionOwnerHandle) === targetHandle;
+  const explicitPostId =
+    params.postId && /^\d{1,24}$/.test(params.postId.trim()) ? params.postId.trim() : null;
+  let pinnedPostId = explicitPostId;
+
+  try {
+    return await withBrowserLock(async () => {
+      const { browser, context } = await launchXBrowserContext(preferredSession.session.cookies);
+      let following: boolean | null = checkFollow ? false : null;
+      let reposted: boolean | null = checkRepost ? false : null;
+      let liked: boolean | null = null;
+      const likeCheckAvailable = checkRepost && isTargetSession;
+
+      const collectJson = (
+        page: Awaited<ReturnType<typeof context.newPage>>,
+        pattern: RegExp,
+        onPayload: (json: unknown) => void,
+      ) => {
+        const pending: Array<Promise<void>> = [];
+        const handler = (res: { url: () => string; status: () => number; json: () => Promise<unknown> }) => {
+          if (!pattern.test(res.url()) || res.status() !== 200) return;
+          const job = Promise.race([
+            res.json(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
+          ])
+            .then((json) => {
+              if (json) onPayload(json);
+            })
+            .catch(() => {});
+          pending.push(job);
+        };
+        page.on('response', handler);
+        const drain = async () => {
+          if (pending.length === 0) return;
+          await Promise.race([
+            Promise.allSettled(pending.splice(0, pending.length)),
+            new Promise<void>((r) => setTimeout(r, 6_000)),
+          ]);
+        };
+        return { drain, stop: () => page.off('response', handler) };
+      };
+
+      try {
+        const page = await context.newPage();
+
+        // 1. Resolve pinned post ID when needed and not explicitly provided.
+        if (checkRepost && !pinnedPostId) {
+          const cached = PINNED_POST_CACHE.get(targetHandle);
+          if (cached && cached.expiresAt > Date.now()) {
+            pinnedPostId = cached.postId;
+          } else {
+            const listener = collectJson(page, /\/graphql\/[^?]*?(?:UserByScreenName|UserTweets)/i, (json) => {
+              const info = extractUserLegacyFromGraphQl(json, targetHandle);
+              if (info.pinnedTweetId && !pinnedPostId) {
+                pinnedPostId = info.pinnedTweetId;
+              }
+            });
+            await page.goto(`https://x.com/${targetHandle}`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(2_600);
+            await listener.drain();
+            listener.stop();
+            if (/\/i\/flow\/login|\/login/i.test(page.url())) {
+              return {
+                ok: false,
+                userHandle,
+                targetHandle,
+                pinnedPostId: null,
+                pinnedPostUrl: null,
+                following: null,
+                reposted: null,
+                liked: null,
+                likeCheckAvailable: false,
+                checkedAt,
+                error: 'VM X browser session redirected to login. Refresh auth_token/ct0 cookies.',
+              };
+            }
+            if (pinnedPostId) {
+              PINNED_POST_CACHE.set(targetHandle, {
+                postId: pinnedPostId,
+                expiresAt: Date.now() + PINNED_POST_TTL_MS,
+              });
+            }
+          }
+        }
+
+        // 2. Follow verification.
+        if (checkFollow) {
+          if (isTargetSession) {
+            let followedByDirect: boolean | null = null;
+            const listener = collectJson(page, /\/graphql\/[^?]*?UserByScreenName/i, (json) => {
+              const info = extractUserLegacyFromGraphQl(json, userHandle);
+              if (info.followedBy !== null) followedByDirect = info.followedBy;
+            });
+            await page.goto(`https://x.com/${userHandle}`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(2_400);
+            await listener.drain();
+            listener.stop();
+            if (followedByDirect !== null) {
+              following = followedByDirect;
+            }
+          }
+
+          if (!following) {
+            const seenFollowing = new Set<string>();
+            const listener = collectJson(page, /\/graphql\/[^?]*?Following/i, (json) => {
+              for (const n of extractScreenNamesFromGraphQl(json)) seenFollowing.add(n);
+            });
+            await page.goto(`https://x.com/${userHandle}/following`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(2_600);
+            await listener.drain();
+            for (let step = 0; step < 4 && !seenFollowing.has(targetHandle); step += 1) {
+              await page.evaluate(() => window.scrollBy(0, 1400));
+              await page.waitForTimeout(1_200);
+              await listener.drain();
+            }
+            listener.stop();
+            if (seenFollowing.has(targetHandle)) {
+              following = true;
+            }
+          }
+
+          if (!following) {
+            const seenFollowers = new Set<string>();
+            const listener = collectJson(page, /\/graphql\/[^?]*?Followers/i, (json) => {
+              for (const n of extractScreenNamesFromGraphQl(json)) seenFollowers.add(n);
+            });
+            await page.goto(`https://x.com/${targetHandle}/followers`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(2_400);
+            await listener.drain();
+            for (let step = 0; step < 2 && !seenFollowers.has(userHandle); step += 1) {
+              await page.evaluate(() => window.scrollBy(0, 1400));
+              await page.waitForTimeout(1_200);
+              await listener.drain();
+            }
+            listener.stop();
+            if (seenFollowers.has(userHandle)) {
+              following = true;
+            }
+          }
+        }
+
+        // 3. Repost (and Like when target session available) verification.
+        if (checkRepost && pinnedPostId) {
+          const retweeters = new Set<string>();
+          const rtListener = collectJson(page, /\/graphql\/[^?]*?Retweeters/i, (json) => {
+            for (const n of extractScreenNamesFromGraphQl(json)) retweeters.add(n);
+          });
+          await page.goto(`https://x.com/${targetHandle}/status/${pinnedPostId}/retweets`, {
+            waitUntil: 'domcontentloaded',
+            timeout: 25_000,
+          });
+          await page.waitForTimeout(2_600);
+          await rtListener.drain();
+          for (let step = 0; step < 3 && !retweeters.has(userHandle); step += 1) {
+            await page.evaluate(() => window.scrollBy(0, 1400));
+            await page.waitForTimeout(1_200);
+            await rtListener.drain();
+          }
+          rtListener.stop();
+          if (retweeters.has(userHandle)) {
+            reposted = true;
+          }
+
+          // Fallback: check the user's own timeline for a retweet of pinnedPostId.
+          if (!reposted) {
+            let foundOnTimeline = false;
+            const tlListener = collectJson(page, /\/graphql\/[^?]*?UserTweets/i, (json) => {
+              if (payloadContainsRetweetOf(json, pinnedPostId!)) foundOnTimeline = true;
+            });
+            await page.goto(`https://x.com/${userHandle}`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(2_400);
+            await tlListener.drain();
+            for (let step = 0; step < 2 && !foundOnTimeline; step += 1) {
+              await page.evaluate(() => window.scrollBy(0, 1400));
+              await page.waitForTimeout(1_200);
+              await tlListener.drain();
+            }
+            tlListener.stop();
+            if (foundOnTimeline) reposted = true;
+          }
+
+          if (likeCheckAvailable) {
+            const likers = new Set<string>();
+            const likeListener = collectJson(page, /\/graphql\/[^?]*?Favoriters/i, (json) => {
+              for (const n of extractScreenNamesFromGraphQl(json)) likers.add(n);
+            });
+            await page.goto(`https://x.com/${targetHandle}/status/${pinnedPostId}/likes`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(2_400);
+            await likeListener.drain();
+            for (let step = 0; step < 2 && !likers.has(userHandle); step += 1) {
+              await page.evaluate(() => window.scrollBy(0, 1400));
+              await page.waitForTimeout(1_200);
+              await likeListener.drain();
+            }
+            likeListener.stop();
+            liked = likers.has(userHandle);
+          }
+        }
+
+        const pinnedPostUrl = pinnedPostId ? `https://x.com/${targetHandle}/status/${pinnedPostId}` : null;
+        return {
+          ok: true,
+          userHandle,
+          targetHandle,
+          pinnedPostId,
+          pinnedPostUrl,
+          following,
+          reposted,
+          liked,
+          likeCheckAvailable,
+          checkedAt,
+        };
+      } finally {
+        await browser.close();
+      }
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      userHandle,
+      targetHandle,
+      pinnedPostId,
+      pinnedPostUrl: pinnedPostId ? `https://x.com/${targetHandle}/status/${pinnedPostId}` : null,
+      following: null,
+      reposted: null,
+      liked: null,
+      likeCheckAvailable: false,
+      checkedAt,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

@@ -21,6 +21,7 @@ import {
   publishThreadViaBrowser,
   quotePostViaBrowser,
   replyPostViaBrowser,
+  verifyEngagementViaBrowser,
 } from './browser-harvester.js';
 import { detectSuspectedBot } from './crm.js';
 import type { GrowthStore, PersonRecord, ThreadPeerRepliesRecord } from './db.js';
@@ -458,6 +459,7 @@ export async function handleXToolsApiRequest(
           'POST /api/v1/x/ticker-pulse',
           'POST /api/v1/x/accounts-feed',
           'POST /api/v1/x/home-feed',
+          'POST /api/v1/x/verify-engagement',
         ],
         write: [
           'POST /api/v1/x/post',
@@ -650,6 +652,41 @@ export async function handleXToolsApiRequest(
         feed,
         maxItems: typeof body.maxItems === 'number' ? body.maxItems : undefined,
       });
+      sendJson(res, out.ok ? 200 : 502, out);
+      return true;
+    }
+
+    if (urlPath === '/api/v1/x/verify-engagement') {
+      const userHandle = cleanXHandle(String(body.userHandle ?? ''));
+      const targetHandle = cleanXHandle(String(body.targetHandle ?? 'setova_xyz')) || 'setova_xyz';
+      const postId = typeof body.postId === 'string' && /^\d{1,24}$/.test(body.postId.trim()) ? body.postId.trim() : null;
+      const checkFollow = body.checkFollow !== false;
+      const checkRepost = body.checkRepost !== false;
+      const forceRefresh = body.forceRefresh === true;
+      if (!userHandle) {
+        sendJson(res, 400, { ok: false, error: 'userHandle is required.' });
+        return true;
+      }
+      const cacheKey = `verify:${userHandle}:${targetHandle}:${postId ?? 'pinned'}:${checkFollow ? 1 : 0}:${checkRepost ? 1 : 0}`;
+      if (!forceRefresh) {
+        const hit = cacheGet<Record<string, unknown>>(cacheKey);
+        if (hit) {
+          sendJson(res, 200, { ...hit, cached: true });
+          return true;
+        }
+      }
+      const out = await verifyEngagementViaBrowser({
+        store: deps.store,
+        userHandle,
+        targetHandle,
+        postId,
+        checkFollow,
+        checkRepost,
+        sessionHandle: typeof body.sessionHandle === 'string' ? body.sessionHandle : undefined,
+      });
+      if (out.ok) {
+        cacheSet(cacheKey, out, 30_000);
+      }
       sendJson(res, out.ok ? 200 : 502, out);
       return true;
     }

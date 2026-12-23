@@ -32,6 +32,7 @@ import {
   publishThreadViaBrowser,
   quotePostViaBrowser,
   replyPostViaBrowser,
+  verifyEngagementViaBrowser,
 } from '../system/browser-harvester.js';
 import {
   fetchAccountsFeed,
@@ -2752,6 +2753,41 @@ export function registerSocialSystemTools(server: McpServer, deps: SocialSystemT
           ...res.posts.map((p) => `${p.index + 1}. ${p.postUrl ?? p.postId ?? '(sent)'} — ${p.text.slice(0, 100)}`),
         ].join('\n');
         return ok(md, { result: res });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    'x_verify_engagement',
+    {
+      title: 'Verify Follow / Repost / Like on X via VM Browser',
+      description:
+        'Checks whether a user handle follows a target account (default setova_xyz) and reposted (plus liked when target session is available) its pinned tweet.',
+      inputSchema: {
+        user_handle: z.string().min(1).describe('X handle to check (without or with @)'),
+        target_handle: z.string().default('setova_xyz'),
+        post_id: z.string().optional().describe('Explicit tweet ID instead of resolving pinned post'),
+        check_follow: z.boolean().default(true),
+        check_repost: z.boolean().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await verifyEngagementViaBrowser({
+          store: deps.store,
+          userHandle: args.user_handle,
+          targetHandle: args.target_handle,
+          postId: args.post_id ?? null,
+          checkFollow: args.check_follow,
+          checkRepost: args.check_repost,
+        });
+        if (!res.ok) return fail(res.error ?? 'Engagement verification failed.');
+        return ok(
+          `@${res.userHandle} → @${res.targetHandle}: following=${res.following}, reposted=${res.reposted}, liked=${res.liked} (pinned=${res.pinnedPostId ?? 'none'})`,
+          { result: res },
+        );
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

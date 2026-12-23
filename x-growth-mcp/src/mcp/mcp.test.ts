@@ -247,7 +247,7 @@ describe('MCP server protocol & Streamable HTTP integration', () => {
     try {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
-      assert.equal(names.length, 42);
+      assert.equal(names.length, 43);
       for (const coreTool of [
         'x_accounts_feed',
         'x_analyze_account',

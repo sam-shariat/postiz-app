@@ -5083,6 +5083,18 @@ describe('Phase 4 — BullMQ scheduler, DLQ fallback & Weekly Self-Tuning Digest
       assert.equal(threadRes.ok, true);
       assert.equal(threadRes.publishedCount, 2);
       assert.deepEqual(chainedIds, ['2135000000001']);
+
+      // /api/v1/x/health lists verify-engagement & route validates missing userHandle
+      const health2 = (await fetch(`${base}/api/v1/x/health`, {
+        headers: { Authorization: 'Bearer secret-x-tools-key' },
+      }).then((r) => r.json())) as { endpoints: { read: string[] } };
+      assert.ok(health2.endpoints.read.includes('POST /api/v1/x/verify-engagement'));
+      const badVerify = await fetch(`${base}/api/v1/x/verify-engagement`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer secret-x-tools-key', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(badVerify.status, 400);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();

@@ -3532,8 +3532,88 @@ export interface VerifyEngagementResult {
   reposted: boolean | null;
   liked: boolean | null;
   likeCheckAvailable: boolean;
+  sharePostId?: string | null;
+  sharePostVerified?: boolean | null;
+  sharePostAuthor?: string | null;
+  sharePostReason?: string | null;
   checkedAt: string;
   error?: string;
+}
+
+interface ExtractedTweetSummary {
+  id: string;
+  text: string;
+  authorScreenName: string;
+  expandedUrls: string[];
+  isRetweet: boolean;
+  isReply: boolean;
+  createdAt: string | null;
+}
+
+function parseTweetIdFromRef(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d{1,24}$/.test(trimmed)) return trimmed;
+  const m = trimmed.match(/(?:x|twitter)\.com\/(?:[^/]+\/status|i\/web\/status|i\/status)\/(\d{1,24})/i);
+  return m?.[1] ?? null;
+}
+
+function extractTweetSummaryFromGraphQl(payload: unknown, tweetId: string): ExtractedTweetSummary | null {
+  const stack: unknown[] = [payload];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const rec = cur as Record<string, unknown>;
+    const legacy = rec.legacy && typeof rec.legacy === 'object' ? (rec.legacy as Record<string, unknown>) : null;
+    const id = String(rec.rest_id ?? legacy?.id_str ?? '').trim();
+    if (id === tweetId && legacy) {
+      const core = rec.core && typeof rec.core === 'object' ? (rec.core as Record<string, unknown>) : null;
+      const userResults = core?.user_results && typeof core.user_results === 'object' ? (core.user_results as Record<string, unknown>) : null;
+      const userResult = userResults?.result && typeof userResults.result === 'object' ? (userResults.result as Record<string, unknown>) : null;
+      const userLegacy = userResult?.legacy && typeof userResult.legacy === 'object' ? (userResult.legacy as Record<string, unknown>) : null;
+      const userCore = userResult?.core && typeof userResult.core === 'object' ? (userResult.core as Record<string, unknown>) : null;
+      const screenName = String(userCore?.screen_name ?? userLegacy?.screen_name ?? '').trim();
+
+      const noteTweet = rec.note_tweet && typeof rec.note_tweet === 'object' ? (rec.note_tweet as Record<string, unknown>) : null;
+      const noteResults = noteTweet?.note_tweet_results && typeof noteTweet.note_tweet_results === 'object' ? (noteTweet.note_tweet_results as Record<string, unknown>) : null;
+      const noteResult = noteResults?.result && typeof noteResults.result === 'object' ? (noteResults.result as Record<string, unknown>) : null;
+      const noteText = typeof noteResult?.text === 'string' ? noteResult.text : '';
+      const fullText = noteText || String(legacy.full_text ?? legacy.text ?? '');
+
+      const expandedUrls: string[] = [];
+      const pushEntityUrls = (entitiesObj: unknown) => {
+        if (!entitiesObj || typeof entitiesObj !== 'object') return;
+        const urls = (entitiesObj as Record<string, unknown>).urls;
+        if (!Array.isArray(urls)) return;
+        for (const u of urls) {
+          if (u && typeof u === 'object') {
+            const expanded = (u as Record<string, unknown>).expanded_url;
+            if (typeof expanded === 'string' && expanded.trim()) expandedUrls.push(expanded.trim());
+          }
+        }
+      };
+      pushEntityUrls(legacy.entities);
+      pushEntityUrls(noteResult?.entity_set);
+
+      return {
+        id,
+        text: fullText,
+        authorScreenName: screenName,
+        expandedUrls,
+        isRetweet: Boolean(legacy.retweeted_status_result || legacy.retweeted_status_id_str || /^RT @/i.test(fullText)),
+        isReply: Boolean(legacy.in_reply_to_status_id_str || legacy.in_reply_to_user_id_str),
+        createdAt: typeof legacy.created_at === 'string' ? legacy.created_at : null,
+      };
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+  return null;
 }
 
 const PINNED_POST_CACHE = new Map<string, { postId: string; expiresAt: number }>();
@@ -3643,6 +3723,8 @@ export async function verifyEngagementViaBrowser(params: {
   postId?: string | null;
   checkFollow?: boolean;
   checkRepost?: boolean;
+  sharePostUrl?: string | null;
+  requiredSubstring?: string | null;
   sessionHandle?: string;
 }): Promise<VerifyEngagementResult> {
   const checkedAt = new Date().toISOString();
@@ -3650,6 +3732,8 @@ export async function verifyEngagementViaBrowser(params: {
   const targetHandle = cleanXHandle(params.targetHandle ?? 'setova_xyz') || 'setova_xyz';
   const checkFollow = params.checkFollow !== false;
   const checkRepost = params.checkRepost !== false;
+  const sharePostId = parseTweetIdFromRef(params.sharePostUrl);
+  const requiredNeedle = (params.requiredSubstring?.trim() || 'setova').toLowerCase();
 
   if (!userHandle) {
     return {
@@ -3906,6 +3990,66 @@ export async function verifyEngagementViaBrowser(params: {
           }
         }
 
+        let sharePostVerified: boolean | null = null;
+        let sharePostAuthor: string | null = null;
+        let sharePostReason: string | null = null;
+
+        // 4. Share post verification (original post by userHandle mentioning Setova / exact card slug).
+        if (params.sharePostUrl) {
+          if (!sharePostId) {
+            sharePostVerified = false;
+            sharePostReason = 'Enter a valid public X post URL (https://x.com/you/status/...).';
+          } else {
+            let summary: ExtractedTweetSummary | null = null;
+            const detailListener = collectJson(page, /\/graphql\/[^?]*?(?:TweetDetail|TweetResultByRestId)/i, (json) => {
+              if (!summary) {
+                summary = extractTweetSummaryFromGraphQl(json, sharePostId);
+              }
+            });
+            await page.goto(`https://x.com/i/status/${sharePostId}`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 25_000,
+            });
+            await page.waitForTimeout(3_000);
+            await detailListener.drain();
+            detailListener.stop();
+
+            if (!summary) {
+              sharePostVerified = false;
+              sharePostReason = 'Could not load that post on X. Make sure it is public and try again.';
+            } else {
+              const found = summary as ExtractedTweetSummary;
+              sharePostAuthor = found.authorScreenName || null;
+              const matchesAuthor =
+                found.authorScreenName.toLowerCase() === userHandle.toLowerCase();
+              const haystackText = found.text.toLowerCase();
+              const haystackUrls = found.expandedUrls.map((u) => u.toLowerCase());
+              const hasRequired =
+                haystackText.includes(requiredNeedle) ||
+                haystackUrls.some((u) => u.includes(requiredNeedle));
+
+              if (!matchesAuthor) {
+                sharePostVerified = false;
+                sharePostReason = `That post belongs to @${found.authorScreenName || 'another account'}, not @${userHandle}.`;
+              } else if (found.isRetweet) {
+                sharePostVerified = false;
+                sharePostReason = 'Post an original tweet or quote post rather than a plain repost.';
+              } else if (found.isReply) {
+                sharePostVerified = false;
+                sharePostReason = 'Use an original top-level post rather than a reply.';
+              } else if (!hasRequired) {
+                sharePostVerified = false;
+                sharePostReason =
+                  requiredNeedle === 'setova'
+                    ? 'Mention @setova_xyz or include your Setova link in the post.'
+                    : 'Include your exact achievement share link in the post.';
+              } else {
+                sharePostVerified = true;
+              }
+            }
+          }
+        }
+
         const pinnedPostUrl = pinnedPostId ? `https://x.com/${targetHandle}/status/${pinnedPostId}` : null;
         return {
           ok: true,
@@ -3917,6 +4061,7 @@ export async function verifyEngagementViaBrowser(params: {
           reposted,
           liked,
           likeCheckAvailable,
+          ...(params.sharePostUrl ? { sharePostId, sharePostVerified, sharePostAuthor, sharePostReason } : {}),
           checkedAt,
         };
       } finally {

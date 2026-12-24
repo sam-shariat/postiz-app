@@ -662,12 +662,14 @@ export async function handleXToolsApiRequest(
       const postId = typeof body.postId === 'string' && /^\d{1,24}$/.test(body.postId.trim()) ? body.postId.trim() : null;
       const checkFollow = body.checkFollow !== false;
       const checkRepost = body.checkRepost !== false;
+      const sharePostUrl = typeof body.sharePostUrl === 'string' && body.sharePostUrl.trim() ? body.sharePostUrl.trim() : null;
+      const requiredSubstring = typeof body.requiredSubstring === 'string' && body.requiredSubstring.trim() ? body.requiredSubstring.trim().slice(0, 200) : null;
       const forceRefresh = body.forceRefresh === true;
       if (!userHandle) {
         sendJson(res, 400, { ok: false, error: 'userHandle is required.' });
         return true;
       }
-      const cacheKey = `verify:${userHandle}:${targetHandle}:${postId ?? 'pinned'}:${checkFollow ? 1 : 0}:${checkRepost ? 1 : 0}`;
+      const cacheKey = `verify:${userHandle}:${targetHandle}:${postId ?? 'pinned'}:${checkFollow ? 1 : 0}:${checkRepost ? 1 : 0}:${sharePostUrl ?? ''}:${requiredSubstring ?? ''}`;
       if (!forceRefresh) {
         const hit = cacheGet<Record<string, unknown>>(cacheKey);
         if (hit) {
@@ -682,6 +684,8 @@ export async function handleXToolsApiRequest(
         postId,
         checkFollow,
         checkRepost,
+        sharePostUrl,
+        requiredSubstring,
         sessionHandle: typeof body.sessionHandle === 'string' ? body.sessionHandle : undefined,
       });
       if (out.ok) {
